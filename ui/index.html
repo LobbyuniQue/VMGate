@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>VMGate · 虚拟机网关</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>VMGate</strong><small>虚拟机网关</small></div></div>
+      <nav aria-label="主导航">
+        <a href="#overview" data-page="overview" aria-current="page"><span data-icon="grid"></span><span>网关总览</span></a>
+        <a href="#route" data-page="route"><span data-icon="route"></span><span>出网链路</span></a>
+        <a href="#deploy" data-page="deploy"><span data-icon="package"></span><span>部署与检查</span></a>
+        <a href="#activity" data-page="activity"><span data-icon="history"></span><span>运行记录</span></a>
+      </nav>
+      <div class="side-bottom"><span class="side-system" data-icon="server"></span><div><strong>本地控制台</strong><small>宿主机管理</small></div><button id="quit" class="exit-button" type="button" disabled aria-label="锁定网关并退出程序" title="锁定网关并退出程序"><span data-icon="exit"></span></button></div>
+    </aside>
+    <div class="content-wrap">
+      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate 1.2 候选版 1">v1.2-rc.1</small></div><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></header>
+      <main id="main" tabindex="-1">
+        <div id="notice" role="status" aria-live="polite" hidden></div>
+        <div id="lock-alert" role="alert" hidden>
+          <span id="lock-explanation"></span>
+          <button type="button" id="retry-lock" class="button danger small">重试锁定</button>
+        </div>
+        <div id="operation-status" role="status" hidden></div>
+        <section class="page" id="overview" aria-labelledby="overview-title">
+          <header class="page-head"><div><h1 id="overview-title">网关总览</h1><p>管理虚拟机的唯一出网入口与断线保护。</p></div><button class="button primary" id="power" disabled><span data-icon="power"></span><span id="power-label">启用网关</span></button></header>
+          <article class="topology" aria-labelledby="topology-title">
+            <div class="topo-head"><div><div class="topo-title"><span data-icon="route"></span><h2 id="topology-title">流量路径</h2></div><p id="route-summary">正在读取宿主机网关配置。</p></div><span id="state-badge" class="state-badge"><i class="dot"></i><b>读取中</b></span></div>
+            <div class="flow">
+              <div class="flow-node"><div class="flow-icon"><span data-icon="monitor"></span></div><strong>来宾虚拟机</strong><code id="flow-guest">—</code></div>
+              <div class="wire"><span>仅主机网络</span><i></i></div>
+              <div class="flow-node hub"><div class="flow-icon"><span data-icon="gateway"></span></div><strong>宿主机网关</strong><code id="flow-listen">—</code></div>
+              <div class="wire"><span id="flow-protocol">上游代理</span><i></i></div>
+              <div class="flow-node"><div class="flow-icon"><span data-icon="globe"></span></div><strong id="flow-up-name">上游出口</strong><code id="flow-upstream">—</code></div>
+              <div id="hop-wire" class="wire" hidden><span id="flow-hop-protocol">第二跳</span><i></i></div><div id="hop-node" class="flow-node" hidden><div class="flow-icon"><span data-icon="globe"></span></div><strong>第二跳出口</strong><code id="flow-hop">—</code></div>
+            </div>
+            <div class="topo-foot"><span><i data-icon="lock"></i>网关锁定时关闭来宾代理连接</span><div class="topo-actions"><a href="#domain-rules">域名放行表</a><a href="#route">配置链路 <i data-icon="arrow-right"></i></a></div></div>
+          </article>
+          <div class="dashboard-grid">
+            <article class="card policy-card"><div class="card-heading"><span class="card-icon mint" data-icon="shield"></span><h2>地区封锁</h2></div><div class="switch-row"><div><h3>阻断中国大陆、香港、澳门</h3><p>拦截地区域名，以及任一解析地址归属受限或未知的目标。</p></div><button id="region-toggle" class="toggle" type="button" role="switch" aria-label="阻断中国大陆、香港、澳门" aria-checked="false" disabled><i></i></button></div><div class="policy-bottom"><span class="region-codes"><span>CN</span><span>HK</span><span>MO</span></span><small id="database-status">正在读取地区库</small></div><p id="exit-check-summary" class="gate-note">尚无出口验证结果。</p><details class="policy-details"><summary>规则与数据来源</summary><p>严格模式要求本地 SakuraCat 配合固定境外第二跳。启用前及运行中会验证实际出口。地区不符合要求或复核失败时，网关会锁定。</p><p>域名按内置规则表匹配，全球 CDN 的目标地址按地区库判定。</p><p><a href="https://github.com/v2fly/domain-list-community" target="_blank" rel="noopener noreferrer">v2fly 域名数据</a> · <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p></details></article>
+            <article class="card checks-card">
+              <div class="card-heading"><span class="card-icon blue" data-icon="checklist"></span><h2>网关检查</h2><span class="fraction" id="checks-count">— / 3</span></div>
+              <div id="overview-checks" class="mini-checks"></div>
+              <p id="health-policy" class="health-policy" hidden></p>
+              <a class="text-link" href="#deploy">进入部署与检查 <span data-icon="arrow-right"></span></a>
+            </article>
+          </div>
+          <article class="card activity-preview"><div class="card-heading"><span class="card-icon grey" data-icon="history"></span><h2>最近活动</h2><a href="#activity" class="more">查看全部 <span data-icon="arrow-right"></span></a></div><div id="recent-events"></div></article>
+        </section>
+        <section class="page" id="route" aria-labelledby="route-title" hidden>
+          <header class="page-head"><div><h1 id="route-title">出网链路</h1><p>指定允许接入的来宾、宿主机入口和上游代理。</p><a class="text-link rule-shortcut" href="#domain-rules">域名放行表 <span data-icon="arrow-right"></span></a></div><button class="button primary" type="submit" form="config-form" id="save" disabled><span data-icon="save"></span>保存并锁定</button></header>
+          <aside id="config-conflict" class="conflict" aria-labelledby="conflict-title" hidden>
+            <div role="status" aria-live="polite">
+              <h2 id="conflict-title">配置已在其他页面更新</h2>
+              <p id="conflict-remote"></p>
+              <p id="conflict-local"></p>
+              <p>此页保留了草稿，已暂停保存。载入新版后，请重新填写需要保留的修改。</p>
+            </div>
+            <button id="reload-config" type="button" class="button secondary small">放弃草稿并载入新版</button>
+          </aside>
+          <form id="config-form" autocomplete="off">
+            <div class="route-grid">
+              <article class="card form-card"><div class="card-heading"><span class="card-icon blue" data-icon="monitor"></span><h2>来宾与网关</h2></div>
+                <div class="iface-head"><label for="interface">宿主机隔离网卡</label><button id="refresh-ifaces" type="button" class="inline-button">刷新列表</button></div><select id="interface" required><option value="">选择宿主机网卡</option></select>
+                <div class="form-pair"><label class="field">网关监听 IPv4<input id="listen-ip" required type="text" inputmode="decimal" spellcheck="false" placeholder="192.168.163.1"></label><label class="field">监听端口<input id="listen-port" required type="number" min="1024" max="65535" inputmode="numeric"></label></div>
+                <div class="form-pair"><label class="field">允许接入的来宾 IPv4<input id="guest-ip" required type="text" inputmode="decimal" spellcheck="false" placeholder="192.168.163.20"></label><label class="field">子网前缀长度<input id="prefix" type="number" required min="8" max="30" inputmode="numeric" placeholder="24"></label></div>
+                <p class="field-note"><span data-icon="info"></span>为来宾选择 DHCP 动态池以外的未占用地址。来宾系统代理填写网关监听地址和端口。</p>
+              </article>
+              <article class="card form-card"><div class="card-heading"><span class="card-icon mint" data-icon="globe"></span><h2>上游代理</h2></div>
+                <div class="preset-row"><button type="button" id="preset" class="button subtle small"><span data-icon="spark"></span>填写 SakuraCat 第一跳</button></div>
+                <div class="form-pair proxy-pair"><label class="field">协议<select id="up-scheme"><option value="http">HTTP</option><option value="https">HTTPS / TLS</option></select></label><label class="field">上游端口<input id="up-port" required type="number" min="1" max="65535" inputmode="numeric"></label></div>
+                <label class="field">上游地址<input id="up-host" required type="text" spellcheck="false" placeholder="127.0.0.1"></label>
+                <details class="auth"><summary>代理身份验证 <small>可选</small></summary><div class="form-pair"><label class="field">用户名<input id="up-user" type="text" spellcheck="false" autocomplete="off"></label><label class="field">密码<input id="up-pass" type="password" autocomplete="new-password" placeholder="未填写"></label></div><label id="clear-pass-row" class="check-label" hidden><input id="clear-pass" type="checkbox">移除已保存密码</label></details>
+              </article>
+            </div>
+            <article class="card hop-card"><div class="hop-heading"><div class="card-heading"><span class="card-icon blue" data-icon="route"></span><div><h2>固定第二跳出口</h2><p>本地 SakuraCat 开启地区封锁时，需指定固定境外代理。域名解析和访问目标均经过该出口。</p></div></div><button id="hop-toggle" class="toggle" type="button" role="switch" aria-label="使用固定第二跳出口" aria-checked="false" aria-controls="hop-fields"><i></i></button></div>
+              <div class="preset-row"><button id="import-hop" type="button" class="button subtle small" disabled><span data-icon="download"></span>从 SakuraCat 导入固定第二跳</button></div>
+              <div id="hop-fields" hidden><div class="hop-form"><label class="field">协议<select id="hop-scheme"><option value="https">HTTPS / TLS</option><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select></label><label class="field">公网 IP<input id="hop-host" type="text" spellcheck="false" placeholder="填写第二跳的固定公网 IP"></label><label class="field">端口<input id="hop-port" type="number" min="1" max="65535" inputmode="numeric"></label></div><p class="field-note"><span data-icon="info"></span><span id="hop-hint">HTTPS 证书必须包含所填公网 IP。</span></p><details class="auth"><summary>第二跳身份验证 <small>可选</small></summary><div class="form-pair"><label class="field">用户名<input id="hop-user" type="text" autocomplete="off" spellcheck="false"></label><label class="field">密码<input id="hop-pass" type="password" autocomplete="new-password"></label></div><p class="field-note">修改代理地址、端口、协议或用户名时，请重新填写所需凭据。</p><label id="clear-hop-pass-row" class="check-label" hidden><input id="clear-hop-pass" type="checkbox">移除已保存的第二跳身份验证</label></details></div>
+            </article>
+            <article class="card rules-card" id="domain-rules" aria-labelledby="rules-title" tabindex="-1">
+              <div class="card-heading"><span class="card-icon mint" data-icon="shield"></span><h2 id="rules-title">域名放行表</h2><span class="rule-count" id="rule-count" aria-live="polite"></span></div>
+              <p class="rules-description">开启地区封锁后，勾选的目标可以使用加密客户端问候（ECH）。网关仍检查可见主机名和目标 IP，ECH 内层域名不可见。</p>
+              <p class="rules-status" id="rules-status" role="status">正在读取规则。</p>
+              <table class="rules-table" id="rules-table" aria-labelledby="rules-title" hidden>
+                <thead><tr><th scope="col">放行域名</th><th scope="col">端口</th><th scope="col">用途</th><th scope="col">IP 检查</th></tr></thead>
+                <tbody id="rule-rows"></tbody>
+              </table>
+            </article>
+            <div class="form-footer"><span id="form-message" aria-live="polite">保存后需要重新检查链路。</span><div class="form-actions"><button type="button" id="undo" class="button secondary small" disabled>撤销未保存编辑</button><button type="submit" id="save-bottom" class="button primary small" disabled>保存并锁定</button></div></div>
+          </form>
+        </section>
+        <section class="page" id="deploy" aria-labelledby="deploy-title" hidden>
+          <header class="page-head"><div><h1 id="deploy-title">部署与检查</h1><p>先设置宿主机与来宾网络，再检查上游并开启网关。</p></div><a href="#route" class="button secondary"><span data-icon="route"></span>编辑链路</a></header>
+          <details class="card migration" id="migration" hidden>
+            <summary id="migration-title">宿主部署记录</summary>
+            <p>记录来自上次宿主检查。迁移前先锁网并保留旧来宾安装包，验证新配置后再核对旧规则。这里不会删除规则。</p>
+            <div id="migration-items"></div>
+          </details>
+          <div class="deploy-list">
+            <article class="card deploy-card"><div class="step-num">01</div><div class="step-body"><div class="step-title"><h2>检查宿主机隔离</h2><span id="host-status" class="check-pill">待检查</span></div><p>检查虚拟化平台提供的隔离网络、宿主机 IP 转发和网络共享。可选择 VMware 或 VirtualBox 的仅主机网络、Hyper-V 内部交换机或 libvirt 隔离网络。</p><div class="result" id="host-result"></div><div class="step-actions"><button id="audit" class="button secondary small" type="button"><span data-icon="search"></span>检查宿主机</button><button id="harden" class="button subtle small" type="button"><span data-icon="shield"></span>配置宿主机隔离</button><button id="undo-host" class="button secondary small" type="button">撤销宿主机配置</button></div></div></article>
+            <article class="card deploy-card"><div class="step-num">02</div><div class="step-body"><div class="step-title"><h2>核对来宾部署回执</h2><span id="guest-status" class="check-pill">待确认</span></div><p>首次部署先断开虚拟网线，将部署包传入来宾。在 Windows 点 1. Lock offline，确认成功后接回网卡，再点 2. Finish setup。导入生成的 VMGate-Receipt.json。若 Edge 已在运行，请在 edge://policy 点 Reload Policies。</p>
+              <p class="gate-note">回执仅记录部署时的状态。网关无法实时检查来宾。更改来宾网卡或防火墙后，请重新部署并导入新回执。</p>
+              <div class="result" id="guest-result"></div><div class="step-actions"><button id="kit" class="button secondary small" type="button" disabled aria-describedby="kit-gate"><span data-icon="download"></span>下载来宾部署包</button><button id="attest" class="button subtle small" type="button"><span data-icon="upload"></span>导入来宾回执</button><input id="receipt" type="file" accept=".json,application/json" hidden></div><p class="gate-note" id="kit-gate" aria-live="polite">请先应用宿主机隔离规则并通过上一步检查。</p></div></article>
+            <article class="card deploy-card"><div class="step-num">03</div><div class="step-body"><div class="step-title"><h2>验证上游出口</h2><span id="upstream-status" class="check-pill">待验证</span></div><p>沿整条链路发起 HTTPS 检查。开启地区封锁后会核对出口地区，定期复核也会使用代理流量。</p><div class="result" id="upstream-result"></div><div class="step-actions"><button id="probe" class="button secondary small" type="button"><span data-icon="pulse"></span>测试出网链路</button></div></div></article>
+          </div>
+          <div class="deploy-footer"><div><strong id="deploy-progress">正在读取检查结果</strong><p id="deploy-progress-note">完成各项检查后可以启用网关。</p></div><button id="deploy-power" class="button primary" type="button" disabled><span data-icon="power"></span><span>启用网关</span></button></div>
+        </section>
+        <section class="page" id="activity" aria-labelledby="activity-title" hidden>
+          <header class="page-head"><div><h1 id="activity-title">运行记录</h1><p>查看本地网关的配置、连接与阻断事件。</p></div></header>
+          <article class="card log-card">
+            <div id="last-lock" hidden></div>
+            <div class="log-toolbar">
+              <label class="search-box"><span data-icon="search"></span><input id="log-query" aria-label="搜索运行记录" type="search" placeholder="搜索运行记录"></label>
+              <label><span class="sr-only">操作</span><select id="log-action"><option value="">全部操作</option><option value="allow">放行</option><option value="deny">阻断</option><option value="lock">锁网</option><option value="idle">空闲回收</option><option value="system">系统</option></select></label>
+              <label><span class="sr-only">级别</span><select id="log-level"><option value="">全部级别</option><option value="info">信息</option><option value="success">成功</option><option value="warn">提醒</option><option value="error">错误</option></select></label>
+            </div>
+            <div id="all-events"></div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+  <dialog id="confirm-dialog" aria-labelledby="dialog-title"><form method="dialog"><div class="dialog-head"><span class="card-icon blue" data-icon="shield"></span><button class="icon-button" value="cancel" aria-label="关闭"><span data-icon="x"></span></button></div><h2 id="dialog-title"></h2><div id="dialog-body"></div><div class="dialog-foot"><button class="button secondary" value="cancel">取消</button><button class="button primary" id="dialog-confirm" value="confirm">确认</button></div></form></dialog>
+  <noscript>使用 VMGate 本地控制台需要启用 JavaScript。</noscript>
+</body>
+</html>

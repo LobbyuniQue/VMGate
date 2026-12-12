@@ -1,0 +1,871 @@
+'use strict';
+
+const icons = {
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  route: '<circle cx="5" cy="6" r="2.2"/><circle cx="19" cy="18" r="2.2"/><path d="M7.5 6H16a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h8.5"/>',
+  package: '<path d="m3.5 7.2 8.5-4.7 8.5 4.7v9.5l-8.5 4.8-8.5-4.8z"/><path d="m3.8 7.5 8.2 4.6 8.2-4.6M12 12.1v9M7.8 4.9l8.5 4.7"/>',
+  history: '<path d="M3 11a9 9 0 1 1 2.7 7.5M3 4v7h7m2-4v5l3 2"/>',
+  server: '<rect x="3" y="3.5" width="18" height="7" rx="1.9"/><rect x="3" y="13.5" width="18" height="7" rx="1.9"/><path d="M6.5 7h1m-1 10h1"/>',
+  power: '<path d="M12 2.5v9.8M6.4 5.6a8.4 8.4 0 1 0 11.2 0"/>',
+  monitor: '<rect x="2.5" y="3.5" width="19" height="13.5" rx="2"/><path d="M8 21h8m-4-4v4"/>',
+  gateway: '<rect x="4" y="4" width="16" height="16" rx="3"/><rect x="8" y="8" width="8" height="8" rx="1.5"/><path d="M8 1.5V4m8-2.5V4M8 20v2.5m8-2.5v2.5M1.5 8H4m-2.5 8H4M20 8h2.5M20 16h2.5"/>',
+  globe: '<circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 9h18M3 15h18"/>',
+  lock: '<rect x="4.8" y="10" width="14.4" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v2"/>',
+  'arrow-right': '<path d="M4 12h15m-5.5-5.5L19 12l-5.5 5.5"/>',
+  shield: '<path d="m12 2.5 8 3.2v5.5c0 5-3.2 8.4-8 10.5-4.8-2.1-8-5.5-8-10.5V5.7z"/><path d="m8.5 11.9 2.2 2.2 4.8-4.8"/>',
+  checklist: '<path d="m2.5 6.5 1.8 1.9L7.5 5m3 2h10m-18 9.5 1.8 1.9 3.2-3.4m3 2h10"/>',
+  save: '<path d="M4 3h13l3 3v14H4zM7 3v6h9V3M8 20v-6h8v6"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8.5v.5"/>',
+  spark: '<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z"/>',
+  search: '<circle cx="10" cy="10" r="6.5"/><path d="m15 15 5.5 5.5"/>',
+  download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>',
+  upload: '<path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/>',
+  check: '<path d="m4 12 5 5L20 6"/>',
+  pulse: '<path d="M2 12h5l3-8 4 16 3-8h5"/>',
+  exit: '<path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/>',
+  x: '<path d="m5 5 14 14M19 5 5 19"/>'
+};
+
+const $ = id => document.getElementById(id);
+function decorate(root = document) {
+  for (const item of root.querySelectorAll('[data-icon]')) {
+    if (item.firstChild || !icons[item.dataset.icon]) continue;
+    item.setAttribute('aria-hidden', 'true');
+    item.innerHTML = '<svg viewBox="0 0 24 24" class="ico" focusable="false">' + icons[item.dataset.icon] + '</svg>';
+  }
+}
+function elem(tag, className, value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value !== undefined) node.textContent = value;
+  return node;
+}
+function glyph(name) {
+  const node = elem('span');
+  node.dataset.icon = name;
+  return node;
+}
+const pages = {overview: '网关总览', route: '出网链路', deploy: '部署与检查', activity: '运行记录'};
+const checks = [
+  {key: 'host', name: '宿主机隔离', icon: 'server', waiting: '待检查', done: '已通过'},
+  {key: 'guest', name: '来宾部署回执', icon: 'monitor', waiting: '待导入', done: '已匹配'},
+  {key: 'upstream', name: '上游连通性', icon: 'globe', waiting: '待测试', done: '已通过'}
+];
+let state = null;
+let connected = false;
+let token = '';
+let pending = '';
+let epoch = 0;
+let fetching = false;
+let refreshQueued = false;
+let dirty = false;
+// Keep the version used to populate the form. Background polling replaces state.
+let formBase = null;
+let draftRejected = false;
+let healthReceivedAt = 0;
+let formFingerprint = '';
+let interfaceFingerprint = '';
+let ruleFingerprint = '';
+let noticeTimer = 0;
+let dialogHandler = null;
+let closed = false;
+let connectionNotice = false;
+let sessionExpired = false;
+let failureCount = 0;
+let lastSync = '';
+let unresolvedAction = '';
+let lockOutstanding = '';
+const operations = {
+  save:'正在保存并锁定网关', 'import-hop':'正在导入第二跳', region:'正在切换地区策略',
+  harden:'正在配置宿主机隔离', 'undo-host':'正在撤销宿主机隔离',
+  start:'正在检查并开启网关', stop:'正在锁定网关', quit:'正在锁定并退出',
+  audit:'正在检查宿主机', probe:'正在验证上游出口', kit:'正在生成部署包',
+  refresh:'正在读取网卡', guest:'正在核对来宾回执'
+};
+const changesGateway = new Set(['save','import-hop','region','harden','undo-host','start','stop','quit']);
+const deferPolling = new Set(['save','stop','quit']);
+const reopenHint = '请在宿主机重新打开 VMGate.exe，Linux 使用 start-linux.py。';
+const stageNames = {firstHop:'第一跳', secondHop:'第二跳', exit:'出口核验', dns:'DNS 解析', targetTls:'目标 TLS', total:'总耗时'};
+const actionNames = {allow:'放行', deny:'阻断', lock:'锁网', idle:'空闲回收', system:'系统'};
+
+function showPage(moveFocus = false) {
+  const requested = location.hash.slice(1);
+  const selected = requested === 'domain-rules' ? 'route' : Object.hasOwn(pages, requested) ? requested : 'overview';
+  for (const key of Object.keys(pages)) {
+    $(key).hidden = key !== selected;
+    const link = document.querySelector('nav a[data-page="' + key + '"]');
+    if (key === selected) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  $('crumb').textContent = pages[selected];
+  document.title = pages[selected] + ' · VMGate';
+  if (requested === 'domain-rules') {
+    if (moveFocus) $('domain-rules').focus({preventScroll: true});
+    $('domain-rules').scrollIntoView();
+  } else if (moveFocus) {
+    $('main').focus({preventScroll: true});
+    window.scrollTo(0, 0);
+  }
+}
+function notice(message, kind = '', lasting = false) {
+  connectionNotice = false;
+  clearTimeout(noticeTimer);
+  const node = $('notice');
+  node.textContent = message;
+  node.className = kind;
+  node.hidden = !message;
+  if (message && !lasting) noticeTimer = setTimeout(() => { node.hidden = true; }, 11000);
+}
+function savedConfig() {
+  return state?.config || {};
+}
+function hasRevision() {
+  return typeof state?.revision === 'string' && state.revision.length > 0;
+}
+function hasConflict() {
+  return dirty && (draftRejected || formBase?.revision !== state?.revision);
+}
+function formConfig() {
+  return dirty && formBase ? formBase.config : savedConfig();
+}
+function resetDraft() {
+  dirty = false;
+  draftRejected = false;
+  formFingerprint = '';
+}
+// Compare field names only. Never insert values from credentials into a notice or log.
+function changedFields(base, next) {
+  const fields = [];
+  for (const [key, label] of Object.entries({
+    interfaceAlias:'隔离网卡', listenIp:'监听地址', listenPort:'监听端口',
+    prefixLength:'子网前缀', guestIp:'来宾地址', blockRegions:'地区封锁'
+  })) {
+    if (base[key] !== next[key]) fields.push(label);
+  }
+  for (const [key, label] of [['upstream','上游'], ['secondHop','第二跳']]) {
+    const old = base[key], current = next[key];
+    if (!old || !current) {
+      if (Boolean(old) !== Boolean(current)) fields.push(label + '开关');
+      continue;
+    }
+    for (const [name, title] of [['scheme','协议'], ['host','地址'], ['port','端口']]) {
+      if (old[name] !== current[name]) fields.push(label + title);
+    }
+    if ((old.username || '') !== (current.username || '') || current.password || current.clearPassword ||
+        ['usernameSet','passwordSet'].some(flag => Object.hasOwn(current, flag) && old[flag] !== current[flag])) {
+      fields.push(label + '凭据（已隐藏）');
+    }
+  }
+  const before = new Set(base.allowedRuleIds), after = new Set(next.allowedRuleIds);
+  if (before.size !== after.size || [...before].some(id => !after.has(id))) fields.push('域名放行表');
+  return fields.join('、');
+}
+function renderConflict() {
+  const conflict = hasConflict();
+  $('config-conflict').hidden = !conflict;
+  if (!conflict) return;
+  const newer = hasRevision() && formBase.revision !== state.revision;
+  const remote = changedFields(formBase.config, savedConfig());
+  const local = changedFields(formBase.config, readForm());
+  $('conflict-remote').textContent = !newer ? '等待获取新版配置。'
+    : remote ? '其他页面已修改' + remote + '。' : '配置版本有变，未发现可见字段差异。凭据内容已隐藏。';
+  $('conflict-local').textContent = local ? '本页草稿修改了' + local + '。' : '本页草稿与原配置相同。';
+  $('reload-config').disabled = !connected || Boolean(pending) || !newer;
+}
+function checkedRuleIds() {
+  return Array.from($('rule-rows').querySelectorAll('input:checked'), input => input.value);
+}
+function ruleDataReady() {
+  const catalog = state?.ruleCatalog;
+  const saved = savedConfig().allowedRuleIds;
+  return Array.isArray(catalog) && Array.isArray(saved) && catalog.every(rule => rule &&
+    typeof rule.id === 'string' && typeof rule.domain === 'string' && typeof rule.purpose === 'string' &&
+    ['exact', 'rotating12'].includes(rule.match) && ['anthropic', 'regional'].includes(rule.ipPolicy) && rule.port === 443
+  ) && saved.every(id => catalog.some(rule => rule.id === id));
+}
+function fillRules() {
+  if (!ruleDataReady()) return;
+  const catalog = state.ruleCatalog;
+  const signature = JSON.stringify(catalog);
+  const saved = new Set(savedConfig().allowedRuleIds);
+  const rows = $('rule-rows');
+  if (signature === ruleFingerprint) {
+    if (!dirty) for (const input of rows.querySelectorAll('input')) input.checked = saved.has(input.value);
+    return;
+  }
+  const draft = new Map(Array.from(rows.querySelectorAll('input'), input => [input.value, input.checked]));
+  const fragment = document.createDocumentFragment();
+  for (const rule of catalog) {
+    const row = elem('tr');
+    const host = elem('th');
+    host.scope = 'row';
+    const label = elem('label', 'rule-label');
+    const input = elem('input');
+    input.type = 'checkbox';
+    input.value = rule.id;
+    input.checked = dirty && draft.has(rule.id) ? draft.get(rule.id) : saved.has(rule.id);
+    const name = elem('span');
+    name.append(elem('code', '', rule.domain), elem('small', '', rule.match === 'rotating12'
+      ? '轮换主机 · 前缀为 12 位小写十六进制字符' : '精确匹配'));
+    label.append(input, name);
+    host.append(label);
+    const port = elem('td', 'rule-port', String(rule.port));
+    const purpose = elem('td', 'rule-purpose', rule.purpose);
+    const ip = elem('td', 'rule-ip', rule.ipPolicy === 'anthropic' ? '地区检查 + Anthropic 官方 IP 段' : '地区检查');
+    row.append(host, port, purpose, ip);
+    fragment.append(row);
+  }
+  rows.replaceChildren(fragment);
+  ruleFingerprint = signature;
+}
+function readForm() {
+  return {
+    interfaceAlias: $('interface').value,
+    listenIp: $('listen-ip').value.trim(),
+    listenPort: Number($('listen-port').value),
+    guestIp: $('guest-ip').value.trim(),
+    prefixLength: Number($('prefix').value),
+    upstream: {
+      scheme: $('up-scheme').value, host: $('up-host').value.trim(), port: Number($('up-port').value),
+      username: $('up-user').value, password: $('up-pass').value, clearPassword: $('clear-pass').checked
+    },
+    secondHop: $('hop-toggle').getAttribute('aria-checked') === 'true' ? {
+      scheme:$('hop-scheme').value, host:$('hop-host').value.trim(), port:Number($('hop-port').value),
+      username:$('hop-user').value, usernameSet:Boolean(formConfig().secondHop?.usernameSet),
+      password:$('hop-pass').value, clearPassword:$('clear-hop-pass').checked
+    } : null,
+    blockRegions: Boolean(formConfig().blockRegions),
+    allowedRuleIds: checkedRuleIds()
+  };
+}
+function editableFingerprint(config) {
+  const upstream = config.upstream || {};
+  const hop = config.secondHop;
+  return JSON.stringify([config.interfaceAlias || '', config.listenIp || '', Number(config.listenPort), config.guestIp || '', config.prefixLength ?? 24, Array.isArray(config.allowedRuleIds) ? [...config.allowedRuleIds].sort() : [],
+    upstream.scheme || 'http', upstream.host || '', Number(upstream.port), upstream.username || '', upstream.password || '', Boolean(upstream.clearPassword),
+    hop ? [hop.scheme, hop.host, Number(hop.port), hop.username || '', Boolean(hop.usernameSet),
+      hop.password || '', Boolean(hop.clearPassword)] : null]);
+}
+function showHopFields(on) {
+  $('hop-toggle').setAttribute('aria-checked', String(on));
+  $('hop-fields').hidden = !on;
+  $('hop-host').required = on;
+  $('hop-port').required = on;
+  $('hop-hint').textContent = $('hop-scheme').value === 'https' ? 'HTTPS 证书必须包含所填的公网 IP。'
+    : 'HTTP 和 SOCKS5 的代理认证在第一跳内以明文传输，请使用可信的第一跳。';
+}
+function fillForm() {
+  if (!dirty) formBase = {revision: state.revision, config: savedConfig()};
+  const cfg = formConfig();
+  if (!hasConflict()) fillRules();
+  const up = cfg.upstream || {};
+  const list = Array.isArray(state?.interfaces) ? state.interfaces : [];
+  const aliases = new Map(list.filter(item => item?.alias).map(item => [item.alias, item]));
+  if (cfg.interfaceAlias && !aliases.has(cfg.interfaceAlias)) aliases.set(cfg.interfaceAlias, {alias: cfg.interfaceAlias, ip: cfg.listenIp});
+  if ($('interface').value && dirty && !aliases.has($('interface').value)) aliases.set($('interface').value, {alias: $('interface').value});
+  const opts = Array.from(aliases, ([alias, obj]) => [alias, obj.ip || '', obj.hostOnly, obj.up]);
+  const signature = JSON.stringify(opts);
+  if (signature !== interfaceFingerprint) {
+    const keep = dirty ? $('interface').value : cfg.interfaceAlias;
+    const select = $('interface');
+    select.replaceChildren(new Option('选择宿主机网卡', ''));
+    for (const [alias, ip, hostOnly, up] of opts) {
+      const suffix = hostOnly === false ? ' · 非隔离网卡' : up === false ? ' · 未连接' : '';
+      const opt = new Option((ip ? alias + ' · ' + ip : alias) + suffix, alias);
+      opt.disabled = hostOnly === false || up === false;
+      select.add(opt);
+    }
+    select.value = keep || '';
+    interfaceFingerprint = signature;
+  }
+  const fingerprint = editableFingerprint(cfg);
+  if (!dirty && fingerprint !== formFingerprint) {
+    $('interface').value = cfg.interfaceAlias || '';
+    $('listen-ip').value = cfg.listenIp || '';
+    $('listen-port').value = cfg.listenPort || '';
+    $('guest-ip').value = cfg.guestIp || '';
+    $('prefix').value = cfg.prefixLength ?? 24;
+    $('up-scheme').value = up.scheme || 'http';
+    $('up-host').value = up.host || '';
+    $('up-port').value = up.port || '';
+    $('up-user').value = up.username || '';
+    $('up-pass').value = '';
+    $('clear-pass').checked = false;
+    const hop = cfg.secondHop || {};
+    $('hop-scheme').value = hop.scheme || 'https';
+    $('hop-host').value = hop.host || '';
+    $('hop-port').value = hop.port || '443';
+    $('hop-user').value = '';
+    $('hop-pass').value = '';
+    $('clear-hop-pass').checked = false;
+    showHopFields(Boolean(cfg.secondHop));
+    formFingerprint = fingerprint;
+  }
+  $('up-pass').placeholder = up.passwordSet ? '留空以保留已存密码' : '未填写';
+  $('clear-pass-row').hidden = !up.passwordSet;
+  $('hop-user').placeholder = cfg.secondHop?.usernameSet ? '已保存，可填写新用户名' : '未填写';
+  $('hop-pass').placeholder = cfg.secondHop?.passwordSet ? '留空以保留已存密码' : '未填写';
+  $('clear-hop-pass-row').hidden = !cfg.secondHop?.passwordSet && !cfg.secondHop?.usernameSet;
+}
+function markDirty() {
+  dirty = hasConflict() || editableFingerprint(readForm()) !== editableFingerprint(formConfig());
+  controls();
+}
+function valid(value) {
+  return value === true || value?.ok === true;
+}
+function failed(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value.pending === true || value.message === '尚未检查') return false;
+  return value.ok === false && Boolean(value.message || value.checks?.length || value.error);
+}
+function statusOf(key) { return connected ? state?.verification?.[key] : undefined; }
+function isOnline() { return connected && state?.status?.online === true; }
+function serverBusy() { return connected && state?.status?.busy === true; }
+function canStop() {
+  return isOnline() || Boolean(lockOutstanding) || ['start','stop','region','quit'].includes(pending)
+    || (!pending && serverBusy());
+}
+function renderOperation() {
+  const active = isOnline();
+  const transition = changesGateway.has(pending);
+  const description = operations[pending] || (serverBusy() ? '本地服务正在执行其他检查或操作' : '');
+  const progress = $('operation-status');
+  progress.hidden = !connected || !description;
+  if (!progress.hidden) progress.textContent = description + (deferPolling.has(pending) ? '，请等待服务确认。' : '，页面会继续更新状态。');
+  $('lock-alert').hidden = !connected || !lockOutstanding;
+  $('retry-lock').disabled = !connected || pending === 'stop' || pending === 'quit';
+  if (!$('lock-alert').hidden) {
+    $('lock-explanation').textContent = active ? '锁定结果未确认。网关仍在线，请立即重试锁定。'
+      : '上次锁定结果未确认。请等待服务核对入口状态，或重试锁定。';
+  }
+  document.querySelector('.topology').classList.toggle('online', active && !transition);
+  $('state-badge').querySelector('b').textContent = closed ? '网关已锁定' : !connected ? '状态未知'
+    : transition ? '操作中' : active ? '网关在线' : '网关已锁定';
+  $('route-summary').textContent = closed ? '网关已锁定。重新运行 VMGate 可打开控制台。'
+    : !connected ? '等待本地控制服务确认当前链路和网关状态。'
+    : transition ? description + '，请等待操作结果。'
+    : active ? '代理入口已打开，仅允许指定来宾使用此链路。' : '代理入口已关闭。完成检查并启用后，来宾才可出网。';
+  $('deploy-progress').textContent = !connected ? '当前检查结果待确认'
+    : transition ? description : active ? '网关在线' : '已完成 ' + checks.filter(item => valid(statusOf(item.key))).length + ' 项检查，共 3 项';
+}
+function readiness() {
+  return checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions || state?.country?.ready === true);
+}
+function controls() {
+  const busy = Boolean(pending) || serverBusy();
+  const active = isOnline();
+  const ok = connected && Boolean(state);
+  const writable = ok && hasRevision();
+  const conflict = hasConflict();
+  renderConflict();
+  renderOperation();
+  const canStart = writable && readiness() && !dirty && !busy;
+  const badge = $('control-state');
+  badge.className = 'controller ' + (connected ? 'connected' : 'error');
+  const connection = closed ? '控制台已退出' : connected ? '已连接本地服务' : sessionExpired ? '会话已过期'
+    : failureCount >= 3 ? '本地服务失联' : failureCount ? '暂时失联' : '正在连接';
+  badge.replaceChildren(elem('i', 'dot'), document.createTextNode(connection));
+  const stop = canStop();
+  for (const [id, label] of [['power', $('power-label')], ['deploy-power', $('deploy-power').lastElementChild]]) {
+    $(id).disabled = !ok || (stop ? (!token || pending === 'stop' || pending === 'quit') : !canStart);
+    $(id).className = 'button ' + (stop ? 'danger' : 'primary');
+    label.textContent = closed ? '已退出' : !ok ? '网关状态待确认' : pending === 'stop' || pending === 'quit' ? '正在锁定…' : pending === 'start' ? '取消启动' : stop ? '立即锁定' : '启用网关';
+    $(id).title = !ok ? '请连接本地控制台' : stop ? '关闭网关及现有代理连接' : dirty ? '先保存或撤销链路编辑' : canStart ? '开启来宾出网' : '请先完成部署与检查';
+  }
+  const rulesReady = ruleDataReady();
+  const total = $('rule-rows').childElementCount;
+  const showRules = total > 0 && rulesReady;
+  $('rules-table').hidden = !showRules;
+  const count = showRules ? '已选 ' + checkedRuleIds().length + ' / ' + total : '';
+  if ($('rule-count').textContent !== count) $('rule-count').textContent = count;
+  const ruleStatus = !connected ? (total ? '连接已断开，表中保留上次读取的规则和当前选择。' : '连接宿主机服务后可读取规则。')
+    : !rulesReady ? '规则数据不完整，请确认控制台与宿主机服务版本一致。'
+    : total ? '' : '当前版本未提供域名放行规则。';
+  if ($('rules-status').textContent !== ruleStatus) $('rules-status').textContent = ruleStatus;
+  $('rules-status').hidden = !ruleStatus;
+  $('save-bottom').disabled = $('save').disabled = !writable || conflict || !rulesReady || !dirty || busy;
+  $('undo').disabled = !ok || !dirty || Boolean(pending) || (conflict && $('reload-config').disabled);
+  $('undo').textContent = conflict ? '放弃草稿并载入新版' : '撤销未保存编辑';
+  $('preset').disabled = !writable || Boolean(pending);
+  $('hop-toggle').disabled = !writable || Boolean(pending);
+  $('refresh-ifaces').disabled = !ok || busy;
+  $('quit').disabled = !ok || pending === 'quit';
+  $('region-toggle').disabled = !writable || busy || dirty;
+  $('region-toggle').title = dirty ? '请先保存或撤销链路编辑'
+    : (savedConfig().blockRegions ? '关闭地区封锁' : '开启地区封锁') + (active ? '。将关闭现有连接，通过复核后自动恢复出网。' : '。网关将保持锁定。');
+  for (const id of ['import-hop','audit','harden','undo-host','kit','attest','probe']) {
+    $(id).disabled = !ok || busy || dirty || (['import-hop','harden','undo-host'].includes(id) && !writable);
+    $(id).title = dirty ? '请先保存或撤销链路编辑' : '';
+  }
+  const hostReady = valid(statusOf('host'));
+  $('kit').disabled = !ok || busy || dirty || !hostReady;
+  $('kit-gate').textContent = !ok ? '宿主隔离检查结果待确认。' : dirty ? '请先保存或撤销链路编辑，再检查宿主隔离。'
+    : hostReady ? '导出时会再次检查宿主机隔离，确认专属网关端口受保护。'
+      : '请先应用宿主机隔离规则并通过上一步检查，再下载来宾部署包。';
+  $('form-message').textContent = !ok ? '连接本地控制台后可核对和编辑当前配置。'
+    : !writable ? '服务未提供配置版本。请重新打开新版 VMGate 控制台。'
+    : conflict ? '配置有冲突，草稿已保留。请先核对页面顶部的变更。'
+    : dirty ? '有未保存的修改。保存链路后，网关将锁定并要求重新检查。' : '配置已同步。修改并保存后需重新检查链路。';
+  $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。';
+  $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
+  for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
+}
+function renderMigration() {
+  const plan = connected && state?.migration;
+  const panel = $('migration');
+  const items = $('migration-items');
+  items.replaceChildren();
+  panel.hidden = !plan || !(plan.items?.length || plan.pending || plan.warning || state.historyError);
+  if (panel.hidden) return;
+  const changes = {renamed:'原网卡已改名', recreated:'同名网卡标识已变', selection:'原接口与当前选择不同',
+    network:'网络参数已变', same:'当前配置', unverified:'网卡待核对'};
+  const owners = {managed:'VMGate', absent:'未发现', foreign:'其他归属', unknown:'归属待核对'};
+  let review = Boolean(plan.pending || plan.warning || state.historyError);
+  if (plan.pending) {
+    const operation = plan.pending.action === 'harden' ? '配置' : '撤销';
+    items.append(elem('p','review',plan.pending.alias + ' · ' + plan.pending.guest + ' 的' + operation + '结果待复核。请在相应配置下检查宿主机。'));
+  }
+  if (plan.warning || state.historyError) items.append(elem('p','review',plan.warning || state.historyError));
+  for (const row of plan.items || []) {
+    const warn = row.change !== 'same' || !row.ok || row.rules.some(rule => ['foreign','unknown'].includes(rule.owner));
+    review ||= warn;
+    const block = elem('div','migration-entry');
+    const label = [changes[row.change],row.alias,row.guest + ' → ' + row.gateway + ':' + row.port].join(' · ');
+    block.append(elem('strong',warn ? 'review' : '',label),
+      elem('p','', '网卡 GUID ' + row.guid + ' · ' + eventTime(row.time) + (row.ok ? ' 检查通过' : ' 检查未通过')));
+    for (const rule of row.rules) block.append(elem('code','',rule.name + ' · ' + owners[rule.owner]));
+    items.append(block);
+  }
+  $('migration-title').textContent = review ? '宿主部署记录 · 有变更或待核对项' : '宿主部署记录 · 查看网卡和规则归属';
+  panel.classList.toggle('review', review);
+}
+function renderCheckResults(key) {
+  const result = $(key + '-result');
+  result.replaceChildren();
+  const value = statusOf(key);
+  if (!value || typeof value !== 'object') return;
+  const message = value.message || value.error;
+  if (message && message !== '尚未检查') result.append(elem('p', failed(value) ? 'failed' : '', message));
+  if (key === 'upstream') {
+    const timings = value.timingsMs || value.result?.timingsMs || {};
+    const stage = value.failedStage;
+    if (Object.hasOwn(stageNames, stage)) result.append(elem('p','failed','失败阶段 · ' + stageNames[stage]));
+    const list = elem('dl','probe-times');
+    for (const [id, name] of Object.entries(stageNames)) {
+      const ms = timings[id];
+      if (!Number.isSafeInteger(ms) || ms < 0) continue;
+      const item = elem('div', stage === id ? 'failed' : '');
+      item.append(elem('dt','', name), elem('dd','', ms.toLocaleString('zh-CN') + ' ms'));
+      list.append(item);
+    }
+    if (list.childElementCount) {
+      result.append(list, elem('small','check-detail','各阶段可能重叠，总耗时按实际经过时间计算。'));
+    }
+  }
+  const entries = Array.isArray(value.checks) ? value.checks : [];
+  if (!entries.length) return;
+  const list = elem('ul');
+  for (const entry of entries) {
+    if (typeof entry === 'string') list.append(elem('li', '', entry));
+    else if (entry && typeof entry === 'object') {
+      const names = {adapter:'隔离网卡与地址',ics:'Internet 连接共享',bridge:'网络桥接',nat:'重叠 NAT 网段',hns:'Hyper-V 管理网络',firewall:'防火墙配置',forwarding:'IPv4 / IPv6 转发',ready:'维护锁定状态'};
+      const text = [entry.ok === true ? '通过' : entry.ok === false ? '未通过' : '', names[entry.id] || entry.label || entry.name || entry.title || entry.key, entry.message || entry.detail].filter(Boolean).join(' · ');
+      if (text) list.append(elem('li', entry.ok === false ? 'failed' : '', text));
+    }
+  }
+  if (list.childElementCount) result.append(list);
+}
+function eventKind(level) {
+  switch (String(level || '').toLowerCase()) {
+    case 'error': case 'fail': case 'failed': case 'deny': case 'blocked': return 'error';
+    case 'warning': case 'warn': case 'block': return 'warn';
+    case 'ok': case 'success': case 'allow': return 'success';
+    default: return 'info';
+  }
+}
+function eventTime(raw) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  const stamp = typeof raw === 'number' && raw < 100000000000 ? raw * 1000 : raw;
+  const date = new Date(stamp);
+  if (Number.isNaN(date.valueOf())) return String(raw);
+  return date.toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+}
+function updateHealth() {
+  const health = connected && state?.health;
+  $('health-policy').hidden = !health;
+  if (!health) return;
+  const elapsed = Math.floor((performance.now() - healthReceivedAt) / 1000);
+  for (const key of ['host', 'upstream']) {
+    const result = health[key];
+    const timestamp = result?.lastSuccessAt;
+    const remaining = Number.isFinite(result?.remaining) ? Math.max(0, result.remaining - elapsed) : null;
+    const details = timestamp ? '上次通过 ' + eventTime(timestamp) : '暂无通过记录';
+    const expiry = remaining === null ? '' : remaining === 0 ? ' · 已到期' : ' · 剩余 ' + remaining + ' 秒';
+    for (const node of document.querySelectorAll('[data-health="' + key + '"]')) {
+      node.textContent = details + expiry;
+      node.classList.toggle('due', remaining !== null && remaining <= health.interval);
+    }
+  }
+}
+function paintLog(container, entries, emptyMessage) {
+  const rows = document.createDocumentFragment();
+  for (const entry of entries) {
+    const row = elem('div', 'log-row');
+    const type = eventKind(entry.level);
+    const icon = elem('span', 'log-dot ' + type);
+    icon.title = {success:'成功',error:'错误',warn:'提醒',info:'信息'}[type];
+    const action = Object.hasOwn(actionNames, entry.action) ? actionNames[entry.action] : '';
+    const text = elem('span','log-text');
+    if (action) text.append(elem('b','log-action', action));
+    text.append(document.createTextNode(entry.message || ''));
+    row.append(icon, text, elem('time','log-time',eventTime(entry.time)));
+    rows.append(row);
+  }
+  if (!entries.length) rows.append(elem('p','empty',emptyMessage));
+  container.replaceChildren(rows);
+}
+function renderLogs() {
+  const lock = state?.lastLock;
+  const summary = $('last-lock');
+  summary.hidden = !lock;
+  if (lock) {
+    const where = stageNames[lock.failedStage];
+    summary.replaceChildren(elem('strong','','最近一次锁网'), elem('time','log-time',eventTime(lock.time)),
+      elem('p','',(where ? where + ' · ' : '') + lock.message));
+  }
+  const all = Array.isArray(state?.events) ? [...state.events] : [];
+  const sorted = all.map((event, index) => ({event, index, stamp: Date.parse(event.time) || (typeof event.time === 'number' ? event.time : 0)}))
+    .sort((a, b) => b.stamp - a.stamp || a.index - b.index).map(item => item.event);
+  paintLog($('recent-events'), sorted.slice(0, 3), '运行事件将在这里显示。');
+  const needle = $('log-query').value.toLowerCase().trim();
+  const level = $('log-level').value;
+  const action = $('log-action').value;
+  const filtered = sorted.filter(event => (!level || eventKind(event.level) === level)
+    && (!action || (event.action || 'system') === action)
+    && (!needle || String(event.message || '').toLowerCase().includes(needle)));
+  paintLog($('all-events'),filtered,needle || level ? '没有匹配的记录。' : '暂无运行记录。');
+}
+function render() {
+  const cfg = savedConfig(), up = cfg.upstream || {};
+  document.querySelector('.flow').hidden = !connected;
+  $('flow-guest').textContent = cfg.guestIp || '未指定';
+  $('flow-listen').textContent = cfg.listenIp && cfg.listenPort ? cfg.listenIp + ':' + cfg.listenPort : '未配置';
+  $('flow-upstream').textContent = up.host && up.port ? up.host + ':' + up.port : '未配置';
+  $('flow-protocol').textContent = (up.scheme || 'HTTP').toUpperCase() + ' 代理';
+  const hop = cfg.secondHop;
+  document.querySelector('.flow').classList.toggle('with-hop',Boolean(hop));
+  $('hop-wire').hidden = $('hop-node').hidden = !hop;
+  $('flow-up-name').textContent = hop ? '第一跳代理' : '上游出口';
+  $('flow-hop-protocol').textContent = hop ? hop.scheme.toUpperCase() + ' 代理' : '第二跳';
+  $('flow-hop').textContent = hop ? hop.host + ':' + hop.port : '—';
+  $('region-toggle').setAttribute('aria-checked', String(Boolean(cfg.blockRegions)));
+  $('region-toggle').hidden = !connected;
+  const db = state?.country || {};
+  $('database-status').textContent = !connected ? '地区策略待确认' : db.ready ? '地区库就绪' + (db.version ? ' · ' + db.version : '') : '地区库未就绪';
+  const probe = statusOf('upstream');
+  $('exit-check-summary').textContent = probe?.message && probe.message !== '尚未检查'
+    ? probe.message : connected ? '尚无出口验证结果。' : '当前出口待确认。';
+  let count = 0;
+  const list = $('overview-checks');
+  list.replaceChildren();
+  for (const check of checks) {
+    const value = statusOf(check.key), pass = valid(value), bad = failed(value);
+    if (pass) count++;
+    const css = 'check-pill' + (pass ? ' good' : bad ? ' bad' : '');
+    const label = !connected ? '待确认' : pass ? check.done : bad ? '未通过' : check.waiting;
+    const row = elem('div','mini-row'), name = elem('span');
+    name.append(glyph(check.icon), document.createTextNode(check.name));
+    row.append(name, elem('span',css,label));
+    list.append(row);
+    $(check.key + '-status').className = css;
+    $(check.key + '-status').textContent = label;
+    renderCheckResults(check.key);
+    if (check.key === 'guest') {
+      const time = value?.checkedAt ? ' · 自检 ' + eventTime(value.checkedAt) : '';
+      const detail = connected && value?.clockSkew
+        ? '来宾时钟可能偏快，请校时后重新自检'
+        : '仅反映部署时的状态' + time;
+      row.append(elem('small','check-detail', detail));
+    } else if (connected && state.health) {
+      const detail = elem('small','check-detail');
+      detail.dataset.health = check.key;
+      row.append(detail);
+      $(check.key + '-result').append(detail.cloneNode());
+    }
+  }
+  decorate(list);
+  if (connected && state.health) {
+    $('health-policy').textContent = '在线时每 ' + state.health.interval + ' 秒复核宿主和上游。任一结果超过 ' + state.health.validFor + ' 秒未更新，网关自动锁定。';
+  }
+  updateHealth();
+  $('checks-count').textContent = (connected ? count : '—') + ' / 3';
+  if (connected) fillForm();
+  renderMigration(); renderLogs(); controls();
+}
+function accept(data) {
+  if (!data || !data.config || !data.status) throw new Error('本地服务返回了无效状态。');
+  state = data;
+  healthReceivedAt = performance.now();
+  token = data.token || token;
+  connected = true;
+  sessionExpired = false;
+  lastSync = eventTime(Date.now());
+  failureCount = 0;
+  unresolvedAction = '';
+  if (connectionNotice) notice('');
+  if (lockOutstanding && !pending && data.status.online === false && data.status.running === false && !serverBusy()) {
+    const quitting = lockOutstanding === 'quit';
+    lockOutstanding = '';
+    notice(quitting ? '已确认网关锁定，控制服务仍在运行。请重新退出。' : '已确认网关处于锁定状态。',
+      quitting ? 'warning' : '', quitting);
+  }
+  render();
+}
+async function request(path, options, ms = 45000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    const response = await fetch('/api/' + path, {...options, cache:'no-store', credentials:'same-origin', signal:controller.signal});
+    if (response.status === 403) throw new SessionExpired();
+    if (response.status === 409) throw new RevisionConflict();
+    if (!response.ok) {
+      let message = '请求失败（' + response.status + '）';
+      try { const error = await response.json(); message = error.message || error.error || message; } catch { /* no JSON response */ }
+      throw new Error(message);
+    }
+    return response;
+  } finally { clearTimeout(timer); }
+}
+class SessionExpired extends Error {}
+class RevisionConflict extends Error {}
+function disconnected(message, expired = false) {
+  connected = false;
+  token = '';
+  failureCount++;
+  sessionExpired = sessionExpired || expired;
+  if (message) unresolvedAction = message;
+  const cause = sessionExpired ? '会话已过期，旧页面已停止请求。'
+    : failureCount >= 3 ? '持续无法连接本地服务，页面会继续重试。' : '与本地服务暂时失联，正在重试。';
+  const synced = lastSync ? '上次同步 ' + lastSync + '。' : '尚未完成首次同步。';
+  notice((lockOutstanding ? '锁定结果未确认。' : unresolvedAction) + cause + synced + (sessionExpired || failureCount >= 3 ? reopenHint : ''), 'failure', true);
+  connectionNotice = true;
+  render();
+}
+async function refresh() {
+  // Slow maintenance and checks must not freeze the last successful health snapshot.
+  if (fetching || deferPolling.has(pending) || closed || sessionExpired) return;
+  const issued = epoch;
+  fetching = true;
+  try {
+    const response = await request('state', {}, 8000);
+    const data = await response.json();
+    if (issued === epoch) accept(data);
+  } catch (error) {
+    if (issued === epoch) disconnected('', error instanceof SessionExpired);
+  } finally {
+    fetching = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      await refresh();
+    }
+  }
+}
+function postOptions(body) {
+  return {method:'POST', headers:{'Content-Type':'application/json','X-VMGate-Token':token}, body:JSON.stringify(body)};
+}
+async function action(name, body = {}, fallback = '操作完成。') {
+  const locking = name === 'stop' || name === 'quit';
+  if (!connected || !token || (!locking && pending)) return false;
+  if (!locking && serverBusy()) {
+    notice('本地服务正在处理其他操作，完成后请重试。', 'warning');
+    return false;
+  }
+  const issued = ++epoch;
+  pending = name;
+  controls();
+  try {
+    const res = await request(name, postOptions(body), ['audit','harden','undo-host','kit','start','region','refresh'].includes(name) ? 180000 : 60000);
+    if (issued !== epoch) return false;
+    if (name === 'kit') {
+      if (!(res.headers.get('content-type') || '').includes('zip')) throw new Error('服务未返回来宾部署压缩包。');
+      const url = URL.createObjectURL(await res.blob());
+      const link = elem('a');
+      link.href = url; link.download = 'VMGate-Guest.zip'; document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      if (issued === epoch) notice(fallback);
+    } else {
+      const data = await res.json();
+      if (issued !== epoch) return false;
+      if (data.ok === false) throw new Error(data.message || data.error || '操作未完成。');
+      if (locking) lockOutstanding = name === 'stop' && data.state?.status?.online ? 'stop' : '';
+      if (name === 'quit') {
+        closed=true; connected=false; token='';
+        if (state?.status) state.status.online=false;
+        render(); notice(data.message || '网关已锁定，控制台已退出。', '', true); return true;
+      }
+      if (name === 'save' && dirty && editableFingerprint(body) === editableFingerprint(readForm())) {
+        resetDraft();
+      }
+      if (data.state && token && !sessionExpired) accept(data.state);
+      if (connected && !lockOutstanding) notice(data.message || fallback);
+    }
+    return true;
+  } catch (error) {
+    if (issued === epoch) {
+      if (locking) lockOutstanding = name;
+      if (error instanceof RevisionConflict) {
+        if (name === 'save' && dirty) {
+          draftRejected = true;
+          renderConflict();
+          $('config-conflict').scrollIntoView({block:'nearest'});
+        } else {
+          notice('其他页面已更新配置，本次操作未执行。请核对最新配置后再试。', 'warning', true);
+        }
+      } else if (error instanceof TypeError || error instanceof SessionExpired || error.name === 'AbortError') {
+        disconnected(locking ? '锁定结果未确认。' : '操作结果未确认。', error instanceof SessionExpired);
+      } else {
+        notice(error.message || '操作失败。', 'failure', true);
+      }
+    }
+    return false;
+  } finally {
+    if (issued === epoch) {
+      // Ignore GETs issued mid-operation if their response arrives after the POST.
+      epoch++;
+      pending = '';
+      controls();
+      if (fetching) refreshQueued = true;
+      else await refresh();
+    }
+  }
+}
+function confirmAction(title, text, steps, label, callback) {
+  $('dialog-title').textContent = title;
+  const body = $('dialog-body');
+  body.replaceChildren(elem('p','',text));
+  if (steps?.length) {
+    const list = elem('ol');
+    for (const step of steps) list.append(elem('li','',step));
+    body.append(list);
+  }
+  dialogHandler = callback;
+  $('dialog-confirm').textContent = label;
+  $('confirm-dialog').returnValue = '';
+  $('confirm-dialog').showModal();
+  $('confirm-dialog').querySelector('.dialog-foot button[value="cancel"]').focus();
+}
+function submitForm() {
+  if (!connected || pending || !dirty || !hasRevision() || hasConflict() || !ruleDataReady()) return;
+  if (!$('config-form').reportValidity()) return;
+  const cfg = readForm();
+  if (cfg.upstream.clearPassword && cfg.upstream.password) {
+    notice('请输入新密码或选择移除已存密码。', 'warning');
+    $('up-pass').focus();
+    return;
+  }
+  if (cfg.secondHop?.clearPassword && (cfg.secondHop.username || cfg.secondHop.password)) {
+    notice('请先取消移除身份验证，再填写新的第二跳凭据。', 'warning');
+    $('clear-hop-pass').focus();
+    return;
+  }
+  action('save', {...cfg, revision:formBase.revision}, '已保存出网链路。');
+}
+function power() {
+  if (canStop()) action('stop', {}, '网关已锁定。');
+  else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
+}
+decorate();
+showPage();
+window.addEventListener('hashchange', () => showPage(true));
+$('power').addEventListener('click',power);
+$('deploy-power').addEventListener('click',power);
+$('retry-lock').addEventListener('click',() => action('stop', {}, '网关已锁定。'));
+$('quit').addEventListener('click',() => confirmAction('锁定网关并退出程序', '现有代理连接将断开，来宾将保持断网。重新打开 VMGate 后可再次启用网关。', [], '断网并退出', () => action('quit')));
+$('config-form').addEventListener('input',markDirty);
+$('config-form').addEventListener('change',markDirty);
+$('config-form').addEventListener('submit',event => { event.preventDefault(); submitForm(); });
+$('refresh-ifaces').addEventListener('click',() => action('refresh',{},'网卡列表已更新。'));
+$('hop-toggle').addEventListener('click',() => { showHopFields($('hop-toggle').getAttribute('aria-checked') !== 'true'); markDirty(); });
+$('hop-scheme').addEventListener('change',() => showHopFields(true));
+$('import-hop').addEventListener('click',() => {
+  if (dirty || pending || !hasRevision()) return;
+  const revision = state.revision;
+  confirmAction('导入 SakuraCat 的固定第二跳',
+    '将读取本机 SakuraCat 中唯一启用的自配链式代理，保存为 VMGate 的第二跳，并立即锁定网关。其他链路设置保留。',
+    ['在“部署与检查”测试出网链路，查看实测出口地区。', '重新启用后，来宾联网和定期出口检测都会使用该代理的流量。'],
+    '导入并锁定', () => { if (!dirty && !pending) action('import-hop', {revision}, '已导入固定第二跳，网关已锁定。'); });
+});
+$('interface').addEventListener('change',() => {
+  const iface = state?.interfaces?.find(obj => obj.alias === $('interface').value);
+  if (iface?.ip) $('listen-ip').value = iface.ip;
+  if (iface?.prefixLength) $('prefix').value = iface.prefixLength;
+  markDirty();
+});
+$('preset').addEventListener('click',() => {
+  $('up-scheme').value='http'; $('up-host').value='127.0.0.1'; $('up-port').value='12450'; $('up-user').value=''; $('up-pass').value='';
+  $('clear-pass').checked = Boolean(formConfig().upstream?.passwordSet);
+  markDirty();
+  notice('已填写 SakuraCat 的本地 HTTP 代理，保存后生效。');
+});
+function undoDraft() {
+  const discard = () => {
+    if (!connected || pending || (hasConflict() && $('reload-config').disabled)) return;
+    resetDraft();
+    fillForm();
+    controls();
+  };
+  if (!hasConflict()) return discard();
+  confirmAction('放弃本页草稿并载入新版？',
+    '未保存的编辑和刚输入的凭据将清除。已保存的配置和网关运行状态保持不变。',
+    [], '放弃并载入', discard);
+}
+$('undo').addEventListener('click', undoDraft);
+$('reload-config').addEventListener('click', undoDraft);
+$('region-toggle').addEventListener('click',() => {
+  if (dirty || pending || !hasRevision()) return;
+  if (isOnline()) notice('正在切换地区策略：现有连接将关闭，复核通过后恢复出网。');
+  action('region',{enabled: !savedConfig().blockRegions, revision:state.revision},'地区策略已更新。');
+});
+$('audit').addEventListener('click',() => action('audit',{},'宿主机检查已完成。'));
+$('probe').addEventListener('click',() => action('probe',{},'上游验证已完成。'));
+$('kit').addEventListener('click',() => action('kit',{},'已下载来宾部署包，执行后请导入回执。'));
+function confirmHostChange(name) {
+  if (!connected || pending || dirty || !hasRevision()) return;
+  const {revision, config} = state;
+  const undo = name === 'undo-host';
+  confirmAction(undo ? '撤销宿主机配置' : '配置宿主机隔离',
+    undo ? '将锁定网关，并撤销 VMGate 对所选宿主机接口应用的设置。请确认其他来宾的联网安排。'
+      : '将在宿主机为所选接口应用隔离设置。Linux 的规则覆盖整座网桥，请使用该来宾的专用网桥。请核对接口和地址，并保留本机控制台访问。',
+    [config.interfaceAlias || '未指定接口','宿主入口 ' + (config.listenIp || '—') + ':' + (config.listenPort || '—'),
+      '来宾 ' + (config.guestIp || '—') + '。这些设置可能影响同一网段内的其他来宾。'],
+    undo ? '锁定并撤销' : '应用隔离设置',
+    () => action(name, {revision}, undo ? '宿主机配置已撤销。' : '宿主机隔离已配置。'));
+}
+$('harden').addEventListener('click',() => confirmHostChange('harden'));
+$('undo-host').addEventListener('click',() => confirmHostChange('undo-host'));
+$('confirm-dialog').addEventListener('close',() => {
+  const fn = dialogHandler;
+  dialogHandler = null;
+  if ($('confirm-dialog').returnValue === 'confirm' && fn) fn();
+});
+$('attest').addEventListener('click',() => $('receipt').click());
+$('receipt').addEventListener('change',async () => {
+  const file = $('receipt').files[0];
+  $('receipt').value = '';
+  if (!file) return;
+  try {
+    if (file.size > 30000) throw new Error('回执过大，请选择来宾生成的 VMGate-Receipt.json。');
+    const receipt = JSON.parse((await file.text()).replace(/^\uFEFF/,''));
+    if (!receipt || Array.isArray(receipt) || typeof receipt !== 'object') throw new Error();
+    await action('guest',{receipt},'来宾回执已匹配。');
+  } catch (error) { notice(error instanceof SyntaxError || !error.message ? '请选择来宾生成的有效 JSON 回执。' : error.message, 'failure', true); }
+});
+$('log-query').addEventListener('input',renderLogs);
+$('log-level').addEventListener('change',renderLogs);
+$('log-action').addEventListener('change',renderLogs);
+document.addEventListener('visibilitychange',() => { if (!document.hidden) refresh(); });
+controls();
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+setInterval(() => { if (!document.hidden && connected) updateHealth(); }, 1000);

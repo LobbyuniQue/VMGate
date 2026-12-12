@@ -1,0 +1,86 @@
+"""Read-only integration check against an unpacked Windows release and live local upstream."""
+import argparse
+import http.client
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from urllib.parse import urlsplit
+import zipfile
+
+
+def smoke(root, with_sakuracat_hop=False):
+    with tempfile.TemporaryDirectory() as userdir:
+        p = subprocess.Popen([str(root/"runtime/python.exe"), "-B", str(root/"app/app.py"),
+                              "--no-browser","--emit-entry","--state-dir", userdir],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            url = urlsplit(p.stdout.readline().strip())
+            assert url.hostname == "127.0.0.1" and url.path == "/open"
+            def req(method, path, headers=None, body=None):
+                conn = http.client.HTTPConnection(url.hostname, url.port, timeout=110)
+                try:
+                    conn.request(method, path, body=body, headers=headers or {})
+                    resp = conn.getresponse()
+                    return resp.status, dict(resp.getheaders()), resp.read()
+                finally:
+                    conn.close()
+            status, headers, _ = req("GET", url.path + "?" + url.query)
+            assert status == 303
+            credentials = {"Cookie":headers["Set-Cookie"].split(";")[0]}
+            status, _, data = req("GET", "/api/state", credentials)
+            state = json.loads(data)
+            assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
+            assert state["config"]["guestIp"].endswith(".20")
+            credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
+            for path in ["/","/style.css","/app.js"]:
+                status, _, content = req("GET", path, credentials)
+                assert status == 200 and len(content) > 1000
+            status, _, data = req("POST","/api/kit", credentials, b"{}")
+            if status == 400:
+                assert not json.loads(data)["state"]["verification"]["host"]["ok"]
+                print("Portable UI OK; unprotected host correctly refused guest ZIP.")
+            else:
+                assert status == 200
+                with zipfile.ZipFile(io.BytesIO(data)) as guest:
+                    spec = json.loads(guest.read("gateway.json"))
+                    assert "upstream" not in spec and "pairingId" in spec
+                    assert "VMGate-Receipt.json" not in guest.namelist()
+                    print("Portable UI and protected-host guest ZIP OK.")
+            status, _, data = req("POST","/api/start", credentials,json.dumps({"revision":state["revision"]}).encode())
+            assert status == 400 and not json.loads(data)["state"]["status"]["running"]
+            status, _, data = req("POST","/api/probe", credentials,b"{}")
+            result = json.loads(data)
+            assert status == 400, "Strict mode accepted a local mixed proxy with no fixed exit."
+            assert not result["state"]["status"]["running"]
+            print("Default local mixed proxy correctly refused while strict mode is active.")
+            if with_sakuracat_hop:
+                status, _, data = req("POST","/api/import-hop", credentials,
+                                      json.dumps({"revision":state["revision"]}).encode())
+                assert status == 200, json.loads(data).get("message")
+                status, _, data = req("POST","/api/probe", credentials,b"{}")
+                result = json.loads(data)
+                assert status == 200, result.get("message")
+                upstream = result["state"]["verification"]["upstream"]["result"]
+                assert upstream["exitCountry"] and not result["state"]["status"]["running"]
+                print("Fixed relay exit verified while the guest listener stayed closed.")
+            status, _, data = req("POST","/api/audit", credentials,b"{}")
+            inspected = json.loads(data)["state"]
+            print("Host audit:", [(v["id"],v["ok"]) for v in inspected["verification"]["host"]["checks"]])
+            assert not inspected["status"]["running"]
+            assert req("POST","/api/quit", credentials,b"{}")[0] == 200
+            assert p.wait(timeout=10) == 0
+            print("Guarded startup and clean quit OK.")
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                p.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("release",type=Path)
+    parser.add_argument("--with-sakuracat-hop", action="store_true")
+    args = parser.parse_args()
+    smoke(args.release.resolve(),args.with_sakuracat_hop)

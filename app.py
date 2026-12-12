@@ -1,0 +1,218 @@
+"""Loopback-only desktop control server. Double-click VMGate.exe to launch."""
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+import webbrowser
+
+from controller import Controller, ROOT, RevisionConflict
+from settings import atomic_write, local_directory
+
+
+class LocalPanel(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+    request_queue_size = 24
+
+    def __init__(self, controller):
+        self.ctrl = controller
+        self.ticket, self.cookie, self.token = (secrets.token_urlsafe(32) for _ in range(3))
+        self.session_name = "vmgate_" + secrets.token_hex(8)
+        self.capacity = threading.BoundedSemaphore(32)
+        super().__init__(("127.0.0.1", 0), Handler)
+        self.authority = f"127.0.0.1:{self.server_port}"
+        self.origin = "http://" + self.authority
+        self.entry = self.origin + "/open?key=" + self.ticket
+
+    def process_request(self, request, address):
+        if not self.capacity.acquire(False):
+            request.close()
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.capacity.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.capacity.release()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "VMGate"
+    sys_version = ""
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(8)
+
+    def log_message(self, *args):
+        pass  # The launcher URL contains an access ticket.
+
+    def reply(self, status, data=b"", mime="application/json; charset=utf-8", headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+        for key, val in (headers or {}).items():
+            self.send_header(key, val)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def json_reply(self, status, obj):
+        self.reply(status, json.dumps(obj, ensure_ascii=False).encode())
+
+    def trusted_host(self):
+        return (self.client_address[0] == "127.0.0.1" and
+                self.headers.get_all("Host") == [self.server.authority] and
+                self.headers.get("Origin", self.server.origin) == self.server.origin)
+
+    def authenticated(self):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+            value = cookie[self.server.session_name].value
+            return value.isascii() and secrets.compare_digest(value, self.server.cookie)
+        except (KeyError, ValueError):
+            return False
+
+    def do_GET(self):
+        if not self.trusted_host():
+            return self.reply(403)
+        path = urlsplit(self.path)
+        if path.path == "/open":
+            key = parse_qs(path.query).get("key", [""])[0]
+            if not key.isascii() or not secrets.compare_digest(key, self.server.ticket):
+                return self.reply(403)
+            cookie = f"{self.server.session_name}={self.server.cookie}; Path=/; HttpOnly; SameSite=Strict"
+            return self.reply(303, headers={"Location":"/", "Set-Cookie":cookie})
+        if not self.authenticated():
+            return self.reply(403, "请通过本机 VMGate 启动器打开控制台。".encode(), "text/plain; charset=utf-8")
+        if path.path == "/api/state":
+            return self.json_reply(200, {**self.server.ctrl.state(), "token":self.server.token})
+        static = {"/":("index.html","text/html; charset=utf-8"), "/index.html":("index.html","text/html; charset=utf-8"),
+                  "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
+        if path.path not in static:
+            return self.reply(404)
+        name, mime = static[path.path]
+        try:
+            self.reply(200, (ROOT/"ui"/name).read_bytes(), mime)
+        except FileNotFoundError:
+            self.reply(404)
+
+    def do_POST(self):
+        supplied = self.headers.get("X-VMGate-Token", "")
+        if not (self.trusted_host() and self.authenticated() and supplied.isascii()
+                and secrets.compare_digest(supplied, self.server.token)):
+            return self.reply(403)
+        action = self.path.removeprefix("/api/")
+        if not self.path.startswith("/api/") or action not in {
+                "save","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit"}:
+            return self.reply(404)
+        if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
+            return self.reply(415)
+        try:
+            lengths = self.headers.get_all("Content-Length") or []
+            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or int(lengths[0]) > 32768:
+                return self.reply(413)
+            payload = json.loads(self.rfile.read(int(lengths[0])))
+            if not isinstance(payload, dict):
+                raise ValueError("需要 JSON 对象。")
+            if action == "quit":
+                self.server.ctrl.lock_gateway()
+                self.json_reply(200, {"ok":True, "message":"网关已断网，程序已退出。"})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            result = self.server.ctrl.perform(action, payload)
+            if isinstance(result, bytes):
+                return self.reply(200, result, "application/zip",
+                                  {"Content-Disposition":'attachment; filename="VMGate-Guest.zip"'})
+            self.json_reply(200, dict(ok=True, message=result, state=self.server.ctrl.state()))
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        except RevisionConflict as exc:
+            self.json_reply(409, dict(ok=False, message=str(exc), state=self.server.ctrl.state()))
+        except Exception as exc:
+            self.json_reply(400, dict(ok=False, message=self.server.ctrl.public_error(exc),
+                                      state=self.server.ctrl.state()))
+
+
+@contextlib.contextmanager
+def instance_lock(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = (directory/"instance.lock").open("a+b")
+    if file.tell() == 0:
+        file.write(b"0")
+        file.flush()
+    try:
+        file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        file.close()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        file.close()
+
+
+def run(directory, browse, emit=False):
+    import re
+    entry = directory / "console.url.txt"
+    with instance_lock(directory) as first:
+        if not first:
+            for _ in range(30):
+                try:
+                    url = entry.read_text("ascii")
+                    if re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/open\?key=[a-zA-Z0-9_-]{40,50}", url):
+                        if emit:
+                            print(url, flush=True)
+                        if browse:
+                            webbrowser.open(url)
+                        return
+                except OSError:
+                    pass
+                time.sleep(.1)
+            raise RuntimeError("控制台正在启动，请稍后重新打开。")
+        ctrl = Controller(directory)
+        with LocalPanel(ctrl) as server:
+            atomic_write(entry, server.entry.encode("ascii"))
+            try:
+                if emit:
+                    print(server.entry, flush=True)
+                if browse:
+                    webbrowser.open(server.entry)
+                server.serve_forever(poll_interval=.25)
+            finally:
+                entry.unlink(missing_ok=True)
+                ctrl.close()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--no-browser", action="store_true")
+    p.add_argument("--emit-entry", action="store_true", help="Write the local desktop login URL to the launching terminal.")
+    p.add_argument("--state-dir", type=Path, default=local_directory())
+    args = p.parse_args()
+    run(args.state_dir, not args.no_browser, args.emit_entry)

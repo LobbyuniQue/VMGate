@@ -1,0 +1,18 @@
+IP Geolocation by DB-IP — https://db-ip.com/
+DB-IP IP to Country Lite, December 2026, 711243 ranges.
+Source: https://db-ip.com/db/download/ip-to-country-lite
+Data: https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+License: Creative Commons Attribution 4.0 International
+https://creativecommons.org/licenses/by/4.0/
+The bundled CSV is the unmodified decompressed file.
+SHA-256 (CSV): e6737dffa9fa0b5586ae25ccfebfd8fcc3d81bcc85e842735d414495a1c50fa0
+
+Python 3.14.11, Windows x64 embeddable distribution, Python Software Foundation.
+https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip
+The Windows package includes the runtime license in runtime/LICENSE.txt.
+The runtime search path is configured for the included application.
+
+Regional service domains derived from v2fly/domain-list-community (MIT).
+Pinned release: https://github.com/v2fly/domain-list-community/releases/tag/20261210040053
+The compiled CN category and VMGate regional suffix additions ship in data/cn-services.txt.
+The full upstream license is in data/cn-services-LICENSE.txt.

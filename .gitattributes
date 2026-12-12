@@ -1,0 +1,4 @@
+# Preserve byte-level checksums, including embedded licenses and guest scripts.
+* -text
+*.py diff=python
+*.csv -diff
