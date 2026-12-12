@@ -4,7 +4,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec python3 - "$root" "$@" <<'PY'
 import ipaddress, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
-GUEST_BUILD = 2
+GUEST_BUILD = 3
 REMOVAL_ONLY = False
 P = pathlib.Path
 kit = P(sys.argv[1])

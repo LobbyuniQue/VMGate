@@ -8,16 +8,16 @@ using System.Windows.Forms;
 
 sealed class ReleaseSwitch {
     const string Portable = "VMGate-Windows-x64";
-    internal const string Stable = "v1.2", RC = "v1.2-rc.5";
-    const string StableZip = "715F3901B8E56E3CE71B5474216F56336DF459E94C90BECFBD983A599FC2CB34";
-    const string RcZip = ReleasePin.Candidate;
+    internal const string Previous = "v1.2", CurrentRelease = "v1.3";
+    const string PreviousZip = "715F3901B8E56E3CE71B5474216F56336DF459E94C90BECFBD983A599FC2CB34";
+    const string CurrentZip = ReleasePin.Candidate;
     readonly string root, folder, profile, backups, stages;
     readonly Action<string,string> move;
     internal readonly string Install;
 
     internal ReleaseSwitch(string location, string userProfile, Action<string,string> moveDirectory) {
         var here = new DirectoryInfo(location);
-        if (here.Name != RC || here.Parent == null || here.Parent.Name != "04-发布" ||
+        if (here.Name != CurrentRelease || here.Parent == null || here.Parent.Name != "04-发布" ||
                 here.Parent.Parent == null || here.Parent.Parent.Name != "工作区" ||
                 here.Parent.Parent.Parent == null || !Path.IsPathRooted(userProfile))
             throw new IOException("请在原发行目录中打开版本切换工具。");
@@ -28,8 +28,8 @@ sealed class ReleaseSwitch {
         InspectPath(here.Parent.FullName);
         root = Path.Combine(project, "release");
         folder = here.FullName;
-        stages = Path.Combine(work.FullName, "02-构建", RC, "切换准备");
-        backups = Path.Combine(project, "备份区", "05-切换前副本", RC);
+        stages = Path.Combine(work.FullName, "02-构建", CurrentRelease, "切换准备");
+        backups = Path.Combine(project, "备份区", "05-切换前副本", CurrentRelease);
         InspectPath(root);
         InspectPath(folder);
         Install = Path.Combine(root, Portable);
@@ -56,11 +56,11 @@ sealed class ReleaseSwitch {
 
     // Hash and read the very same open ZIP. Only pinned entries can become executable files.
     Dictionary<string,string> ReadBundle(string version, string stage) {
-        string path = Path.Combine(version == RC ? folder : root, Portable + ".zip");
+        string path = Path.Combine(version == CurrentRelease ? folder : root, Portable + ".zip");
         InspectPath(path);
         var files = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         using (var input = File.OpenRead(path)) {
-            if (Hash(input) != (version == RC ? RcZip : StableZip))
+            if (Hash(input) != (version == CurrentRelease ? CurrentZip : PreviousZip))
                 throw new IOException(version + " 原始压缩包校验失败，已停止切换。");
             input.Position = 0;
             using (var zip = new ZipArchive(input, ZipArchiveMode.Read)) {
@@ -120,10 +120,11 @@ sealed class ReleaseSwitch {
     internal string Current() {
         CheckFolders(backups, false);
         if (!Directory.Exists(Install)) {
-            if (File.Exists(Install) || !Directory.Exists(backups) || Directory.GetDirectories(backups, "backup-v1.2*-*").Length == 0)
+            if (File.Exists(Install) || !Directory.Exists(backups) || (Directory.GetDirectories(backups, "backup-" + Previous + "-*").Length == 0 &&
+                    Directory.GetDirectories(backups, "backup-" + CurrentRelease + "-*").Length == 0))
                 throw new IOException("未找到原安装目录，无法切换。");
             // A power loss between the two renames. Restore only from the pinned archive.
-            ReadBundle(Stable, null);
+            ReadBundle(Previous, null);
             return "missing";
         }
         InspectPath(Install);
@@ -136,10 +137,10 @@ sealed class ReleaseSwitch {
         InspectPath(main);
         string controller;
         using (var source = File.OpenRead(main)) controller = Hash(source);
-        var previous = ReadBundle(Stable, null);
-        var next = ReadBundle(RC, null);
-        foreach (string version in new [] {Stable, RC}) {
-            var files = version == RC ? next : previous;
+        var previous = ReadBundle(Previous, null);
+        var next = ReadBundle(CurrentRelease, null);
+        foreach (string version in new [] {Previous, CurrentRelease}) {
+            var files = version == CurrentRelease ? next : previous;
             if (launcher != files["VMGate.exe"] || controller != files[@"app\controller.py"]) continue;
             Verify(Install, files, true);
             return version;
@@ -169,7 +170,7 @@ sealed class ReleaseSwitch {
             string stage = Path.Combine(stages, "stage-" + id);
             string backup = Path.Combine(backups, "backup-" + old + "-" + id);
             if (Directory.Exists(stage) || Directory.Exists(backup)) throw new IOException("准备目录已存在。");
-            var files = ReadBundle(old == Stable ? RC : Stable, stage);
+            var files = ReadBundle(old == Previous ? CurrentRelease : Previous, stage);
             Verify(stage, files, false);
             if (Current() != old) throw new IOException("安装状态已变动，请检查原目录。");
             if (old != "missing") move(Install, backup);
@@ -198,13 +199,13 @@ class SwitchWindow {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VMGate"),
                 Directory.Move);
             string old = swap.Current();
-            if (check) return old == ReleaseSwitch.Stable ? 0 : old == ReleaseSwitch.RC ? 10 : 11;
+            if (check) return old == ReleaseSwitch.Previous ? 0 : old == ReleaseSwitch.CurrentRelease ? 10 : 11;
             string question = old == "missing" ? "安装目录缺失。要从已校验的原始压缩包恢复 v1.2 吗？" :
-                old == ReleaseSwitch.Stable ? "当前为 v1.2。要切换到 " + ReleaseSwitch.RC + " 候选版吗？" :
-                "当前为 " + ReleaseSwitch.RC + " 候选版。要恢复 v1.2 联调版吗？";
+                old == ReleaseSwitch.Previous ? "当前为 v1.2。要切换到 " + ReleaseSwitch.CurrentRelease + " 正式版吗？" :
+                "当前为 " + ReleaseSwitch.CurrentRelease + " 正式版。要恢复 v1.2 旧版吗？";
             string note = "\n\n请先锁网并退出 VMGate。切换会保留当前程序副本、配置、回执和放行表。" +
                 "防火墙规则保持原样。此工具只切换宿主程序。来宾降级需断线并先运行配套卸载包。切换后需要自己打开网关。\n" +
-                (old == ReleaseSwitch.Stable ? "新版启用前需确认 VMware 来宾身份。" :
+                (old == ReleaseSwitch.Previous ? "新版启用前需确认 VMware 来宾身份。" :
                  "旧版只读取原默认档案，不执行新版身份核对或体检锁定。请重新核对来宾与地区策略。") +
                 "\n\n安装位置\n" + swap.Install;
             if (MessageBox.Show(question + note, title, MessageBoxButtons.YesNo, MessageBoxIcon.Question,

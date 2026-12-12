@@ -188,7 +188,7 @@ def check_kit(config, challenge, online):
 
 # Append one entry for every published installer, regardless of the host's
 # channel or its SemVer. G1 was the one-time RC4 Windows migration kit.
-GUEST_RELEASES = ("rc4-migration", "v1.2-rc.5")
+GUEST_RELEASES = ("rc4-migration", "v1.2-rc.5", "v1.3")
 GUEST_BUILD = len(GUEST_RELEASES)
 REMOVAL_ZIP = f"VMGate-Guest-Remove-G{GUEST_BUILD}.zip"
 

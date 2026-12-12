@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "v1.2-rc.5"
+VERSION = "v1.3"
 FOLDER = Path("工作区", "04-发布", VERSION)
 PORTABLE = "VMGate-Windows-x64"
 
@@ -121,6 +121,17 @@ def smoke():
                                         for s in rc.namelist()}
         assert run(VERSION) == [VERSION, "v1.2"]
         assert original == contents(target) and old_state == contents(profile)
+        # A clean rollback can also be interrupted with just a v1.3 backup present.
+        assert run("v1.2") == ["v1.2", VERSION]
+        rollback_source = contents(target)
+        for path in list(backups.glob("backup-*")):
+            path.rename(work / ("saved-" + path.name))
+        parked_new = backups / ("backup-" + VERSION + "-interrupted")
+        target.rename(parked_new)
+        assert run("check") == ["missing"]
+        assert run("missing") == ["missing", "v1.2"]
+        assert contents(target) == original and contents(parked_new) == rollback_source
+        parked_new.rename(work / "saved-rollback")
         # Simulate a power loss after parking the old folder and before publishing the new one.
         parked = backups / "backup-v1.2-simulated-power-loss"
         target.rename(parked)

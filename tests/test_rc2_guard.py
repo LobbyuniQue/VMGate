@@ -249,6 +249,20 @@ class GuestIdentity(unittest.TestCase):
         self.assertEqual(self.c.state()["identity"]["name"], "Development")
         self.assertFalse(self.c.engine.live)
 
+    def test_locked_tcp_results_never_confirm_a_listening_or_ambiguous_gateway(self):
+        self.bind()
+        for outcome in ("refused", "timeout", "connected"):
+            self.perform("checkup")
+            report = self.report(self.c._check_id)
+            for invalid in ({"tcp":"unknown"}, {"tcp":"connected", "connect":0, "code":28, "https":0}):
+                with self.assertRaises(ValueError):
+                    self.perform("guest-test", report=dict(report, gateway=invalid))
+            self.perform("guest-test", report=dict(report, gateway={"tcp":outcome}))
+            self.assertEqual(self.c.guest_test["passed"], outcome != "connected")
+            self.assertFalse(self.c.engine.live)
+        self.assertTrue(self.c.state()["diagnosticHold"])
+        self.assertFalse(self.c.state()["verification"]["guest"]["ok"])
+
     def test_report_kit_reuse_and_no_secrets(self):
         self.bind()
         self.perform("checkup")

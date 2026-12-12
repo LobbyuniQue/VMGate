@@ -111,6 +111,11 @@ foreach($store in 'ActiveStore','PersistentStore'){
     def test_adapter_dns_and_failure_after_hold_release(self):
         self.run_fixture(r"""
 Prepare
+$mock.bypass='<local>'
+$errorText=MustFail {Recheck}
+AssertLocked 'unexpected proxy bypass'
+$mock.bypass=''
+Prepare
 $mock.dns=@('127.0.0.1','192.168.163.2')
 $errorText=MustFail {Prepare}
 AssertLocked 'installed Prepare'
@@ -197,7 +202,7 @@ function RemoveReceipt {if($mock.readOnly){throw 'read only'};$mock.receipt=$nul
 function NotifyProxy {}
 function VerifyEdgePolicy {Require $mock.edgeBackup 'Edge policy missing'}
 function ApplyEdgePolicy {$mock.edgeBackup=$true}
-function Get-ItemProperty {[pscustomobject]@{ProxyEnable=1;ProxyServer="$($cfg.gateway):$($cfg.port)"}}
+function Get-ItemProperty {[pscustomobject]@{ProxyEnable=1;ProxyOverride=$mock.bypass;ProxyServer="$($cfg.gateway):$($cfg.port)"}}
 function Set-ItemProperty {}
 function Remove-ItemProperty {}
 function Get-NetAdapter {$mock.adapters}

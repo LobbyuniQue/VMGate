@@ -34,6 +34,12 @@ def evaluate(report, challenge, online, regional, started, denied):
         if raw is None:
             checks[key] = None
             continue
+        if isinstance(raw, dict) and "tcp" in raw:
+            if (key != "gateway" or online or set(raw) != {"tcp"}
+                    or raw["tcp"] not in ("connected", "refused", "timeout")):
+                raise ValueError("来宾锁网测试结果无效。")
+            checks[key] = raw["tcp"] in ("refused", "timeout")
+            continue
         if (not isinstance(raw, dict) or any(type(raw.get(field)) is not int
                 or not 0 <= raw[field] <= 999 for field in ("connect","https","code"))):
             raise ValueError("来宾连接测试结果无效。")

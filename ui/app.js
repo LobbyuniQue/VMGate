@@ -272,7 +272,6 @@ async function addCustom() {
   const raw = input.value.trim();
   if (!connected || pending || checkingDomain || hasConflict() || !ruleDataReady()) return;
   if (!raw) { ruleHint('请先输入一个完整的公网域名。',true); input.focus(); return; }
-  if (readCustom().length >= state.customLimit) { ruleHint('已达自定义域名数量上限。', true); return; }
   const revision = state.revision;
   checkingDomain = true;
   controls();
@@ -282,11 +281,23 @@ async function addCustom() {
     if (!connected || pending || revision !== state.revision || hasConflict() || raw !== input.value.trim()) return;
     if (!domain || typeof domain !== 'string') throw new Error('未收到有效的域名检查结果。');
     const existing = readCustom();
-    if (existing.some(row => row.domain === domain)) throw new Error('该域名已在自定义白名单中。');
+    const match = existing.find(row => row.domain === domain);
+    if (match) {
+      // A normalized duplicate has no pending edit. Never enable a disabled rule.
+      input.value = '';
+      resetRuleFilter();
+      reviewedId = domain;
+      $('rule-query').value = domain;
+      filterRules();
+      ruleHint(domain + ' 已在白名单中，当前' + (match.enabled ? '已勾选' : '未勾选') + '。已定位原条目，未更改选择。');
+      input.focus();
+      return;
+    }
+    if (existing.length >= state.customLimit) throw new Error('已达自定义域名数量上限。');
     drawCustom([{domain,enabled:true}, ...existing]);
     input.value = '';
     resetRuleFilter();
-    ruleHint('已加入草稿。点击“保存并锁定”后生效。');
+    ruleHint('已加入草稿。点击“核对白名单”，确认保存后生效。');
     markDirty();
     input.focus();
   } catch (err) {
@@ -525,7 +536,8 @@ function guestGuide() {
   const receipt = statusOf('guest');
   const build = connected && Number.isSafeInteger(state?.guestBuild) ? state.guestBuild : 0;
   const reported = receipt?.ok && Number.isSafeInteger(receipt.guestBuild) ? receipt.guestBuild : null;
-  const profile = [state?.profiles?.active, state?.identity?.name, state?.config?.guestIp, build, reported].join('|');
+  const profile = [state?.profiles?.current, state?.identity?.name, state?.config?.guestIp, build,
+    receipt?.ok, receipt?.platform, reported].join('|');
   if (profile !== guestModeKey) {
     guestModeKey = profile;
     guestMode = receipt?.ok ? 'update' : 'first';
@@ -664,6 +676,12 @@ function renderLabControls(writable, busy, active) {
   $('run-checkup').disabled = !ok || !state?.metrics || Boolean(state?.identity?.required && !state.identity.name);
   const reportAllowed = ok && state?.checkup?.pending && state.checkup.online === active;
   $('get-check-kit').disabled = $('load-guest-test').disabled = !reportAllowed;
+  $('guest-exam-note').textContent = !connected ? '连接本地控制台后再核对本轮报告。'
+    : !state?.checkup?.pending ? '检查包只读取策略和测试结果，不会重配网络。'
+    : pending === 'guest-test' ? '正在核对本轮来宾报告。'
+    : busy ? '本地服务正在检查或处理其他操作。完成后可继续导入本轮报告。'
+    : dirty ? '请先处理未保存的草稿，再核对本轮体检状态。'
+    : '将检查包解压到对应的 Windows 来宾，运行 Windows-Check.cmd，再导入生成的 VMGate-Check 文件。';
   if (connected && state?.diagnosticHold) {
     $('attest').disabled = true;
     $('deploy-progress-note').textContent = '在锁网状态下重新体检并导入通过的来宾报告。';
@@ -778,9 +796,6 @@ function renderLab() {
     run?.pending ? '宿主和上游已通过。请在 ' + Math.ceil(run.seconds / 60) + ' 分钟内导入本轮来宾报告。' :
     run ? '上一轮报告窗口已过期，请重新运行体检。' :
     '先运行体检。锁网时可检查入口是否关闭，在线时可检查 HTTPS 和地区阻断。';
-  $('guest-exam-note').textContent = run?.pending ?
-    '将检查包解压到对应的 Windows 来宾，运行 Windows-Check.cmd，再导入生成的 VMGate-Check 文件。' :
-    '检查包只读取策略和测试结果，不会重配网络。';
 }
 function renderMigration() {
   const plan = connected && state?.migration;

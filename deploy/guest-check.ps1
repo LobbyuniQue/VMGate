@@ -19,6 +19,29 @@ function WebHead([string]$url,[int]$seconds){
  if($lines.Count -ne 1 -or $lines[0] -notmatch '^(\d{3}):(\d{3})$'){return $null}
  return @{connect=[int]$Matches[1];https=[int]$Matches[2];code=[int]$exitCode}
 }
+function Test-LockedEntry([ipaddress]$address,[int]$port){
+ # A proxy can accept TCP and stall during CONNECT. HTTP timeouts alone cannot prove a lock.
+ $client=[Net.Sockets.TcpClient]::new($address.AddressFamily)
+ $wait=$null
+ try {
+  $op=$client.BeginConnect($address,$port,$null,$null)
+  $wait=$op.AsyncWaitHandle
+  if(!$wait.WaitOne(4000)){return @{tcp='timeout'}}
+  $client.EndConnect($op)
+  return @{tcp='connected'}
+ }catch{
+  $reason=$_.Exception.GetBaseException()
+  if($reason -is [Net.Sockets.SocketException]){
+   if($reason.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused){return @{tcp='refused'}}
+   if($reason.SocketErrorCode -eq [Net.Sockets.SocketError]::TimedOut){return @{tcp='timeout'}}
+  }
+  # A local permission error or invalid route is inconclusive.
+  throw
+ }finally{
+  $client.Dispose()
+  if($wait){$wait.Dispose()}
+ }
+}
 function ReviewPolicy {
  $adapters=@(Get-NetAdapter | Where-Object Status -eq 'Up')
  if($adapters.Count -ne 1){ throw 'Expected exactly one active network adapter.' }
@@ -54,8 +77,14 @@ $report=[ordered]@{schema=1;challenge=$cfg.challenge;adapter=$null;boundary=$nul
 try {
  Write-Host 'Checking this guest and both firewall stores...'
  ReviewPolicy
- Write-Host 'Checking HTTPS using only the configured gateway...'
- $report.gateway=WebHead 'https://example.com/' 45
+ if($cfg.online){
+  Write-Host 'Checking HTTPS using only the configured gateway...'
+  $report.gateway=WebHead 'https://example.com/' 45
+ }else{
+  Write-Host 'Checking that the locked gateway refuses TCP or times out (up to 4 seconds)...'
+  $report.gateway=Test-LockedEntry $cfg.gateway $cfg.port
+  Write-Host ('Gateway TCP: '+$report.gateway.tcp)
+ }
  if($cfg.regional -and $cfg.online -and $report.gateway.connect -eq 200 -and $report.gateway.https -eq 200){
   Write-Host 'Checking the three regional restrictions...'
   $report.cn=WebHead 'https://www.baidu.com/' 10

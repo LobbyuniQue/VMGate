@@ -10,7 +10,7 @@ if(!$principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator))
  exit
 }
 # This counter is shared by preview and stable releases. Never infer it from SemVer.
-$guestBuild=2
+$guestBuild=3
 $kitRoot=$PSScriptRoot
 $removalOnly=$false
 $cfg=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gateway.json') -Raw -Encoding UTF8|ConvertFrom-Json
@@ -102,20 +102,24 @@ function Assert-SameEndpoint($s){
   throw 'Address, prefix or port changed. Use the original network settings or the matching removal package while disconnected.'
  }
 }
-function LoadState {
+function Assert-GuestOwner($s,$pc){
+ if(!$pc.UserName){throw 'Sign in to the original guest desktop.'}
+ $sid=([Security.Principal.NTAccount]::new($pc.UserName)).Translate([Security.Principal.SecurityIdentifier]).Value
+ if($s.proxyKey -cne "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings"){throw 'Sign in to the same desktop account used for the original installation.'}
+}
+function LoadState($pc=(VmOnly)){
  $s=ReadProtectedState
  $version=Read-GuestVersion $s
  Assert-SameEndpoint $s
  if($version -ne $guestBuild -or $s.bindingId -cne $cfg.pairingId){throw 'An installation already exists. Lock the host and choose Update / re-pair in the current setup kit.'}
+ Assert-GuestOwner $s $pc
  $s
 }
 function Assert-UpgradeTarget($s,$pc){
  $version=Read-GuestVersion $s
  Assert-SameEndpoint $s
  if($s.stage -notin 'installed','held','applying'){throw 'Complete the original offline lock or removal first.'}
- if(!$pc.UserName){throw 'Sign in to the original guest desktop.'}
- $sid=([Security.Principal.NTAccount]::new($pc.UserName)).Translate([Security.Principal.SecurityIdentifier]).Value
- if($s.proxyKey -cne "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Internet Settings"){throw 'Sign in to the same desktop account used for the original installation.'}
+ Assert-GuestOwner $s $pc
  $a=AdapterFor $s
  if(@(Get-NetAdapter -Physical).Count -ne 1){throw 'Keep just the original isolated adapter.'}
  if($s.stage -eq 'installed'){CheckAdapter $a}
@@ -174,7 +178,7 @@ function Update-Guest {
   RemoveReceipt
   Write-GuestRecord (Convert-GuestRecord $s) $before
  }
- $s=LoadState
+ $s=LoadState $pc
  if($s.stage -ne 'installed'){VerifyHold $true;return $false}
  if(!(Test-Path -LiteralPath $edgeFile -PathType Leaf)){CheckAndExport $s repair}
  else{CheckAndExport $s check}
@@ -276,7 +280,7 @@ function Verify($s,[bool]$allowHold,[bool]$pendingEdgeUpgrade=$false){
  $dns=Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4
  if((@($dns.ServerAddresses) -join ',') -ne '127.0.0.1'){throw 'The isolated adapter must use only 127.0.0.1 for IPv4 DNS.'}
  $proxy=Get-ItemProperty -LiteralPath $s.proxyKey
- if($proxy.ProxyEnable -ne 1 -or $proxy.ProxyServer -ne "$($cfg.gateway):$($cfg.port)" -or $proxy.AutoConfigURL){throw 'The system proxy is not active for the current desktop user.'}
+ if($proxy.ProxyEnable -ne 1 -or $proxy.ProxyServer -ne "$($cfg.gateway):$($cfg.port)" -or $proxy.AutoConfigURL -or $proxy.ProxyOverride){throw 'The desktop proxy must use only the gateway, without a bypass list or auto-configuration URL.'}
  if(!$pendingEdgeUpgrade){VerifyEdgePolicy}
 }
 function EdgeHive {
@@ -458,15 +462,14 @@ function CheckAndExport($s,[ValidateSet('finish','repair','check')]$mode){
  catch{throw "Checks passed but receipt export failed. Do not use an old receipt. Make sure the setup folder is writable and click Check and export. $($_.Exception.Message)"}
 }
 function Recheck {
- $null=VmOnly
  $s=LoadState
  if($s.stage -ne 'installed'){throw 'Click 2. Finish setup to complete installation.'}
  CheckAndExport $s check
 }
 function Bootstrap {
- $null=VmOnly
+ $pc=VmOnly
  if(!(Test-Path -LiteralPath $stateFile)){Snapshot}
- $s=LoadState
+ $s=LoadState $pc
  if($s.stage -eq 'installed'){throw 'VMGate is already installed. Click Check and export.'}
  if($s.stage -in 'held','applying'){VerifyHold;return}
  if(@(Get-NetAdapter|Where-Object Status -eq 'Up').Count){throw 'Keep the virtual cable disconnected until step 1 passes.'}
@@ -475,9 +478,9 @@ function Bootstrap {
  Stage $s 'held'
 }
 function Prepare {
- $null=VmOnly
+ $pc=VmOnly
  if(!(Test-Path -LiteralPath $stateFile)){throw 'Disconnect the virtual cable and click 1. Lock offline first.'}
- $s=LoadState
+ $s=LoadState $pc
  if($s.stage -eq 'installed'){CheckAndExport $s repair;return}
  if($s.stage -notin 'held','applying'){throw 'Offline protection is incomplete. Keep the virtual cable disconnected and click 1. Lock offline.'}
  EnforceHold
@@ -538,7 +541,7 @@ function Restore-GuestFirewall {
 }
 function Undo {
  if(!$removalOnly){throw 'Use a dedicated removal package.'}
- $null=VmOnly;$s=LoadState;Assert-RemovalTarget $s;$a=AdapterFor $s
+ $s=LoadState;Assert-RemovalTarget $s;$a=AdapterFor $s
  if(!(Test-Path -LiteralPath $policy -PathType Leaf)){throw 'The firewall backup is missing.'}
  if($s.stage -notin 'snapshot','held','applying','installed'){throw 'Unrecognized setup stage. Keep the recovery folder.'}
  if(!$s.removing){
@@ -566,9 +569,10 @@ try{$held=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$held=$tru
 if(!$held){Tell 'Close the other VMGate Guest setup window before continuing.';exit}
 if($removalOnly){
  try{
-  $null=VmOnly
+  $pc=VmOnly
   $s=ReadProtectedState
   Assert-RemovalTarget $s
+  Assert-GuestOwner $s $pc
   if(Agree "Remove Guest G$guestBuild and restore the original firewall, network, proxy and Edge settings? This overwrites later firewall changes. Keep the virtual cable disconnected throughout."){
    Undo
    Tell "Guest removed. Keep the cable disconnected. Install your chosen version and verify Lock offline before reconnecting."
@@ -577,33 +581,66 @@ if($removalOnly){
  exit
 }
 $installed='New installation'
-if(Test-Path -LiteralPath $stateFile){
- try{
-  $found=ReadProtectedState;$version=Read-GuestVersion $found
-  $installed=if(!$version){"Legacy Guest detected"}else{"Installed G$version"}
-  if($version -eq $guestBuild -and $found.bindingId -ceq $cfg.pairingId){$installed+="   /   Paired"}
-  else{$installed+="   /   Update or re-pair required"}
- }catch{Tell $_.Exception.Message 'Setup stopped';exit}
+function Get-SetupStep($record,$version){
+ if(!$record){return 'lock'}
+ if($version -ne $guestBuild -or $record.bindingId -cne $cfg.pairingId){return 'update'}
+ if($record.stage -eq 'snapshot'){return 'lock'}
+ if($record.stage -in 'held','applying'){return 'finish'}
+ if($record.stage -eq 'installed'){return 'check'}
+ throw 'Unrecognized setup stage. Keep the recovery folder and review the original kit.'
 }
+function Get-SetupView {
+ $record=$null;$version=0
+ if(Test-Path -LiteralPath $stateFile){
+  $record=ReadProtectedState
+  $version=Read-GuestVersion $record
+  Assert-SameEndpoint $record
+ }
+ $step=Get-SetupStep $record $version
+ $current=if(!$record){$installed}elseif(!$version){'Legacy Guest'}else{"Guest G$version"}
+ $next=switch($step){
+  'lock' {"Disconnect the virtual cable before step 1. Leave the adapter enabled.`r`nReconnect only the Host-only adapter after step 1 succeeds."}
+  'finish' {"Keep the host gateway locked. Use only the original Host-only adapter.`r`nReconnect that adapter, then click 2. Finish setup to verify protection."}
+  'update' {"Lock the host gateway. Use the original desktop account and Host-only adapter.`r`nClick Update / re-pair. Your firewall recovery record will be kept."}
+  'check' {"Click Check and export for a fresh VMGate-Receipt.json.`r`nImport that file into the matching host profile before starting the gateway."}
+ }
+ $status=switch($step){
+  'lock' {'Offline lock required'}
+  'finish' {'Setup incomplete'}
+  'update' {'Update or re-pair required'}
+  'check' {'Paired'}
+ }
+ [pscustomobject]@{step=$step;title="$current   /   $status   /   Kit G$guestBuild";next=$next}
+}
+try{$view=Get-SetupView}catch{Tell $_.Exception.Message 'Setup stopped';exit}
 $form=New-Object Windows.Forms.Form
 $form.Text="VMGate - Guest setup G$guestBuild";$form.ClientSize=New-Object Drawing.Size(670,334);$form.StartPosition='CenterScreen'
 $form.FormBorderStyle='FixedDialog';$form.MaximizeBox=$false
 $form.Font=[Drawing.Font]::new('Segoe UI',14,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
 $info=New-Object Windows.Forms.Label;$info.SetBounds(24,18,622,146)
-$info.Text="$installed   /   Kit G$guestBuild`r`nGuest   $($cfg.guest)/$($cfg.prefix)          HTTP proxy   $($cfg.gateway):$($cfg.port)`r`n`r`nFirst setup: disconnect the virtual cable before step 1. Leave the adapter enabled.`r`nReconnect only after step 1 succeeds. For an existing installation, lock the host`r`nand use Update / re-pair. Keep the original Host-only adapter."
+
 $form.Controls.Add($info)
 $edgeReload='If Edge is open, go to edge://policy and click Reload Policies.'
 $edgeRestart='If needed, save your work and enter edge://restart in the address bar.'
 $edgeVerify="Setup checked the Edge ECH registry value only.`r`n$edgeReload`r`nCheck that EncryptedClientHelloEnabled is false with status OK.`r`n$edgeRestart"
-function Show-Paired {
- $info.Text=$info.Text -replace '^[^\r\n]+',("Installed G$guestBuild   /   Paired   /   Kit G$guestBuild")
+$actions=@{}
+function Set-SetupView($view){
+ $info.Text="$($view.title)`r`nGuest   $($cfg.guest)/$($cfg.prefix)          HTTP proxy   $($cfg.gateway):$($cfg.port)`r`n`r`n$($view.next)"
+ $form.ActiveControl=$actions[$view.step]
 }
-function Button($title,$x,$width,$fn){$b=New-Object Windows.Forms.Button;$b.Text=$title;$b.SetBounds($x,167,$width,40);$b.Add_Click($fn);$form.Controls.Add($b)}
-Button '1. Lock offline' 24 130 {try{if(Agree 'Disconnect the virtual cable in the VM settings first. Setup will back up the firewall and block all outbound traffic. Continue?'){Bootstrap;Tell 'The persistent outbound block is in place and verified. Reconnect the only Host-only adapter, then click 2. Finish setup.'}}catch{Tell $_.Exception.Message 'Offline lock incomplete'}}
+function Show-Paired {Set-SetupView (Get-SetupView)}
+function Button($title,$x,$width,$fn){
+ $b=New-Object Windows.Forms.Button
+ $b.Text=$title;$b.SetBounds($x,167,$width,40);$b.Add_Click($fn)
+ $actions[@('lock','finish','check','update')[$actions.Count]]=$b
+ $form.Controls.Add($b)
+}
+Button '1. Lock offline' 24 130 {try{if(Agree 'Disconnect the virtual cable in the VM settings first. Setup will back up the firewall and block all outbound traffic. Continue?'){Bootstrap;Show-Paired;Tell 'The persistent outbound block is in place and verified. Reconnect the only Host-only adapter, then click 2. Finish setup.'}}catch{Tell $_.Exception.Message 'Offline lock incomplete'}}
 Button '2. Finish setup' 164 145 {try{Prepare;Show-Paired;Tell "Import VMGate-Receipt.json on the host.`r`n`r`n$edgeVerify"}catch{Tell $_.Exception.Message 'Setup and receipt'}}
-Button 'Check and export' 319 166 {try{Recheck;Tell "VMGate-Receipt.json was exported to the setup folder.`r`n`r`n$edgeVerify"}catch{Tell $_.Exception.Message 'Receipt not exported'}}
+Button 'Check and export' 319 166 {try{Recheck;Show-Paired;Tell "VMGate-Receipt.json was exported to the setup folder.`r`n`r`n$edgeVerify"}catch{Tell $_.Exception.Message 'Receipt not exported'}}
 Button 'Update / re-pair' 495 151 {try{if(Agree "Host locked? Use this kit to update Guest and its pairing on the original isolated network? The recovery record and firewall protection are kept."){if(Update-Guest){Show-Paired;Tell "Update complete. Import the new VMGate-Receipt.json on the host.`r`n`r`n$edgeVerify"}else{Show-Paired;Tell 'Pairing updated under the maintenance block. Reconnect the Host-only adapter and click 2. Finish setup.'}}}catch{Tell $_.Exception.Message 'Update stopped'}}
 $note=New-Object Windows.Forms.Label;$note.SetBounds(24,225,622,99)
 $note.Text="After setup or repair, open edge://policy in Edge and click Reload Policies.`r`nCheck that EncryptedClientHelloEnabled is false with status OK.`r`nKeep the matching removal ZIP. Older kits cannot replace a newer Guest."
 $form.Controls.Add($note)
+Set-SetupView $view
 [void]$form.ShowDialog()

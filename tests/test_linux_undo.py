@@ -24,7 +24,7 @@ class Guest:
         kit = root / "kit"
         kit.mkdir()
         cfg = dict(gateway="192.168.163.1", guest="192.168.163.20", prefix=24,
-                   port=18443, pairingId="test", guestFormat=2, guestBuild=2, removalOnly=True)
+                   port=18443, pairingId="test", guestFormat=2, guestBuild=3, removalOnly=True)
         (kit / "gateway.json").write_text(json.dumps(cfg), encoding="utf-8")
         ns = self.ns = {"__name__": "isolated"}
         with patch.object(sys, "argv", ["test", str(kit), "undo"]):
@@ -40,7 +40,7 @@ class Guest:
         self.link.parent.mkdir()
         for path in ns["paths"] + [ns["receipt"], ns["policy"], self.link]:
             path.write_text("mock", encoding="utf-8")
-        self.state.write_text(json.dumps(dict(bindingId="test", guestFormat=2, guestBuild=2, prefix=24, ip=cfg["guest"], gw=cfg["gateway"],
+        self.state.write_text(json.dumps(dict(bindingId="test", guestFormat=2, guestBuild=3, prefix=24, ip=cfg["guest"], gw=cfg["gateway"],
                                               port=18443, dev="eth0", stage="installed")))
         ns["os"] = Mock(wraps=os)
         ns["os"].geteuid = Mock(return_value=0)
@@ -136,7 +136,7 @@ class LinuxUndoTests(unittest.TestCase):
                 g.ignore = fault
                 if fault in ("older", "newer"):
                     saved = json.loads(g.state.read_text())
-                    saved.update(guestBuild=3 if fault=="newer" else 1)
+                    saved.update(guestBuild=4 if fault=="newer" else 2)
                     g.state.write_text(json.dumps(saved))
                 with self.assertRaises(ValueError):
                     g.run()

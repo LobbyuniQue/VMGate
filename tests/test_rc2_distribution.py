@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -126,7 +127,7 @@ function Test-VMGateHead {
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell required")
 class GuestCheckScript(unittest.TestCase):
-    def run_case(self, scenario, online=True):
+    def run_case(self, scenario, online=True, local_port=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             zipped = kit.check_kit(settings.DEFAULT, "c"*32, online)
@@ -138,6 +139,11 @@ class GuestCheckScript(unittest.TestCase):
             script = POWERSHELL_STUBS + script.replace(call, "Test-VMGateHead")
             self.assertNotIn("curl.exe", script)
             self.assertNotRegex(script.lower(), r"\b(?:new|set|remove|disable|enable)-net")
+            if not online:
+                self.assertIsNotNone(local_port)
+                check = "Test-LockedEntry $cfg.gateway $cfg.port"
+                self.assertEqual(script.count(check), 1)
+                script = script.replace(check, f"Test-LockedEntry '127.0.0.1' {local_port}")
             entry = root / "guest-check.ps1"
             entry.write_text(script, encoding="utf-8-sig")
             ps = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -155,10 +161,25 @@ class GuestCheckScript(unittest.TestCase):
         for key in ("cn", "hk", "mo"):
             self.assertEqual(checked[key], dict(connect=403, https=0, code=56))
 
-    def test_locked_does_not_probe_regions(self):
-        checked = self.run_case("ok", False)
-        self.assertEqual(checked["gateway"], dict(connect=0, https=0, code=7))
-        self.assertIsNone(checked["cn"])
+    def test_lock_requires_closed_tcp_even_if_proxy_never_replies(self):
+        # Run the actual PowerShell TCP check against a listener that never
+        # reads or writes HTTP, and against the same local port while not listening.
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+            for listening, outcome in [(False,"refused"),(True,"connected")]:
+                if listening:
+                    server.listen(1)
+                checked = self.run_case("ok", False, port)
+                self.assertEqual(checked["gateway"], {"tcp": outcome})
+                self.assertIsNone(checked["cn"])
+                self.assertIsNone(checked["hk"])
+                self.assertIsNone(checked["mo"])
+                if listening:
+                    server.settimeout(3)
+                    with server.accept()[0] as conn:
+                        conn.settimeout(2)
+                        self.assertEqual(conn.recv(1), b"")
 
     def test_no_outbound_probe_if_policy_invalid(self):
         for case in ("extra", "route", "override", "maintenance"):

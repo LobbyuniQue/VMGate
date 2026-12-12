@@ -922,6 +922,9 @@ class Controller:
                 safe = {k:cfg[k] for k in ("listenIp","listenPort","guestIp","prefixLength")}
                 return self.deploy.removal_kit({**safe, "pairingId": self.pairing})
             elif action == "kit":
+                last = self.verification["guest"]
+                if last.get("ok") and last.get("guestBuild", 0) > kit.GUEST_BUILD:
+                    raise ValueError("来宾版本较新。请使用更新的宿主程序，或先断线并用匹配的卸载包移除来宾。")
                 if not self.audit(cfg).get("ok"):
                     raise ValueError("请先在宿主完成隔离并通过检查，再导出来宾部署包。")
                 settings.save(self.config_path, cfg, self.pairing, rule_history=self.rule_history)

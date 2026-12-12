@@ -234,6 +234,17 @@ class ChangeTests(unittest.TestCase):
         self.assertFalse(self.c.online)
         self.assertEqual(self.c.config,before)
 
+    def test_newer_guest_prevents_old_host_from_exporting_a_downgrade(self):
+        c = self.c
+        fields = {k:c.deploy.spec[k] for k in ("pairingId", "listenIp", "listenPort", "guestIp")}
+        c.perform("guest", {"receipt": dict(fields, schema=1, platform="Windows", installed=True,
+                                             guestBuild=kit.GUEST_BUILD+1)})
+        before = c.config_path.read_bytes()
+        for app in (c, self.start_controller()):
+            with self.assertRaisesRegex(ValueError, "来宾版本较新"):
+                app.perform("kit", {"revision":app.revision})
+            self.assertEqual(app.config_path.read_bytes(), before)
+
     def test_guest_revision_and_removal_archive_use_the_same_persisted_profile(self):
         c = self.c
         self.assertEqual(c.state()["guestBuild"],kit.GUEST_BUILD)

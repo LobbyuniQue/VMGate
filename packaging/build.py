@@ -13,7 +13,7 @@ import os
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v1.2-rc.5"
+VERSION = "v1.3"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
@@ -35,7 +35,7 @@ def check_guest_release(root, version):
             if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GUEST_RELEASES"
                                                    for t in node.targets)]
     ledger = rows[0] if len(rows) == 1 else None
-    if (not isinstance(ledger, tuple) or ledger[:2] != ("rc4-migration", "v1.2-rc.5")
+    if (not isinstance(ledger, tuple) or ledger[:3] != ("rc4-migration", "v1.2-rc.5", "v1.3")
             or any(not isinstance(item, str) or not item.strip() for item in ledger)
             or len(set(ledger)) != len(ledger) or ledger[-1] != version):
         raise ValueError("Append this host version to the existing Guest release history.")

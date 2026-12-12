@@ -59,7 +59,7 @@ class GuestPackages(unittest.TestCase):
                 (deploy/"kit.py").write_text(f"GUEST_RELEASES = {version_rows!r}\n")
                 (deploy/"guest-windows.ps1").write_text(f"$guestBuild={win}\n")
                 (deploy/"linux-setup.sh").write_text(f"GUEST_BUILD = {linux}\n")
-            for version in ("v1.2-rc.6","v1.3.0"):
+            for version in ("v1.4-rc.1","v1.3.1"):
                 with self.subTest(version=version):
                     n=len(ledger)+1
                     for rows,win,linux in [(ledger,n-1,n-1),(ledger+(version,),n,n-1),
@@ -76,7 +76,7 @@ class GuestPackages(unittest.TestCase):
         tree=ast.parse((ROOT/"packaging/build.py").read_text(encoding="utf-8-sig"))
         version=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
                      and getattr(n.targets[0],"id","")=="VERSION")
-        self.assertEqual(kit.GUEST_RELEASES[:2],("rc4-migration","v1.2-rc.5"))
+        self.assertEqual(kit.GUEST_RELEASES[:3],("rc4-migration","v1.2-rc.5","v1.3"))
         self.assertEqual(kit.GUEST_RELEASES[-1],version)
         self.assertEqual(len(set(kit.GUEST_RELEASES)),kit.GUEST_BUILD)
 
@@ -102,12 +102,12 @@ $ErrorActionPreference='Stop'
 $parse=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($source,[ref]$null,[ref]$parse)
 if($parse){throw $parse[0]}
-$names='Read-GuestVersion','Assert-SameEndpoint','LoadState','Assert-UpgradeTarget',
+$names='Get-SetupStep','Read-GuestVersion','Assert-SameEndpoint','Assert-GuestOwner','LoadState','Assert-UpgradeTarget',
  'Convert-GuestRecord','Get-GuestDigest','Write-GuestRecord','Update-Guest','Assert-RemovalTarget','Undo'
 foreach($fn in $ast.FindAll({param($n)$n -is [Management.Automation.Language.FunctionDefinitionAst]},$true)){
  if($fn.Name -in $names){. ([scriptblock]::Create($fn.Extent.Text))}
 }
-$guestBuild=2
+$guestBuild=3
 $cfg=[pscustomobject]@{guest='192.168.100.10';gateway='192.168.100.1';port=3333;prefix=24;pairingId='next-deployment'}
 $kitRoot=$PSScriptRoot;$stateDir=$PSScriptRoot;$stateFile=Join-Path $stateDir 'state.json'
 $policy=Join-Path $stateDir 'firewall.wfw';$edgeFile=Join-Path $stateDir 'edge-ech.json'
@@ -134,6 +134,17 @@ function MustFail($fn,[string]$expect){
 }
 function Require($ok,$name){if(!$ok){throw $name}}
 $before=(Get-GuestDigest $stateFile);$fw=(Get-GuestDigest $policy)
+Require ((Get-SetupStep $null 0) -eq 'lock') 'new guest should start offline'
+Require ((Get-SetupStep $previous 0) -eq 'update') 'legacy guest needs update'
+$view=[pscustomobject]@{stage='held';bindingId=$cfg.pairingId}
+Require ((Get-SetupStep $view 3) -eq 'finish') 'held guest needs step 2'
+$view.stage='applying'
+Require ((Get-SetupStep $view 3) -eq 'finish') 'repair target'
+$view.stage='installed'
+Require ((Get-SetupStep $view 3) -eq 'check') 'installed guest needs new receipt'
+Require ((Get-SetupStep $view 2) -eq 'update') 'older guest needs update'
+$view.bindingId='different'
+Require ((Get-SetupStep $view 3) -eq 'update') 're-pair target'
 MustFail {LoadState} 'Update'
 $cfg.port=3334;MustFail {Update-Guest} 'port changed';$cfg.port=3333
 $sim.cable='Disconnected';MustFail {Update-Guest} 'offline';$sim.cable='Up'
@@ -148,22 +159,31 @@ $sim.fail=$false;$sim.called=''
 Require (Update-Guest) 'upgrade'
 Require ($sim.called -ceq 'VDC') 'verify then clear stale receipt then recheck'
 $updated=LoadState
-Require ($updated.bindingId -ceq $cfg.pairingId -and $updated.guestBuild -eq 2 -and !$updated.PSObject.Properties['pairing']) 'old installer must fail'
+Require ($updated.bindingId -ceq $cfg.pairingId -and $updated.guestBuild -eq $guestBuild -and !$updated.PSObject.Properties['pairing']) 'old installer must fail'
 Require ($updated.proxy.ProxyServer -ceq 'saved' -and $updated.guid -eq 'original' -and $updated.dhcp -eq 'Enabled' -and (Get-GuestDigest $policy) -ceq $fw) 'initial baseline was lost'
+foreach($oldBuild in 1,2){
+ $sim.called='';$older=ReadProtectedState;$older.guestBuild=$oldBuild
+ $older|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
+ Require (Update-Guest) 'older version upgrade'
+ Require ($sim.called -ceq 'VDC' -and (LoadState).guestBuild -eq 3) 'previous release must upgrade without re-pair'
+}
 $sim.called='';Require (Update-Guest) 'idempotent check';Require ($sim.called -ceq 'C') 'repeat wrote state'
 $cfg.pairingId='another-id';MustFail {LoadState} 'Update';Require (Update-Guest) 're-pair'
 $updated=LoadState
 $after=(Get-GuestDigest $stateFile)
-$guestBuild=1;MustFail {LoadState} 'Downgrade';MustFail {Update-Guest} 'Downgrade'
-MustFail {Assert-RemovalTarget $updated} 'Downgrade'
-$guestBuild=2;MustFail {Assert-RemovalTarget $updated} 'Disconnect'
+foreach($oldBuild in 1,2){
+ $guestBuild=$oldBuild;MustFail {LoadState} 'Downgrade';MustFail {Update-Guest} 'Downgrade'
+ MustFail {Assert-RemovalTarget $updated} 'Downgrade'
+}
+$guestBuild=3;MustFail {Assert-RemovalTarget $updated} 'Disconnect'
 $sim.cable='Disconnected';Assert-RemovalTarget $updated
 $cfg.pairingId='ANOTHER-ID';MustFail {Assert-RemovalTarget $updated} 'removal package'
-$cfg.pairingId='another-id';$guestBuild=3;MustFail {Assert-RemovalTarget $updated} 'removal package'
+$cfg.pairingId='another-id';$guestBuild=4;MustFail {Assert-RemovalTarget $updated} 'removal package'
 MustFail {Write-GuestRecord $updated 'stale'} 'changed during'
 Require ((Get-GuestDigest $stateFile) -ceq $after) 'rejected change wrote state'
-$updated.stage='held';$updated |ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
+$guestBuild=3;$updated.guestBuild=2;$updated.stage='held';$updated |ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
 $sim.called='';Require (!(Update-Guest)) 'maintenance stage';Require ($sim.called -ceq 'HDH') 'maintenance was released'
+Require ((LoadState).guestBuild -eq 3) 'held version was not migrated'
 $updated.guestBuild=-1;MustFail {Read-GuestVersion $updated} 'Unrecognized'
 $updated.guestBuild='3';MustFail {Read-GuestVersion $updated} 'Unrecognized'
 $updated.guestBuild=3;$updated|Add-Member -NotePropertyName pairing -NotePropertyValue 'mixed'
@@ -178,7 +198,17 @@ $s|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
 $sim.called='';$removalOnly=$false;MustFail {Undo} 'dedicated'
 $removalOnly=$true;$sim.cable='Up';MustFail {Undo} 'Disconnect'
 Require (!$sim.called) 'uninstall ran with the cable connected'
-$sim.cable='Disconnected';$sim.fail=$true
+$sim.cable='Disconnected'
+$s.proxyKey='other-user'
+$s|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
+$other=Get-GuestDigest $stateFile
+MustFail {Undo} 'same desktop account'
+MustFail {LoadState} 'same desktop account'
+MustFail {Update-Guest} 'same desktop account'
+Require (!$sim.called -and (Get-GuestDigest $stateFile) -ceq $other) 'wrong user wrote recovery state'
+$s.proxyKey=$pk
+$s|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $stateFile -Encoding UTF8
+$sim.fail=$true
 MustFail {Undo} 'maintenance block'
 Require ($sim.called -ceq 'HNFH' -and (ReadProtectedState).removing) 'restore failure must reapply hold and preserve journal'
 Require ((Get-GuestDigest $policy) -ceq $fw) 'failed removal discarded firewall backup'

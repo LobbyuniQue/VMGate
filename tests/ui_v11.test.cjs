@@ -228,6 +228,14 @@ test('checkup reports never submit unrelated fields, an unsuccessful report is v
   await idle(p);
   assert.ok(await p.isEnabled('#load-guest-test'));
   assert.equal(requests.at(-1).action, 'checkup');
+  state.status.busy=true;
+  await p.evaluate(()=>refresh());
+  assert.ok(await p.isDisabled('#load-guest-test'));
+  assert.match(await p.innerText('#guest-exam-note'),/可继续导入本轮报告/);
+  state.status.busy=false;
+  await p.evaluate(()=>refresh());
+  assert.ok(await p.isEnabled('#load-guest-test'));
+  assert.match(await p.innerText('#guest-exam-note'),/Windows-Check/);
   const file = report => ({name:'sample.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(report))});
   await p.setInputFiles('#guest-test-file', file({schema:1,challenge:'wrong',email:'unrelated'}));
   await p.waitForFunction(() => document.getElementById('notice').textContent.includes('无法解析'));
@@ -668,6 +676,9 @@ test('unified whitelist validates without writing, filters, remembers disabled e
   await p.fill('#custom-domain','DOCS.EXAMPLE.COM.');
   await p.press('#custom-domain','Enter');
   await p.waitForFunction(() => document.querySelector('#custom-hint').textContent.includes('已在'));
+  assert.equal(await p.inputValue('#custom-domain'),'');
+  assert.equal(await p.inputValue('#rule-query'),'docs.example.com');
+  assert.equal(await p.locator('#custom-rows tr:visible').count(),1);
   await p.fill('#custom-domain','API.Example.COM.');
   await p.click('#add-domain');
   await p.waitForSelector('#custom-rows input[value="api.example.com"]');
@@ -994,16 +1005,56 @@ async function previewRc5(p,name,widths=[1360,820,390,320]) {
   }
 }
 
+test('duplicate at the custom rule limit preserves a disabled entry and another pending edit', async t=>{
+  const {open,state,requests,traffic,bodies}=await mock(t);
+  monitorFixture(state,traffic);
+  state.customLimit=2;
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.uncheck('#custom-rows input[value="docs.example.com"]');
+  await p.fill('#custom-domain','DOCS.Example.com.');
+  await p.click('#add-domain');
+  await p.waitForFunction(()=>document.querySelector('#custom-hint').textContent.includes('未勾选'));
+  assert.equal(await p.inputValue('#custom-domain'),'');
+  assert.equal(await p.locator('#custom-rows input:checked[value="docs.example.com"]').count(),0);
+  assert.equal(requests.length,0);
+  await p.click('#save');
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.deepEqual(requests.map(r=>r.action),['save-rules']);
+  assert.equal(bodies[0].customRules.find(r=>r.domain==='docs.example.com').enabled,false);
+});
+
+test('Guest guide does not keep the previous profile removal tab on identical networks', async t=>{
+  const {open,state}=await mock(t);
+  labFixture(state);
+  state.guestBuild=3;
+  state.status.online=state.status.running=false;
+  Object.assign(state.verification.guest,{ok:true,guestBuild:3,platform:'Windows'});
+  const p=await open();
+  await p.click('nav a[href="#deploy"]');
+  await p.click('[data-guest-mode=remove]');
+  await p.selectOption('#guest-platform','Linux');
+  state.profiles.current='other';
+  await p.evaluate(()=>refresh());
+  assert.ok(await p.isVisible('#guest-update'));
+  assert.ok(await p.isHidden('#guest-remove'));
+  assert.equal(await p.inputValue('#guest-platform'),'Windows');
+  state.verification.guest.platform='Linux';
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.inputValue('#guest-platform'),'Linux');
+});
+
 test('RC5 matches separate removal kits, rejects downgrade and hides unavailable actions', async t=>{
   const {open,state,requests}=await mock(t);
   labFixture(state);
-  state.guestBuild=2;
+  state.guestBuild=3;
   state.status.online=state.status.running=false;
-  state.verification.guest.guestBuild=2;
+  state.verification.guest.guestBuild=3;
   const p=await open();
   await p.click('nav a[href="#deploy"]');
   await p.waitForSelector('#guest-update:visible');
-  assert.match(await p.innerText('#guest-version-note'),/G2/);
+  assert.match(await p.innerText('#guest-version-note'),/G3/);
   assert.match(await p.innerText('#guest-update'),/Windows-Setup/);
   assert.doesNotMatch(await p.innerText('#guest-update'),/linux-setup/);
   await p.selectOption('#guest-platform','Linux');
@@ -1019,13 +1070,13 @@ test('RC5 matches separate removal kits, rejects downgrade and hides unavailable
   await previewRc5(p,'uninstall',[1360,390,320]);
   const download=p.waitForEvent('download');
   await p.click('#removal-kit');
-  assert.equal((await download).suggestedFilename(),'VMGate-Guest-Remove-G2.zip');
+  assert.equal((await download).suggestedFilename(),'VMGate-Guest-Remove-G3.zip');
   await idle(p);
   assert.deepEqual(requests.map(r=>r.action),['removal-kit']);
   state.status.running=true;
   await p.evaluate(()=>refresh());
   assert.equal(await p.isDisabled('#removal-kit'),true);
-  state.status.running=false;state.verification.guest.guestBuild=3;
+  state.status.running=false;state.verification.guest.guestBuild=4;
   await p.evaluate(()=>refresh());
   assert.equal(await p.isDisabled('#kit'),true);
   await p.click('[data-guest-mode=remove]');
