@@ -234,6 +234,7 @@ function ReadRule($tag,$store){
 }
 function HostResult($obj){
  if($Mode -in 'Audit','Harden','Undo' -and ($checks|Where-Object {$_.id -eq 'adapter' -and $_.ok})){
+  $obj.adapterIdentity=[ordered]@{platform=$a.platform;device=$a.device;guid=$a.guid;index=$a.index}
   # Audit/Harden reuse the final readback. Undo starts a fresh read of both stores.
   if($null -eq $ruleOwners){$ruleOwners=@{}}
   $records=foreach($tag in 'TCP','UDP','Gateway','Guard'){

@@ -13,10 +13,12 @@ import threading
 import time
 
 import settings
+from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
+from profiles import Profiles
 from claude_rules import catalog
 from strict_upstream import load_sakuracat_hop
 from core import Engine
-from deploy import kit
+from deploy import identity, kit
 from deploy.history import DeploymentHistory
 
 
@@ -27,7 +29,9 @@ VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
-VERSIONED_ACTIONS = {"save", "import-hop", "region", "harden", "undo-host", "start"}
+VERSIONED_ACTIONS = {"save", "import-hop", "region", "harden", "undo-host", "start",
+                     "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test"}
+PROFILE_ACTIONS = {"kit", "guest", "audit", "probe"}
 
 
 def _probe_details(exc):
@@ -79,7 +83,8 @@ def verified_link(result):
 class Controller:
     def __init__(self, directory=None, deployment=kit, engine_type=Engine, background=True,
                  *, clock=time.monotonic):
-        self.directory = Path(directory or settings.local_directory())
+        self.profiles = Profiles(directory or settings.local_directory())
+        self.directory = self.profiles.location(self.profiles.current)
         self.config_path = self.directory / "config.json"
         self.receipt_path = self.directory / "receipt.json"
         self.history = DeploymentHistory(self.directory / "deployments.json")
@@ -91,6 +96,17 @@ class Controller:
         self.disposed = False
         self.done = threading.Event()
         self.clock = clock
+        self.metrics = Measurements(clock)
+        self.checkup = None
+        self.guest_test = None
+        self._check_id = None
+        self._check_until = 0
+        self._denied = set()
+        self.vm_candidate = self.vm_sample = None
+        self.vm_error = ""
+        self.vm_until = 0
+        self.vm_peer = False
+        self.profile_error = self.profiles.error
         self.deadlines = {}
         self.last_check = {}
         self.stopping = 0
@@ -108,11 +124,16 @@ class Controller:
         self.verify_country()
         self.engine = engine_type(on_event=self.engine_event, data_path=db)
         self.engine.admit_gate = self._admit
+        self.engine.peer_gate = self._peer_gate
         try:
+            if self.profiles.path.exists() and not self.config_path.is_file():
+                raise ValueError("档案配置缺失。")
             self.config, self.pairing = settings.load(self.config_path)
-        except (ValueError, OSError, KeyError, TypeError):
+            self.profiles.ensure_available(self.config)
+        except (ValueError, OSError, KeyError, TypeError, AttributeError):
             self.config, self.pairing = deepcopy(settings.DEFAULT), secrets.token_urlsafe(24)
-            self.log("error", "保存的配置无法读取。请重新核对并保存配置。")
+            self.profile_error = "保存的配置无法读取。请重新核对并保存配置。"
+            self.log("error", self.profile_error)
         try:
             self.accept_receipt(json.loads(self.receipt_path.read_text("utf-8")), persist=False)
         except (ValueError, OSError, TypeError, KeyError):
@@ -122,12 +143,192 @@ class Controller:
             threading.Thread(target=self.refresh_interfaces, daemon=True).start()
             threading.Thread(target=self.watchdog, daemon=True).start()
             threading.Thread(target=self.expiry_guard, daemon=True, name="VMGate expiry").start()
+            threading.Thread(target=self._vm_guard, daemon=True, name="VMGate identity").start()
 
     def _admit(self):
         # The relay checks the deadline itself, even between expiry worker ticks.
         with self.mutex:
             now = self.clock()
-            return self.online and all(now < self.deadlines.get(k, 0) for k in HEALTH_NAMES)
+            return (self.online and (self.vm_sample is None or now < self.vm_until)
+                    and all(now < self.deadlines.get(k, 0) for k in HEALTH_NAMES))
+
+    @property
+    def _vm_path(self):
+        return self.directory / "vmware-binding.json"
+
+    def _profile(self, action, cfg, payload):
+        if self.online or self.engine.status().get("running"):
+            raise ValueError("请先锁网，再更换或创建虚拟机档案。")
+        self.lock_gateway()
+        if action == "create-profile":
+            self.profiles.create(cfg, self.pairing, payload.get("name"), payload.get("guestIp"))
+            with self.mutex:
+                self.revision = secrets.token_hex(16)
+            return "新档案已创建，当前档案保持不变。请切换后单独配置并部署。"
+        with self.mutex:
+            directory, cfg, pairing = self.profiles.select(payload.get("id"))
+            self.directory = directory
+            self.config_path, self.receipt_path = directory / "config.json", directory / "receipt.json"
+            self.config, self.pairing = cfg, pairing
+            self.history = DeploymentHistory(directory / "deployments.json")
+            self.history_error = self.profile_error = self.vm_error = ""
+            self.revision = secrets.token_hex(16)
+            self.deadlines.clear()
+            self.last_check.clear()
+            self.metrics = Measurements(self.clock)
+            self.events.clear()
+            self.last_lock = None
+            self.verification = {k: check() for k in ("host","upstream","guest")}
+            try:
+                self.accept_receipt(json.loads(self.receipt_path.read_text("utf-8")), persist=False)
+            except (ValueError, OSError, TypeError, KeyError):
+                pass
+            self.log("info", "已切换档案，网关保持锁定。", "lock")
+        return "已载入所选档案，请核对来宾、回执和链路。"
+
+    def _adapter(self):
+        adapter = self.verification["host"].get("adapterIdentity") or {}
+        if self.deploy is kit and os.name == "nt" and adapter.get("platform") not in ("VMware","Hyper-V","VirtualBox"):
+            raise identity.IdentityError("无法核对宿主隔离网卡类型。")
+        return adapter if adapter.get("platform") == "VMware" else None
+
+    def _vm_info(self):
+        error = self.vm_error or self.profile_error
+        try:
+            saved = identity.load(self._vm_path)
+        except identity.IdentityError as exc:
+            saved, error = None, str(exc)
+        host = self.verification["host"].get("adapterIdentity") or {}
+        selected = next((i for i in self.interfaces if i.get("alias") == self.config["interfaceAlias"]
+                         and i.get("ip") == self.config["listenIp"]), {})
+        required = (host or selected).get("platform") == "VMware" or bool(saved)
+        preview = None
+        if self.vm_candidate and self.vm_candidate["until"] > self.clock():
+            preview = {k:self.vm_candidate[k] for k in ("token", "name", "device", "replacement")}
+        return dict(required=required, name=saved["name"] if saved else "", preview=preview,
+                    error=error, live=bool(self.vm_sample and self._admit()),
+                    peer=bool(self.vm_peer and self._admit()))
+
+    def _bind(self, action, cfg, payload, epoch):
+        if self.online or self.engine.status().get("running"):
+            raise ValueError("请先锁网，再确认来宾身份。")
+        with self.mutex:
+            expected, self.vm_candidate = self.vm_candidate, None
+        if not self.audit(cfg).get("ok"):
+            raise ValueError("请先完成宿主隔离检查。")
+        adapter = self._adapter()
+        if not adapter:
+            raise ValueError("此方式仅适用于 Windows 宿主上的 VMware Workstation。")
+        sample = identity.observe(adapter, cfg, self.pairing)
+        try:
+            previous = identity.load(self._vm_path)
+            replacement = bool(previous and previous["binding"] != sample["binding"])
+        except identity.IdentityError:
+            replacement = True
+        with self.mutex:
+            if self.epoch != epoch:
+                raise ValueError("识别已取消，请重新检查。")
+            if action == "identify":
+                self.vm_candidate = dict(**sample, replacement=replacement, until=self.clock()+120,
+                                         token=secrets.token_hex(16))
+                self.vm_error = ""
+                return "已识别唯一运行的虚拟机，请核对名称和隔离网络后绑定。"
+            if (not expected or expected["until"] <= self.clock() or expected["token"] != payload.get("candidate")
+                    or expected["replacement"] != replacement
+                    or any(expected[k] != sample[k] for k in sample)):
+                raise ValueError("候选身份已变化或过期，请重新识别。")
+            self._clear_diagnostics()
+            if replacement:
+                pairing = secrets.token_urlsafe(24)
+                sample = identity.replace_pairing(sample, adapter, cfg, pairing)
+                settings.save(self.config_path, cfg, pairing)
+                self.pairing = pairing
+                self.verification["guest"] = check(False, "已更换来宾身份，请使用新部署包并重新导入回执。")
+                self.revision = secrets.token_hex(16)
+            elif not self.config_path.exists():
+                settings.save(self.config_path, cfg, self.pairing)
+            identity.save(self._vm_path, sample)
+            self.vm_error = ""
+            self.revision = secrets.token_hex(16)
+        return ("已更换绑定。请使用新来宾部署包，重新部署并导入回执。" if replacement
+                else "已保存本机身份绑定。网关保持锁定。")
+
+    def _confirm_vm(self, cfg, epoch):
+        try:
+            adapter = self._adapter()
+            saved = identity.load(self._vm_path)
+            if not adapter and not saved:
+                return None
+            if not adapter or not saved:
+                raise identity.IdentityError("请在锁网状态下识别并绑定当前 VMware 来宾。")
+            sample = identity.observe(adapter, cfg, self.pairing)
+            if sample["binding"] != saved["binding"]:
+                raise identity.IdentityError("当前来宾与绑定档案不匹配。请切回对应的虚拟机。")
+            with self.mutex:
+                if self.epoch != epoch:
+                    raise identity.IdentityError("身份检查已取消。")
+                self.vm_error = ""
+            return sample
+        except identity.IdentityError as exc:
+            with self.mutex:
+                if self.epoch == epoch:
+                    self.vm_error = str(exc)
+            raise
+
+    def _peer_gate(self):
+        # Called from the relay thread. Invalidate admission synchronously,
+        # then close the relay from a separate thread to avoid a self-join.
+        with self.mutex:
+            sampled = self.vm_sample
+            if not self._admit():
+                return False
+            if sampled is None:
+                return True
+        try:
+            ok = identity.neighbor(sampled["index"], sampled["ip"]) == sampled["mac"]
+        except Exception:
+            ok = False
+        with self.mutex:
+            if self.vm_sample is not sampled or not self._admit():
+                return False
+            if ok:
+                self.vm_peer = True
+                return True
+            self._revoke()
+            self.vm_error = "来宾地址与已绑定网卡不符或无法核对，已锁网。"
+            self.log("error", self.vm_error, "lock")
+        threading.Thread(target=self._stop_engine, daemon=True).start()
+        return False
+
+    def _renew_vm(self):
+        with self.mutex:
+            if not self.vm_sample or not self.online:
+                return
+            epoch, cfg, prior = self.epoch, self.config, self.vm_sample
+        try:
+            live = self._confirm_vm(cfg, epoch)
+            if live != prior:
+                raise identity.IdentityError("虚拟机或宿主接口已变化。")
+            mac = identity.neighbor(prior["index"], prior["ip"])
+            if mac != prior["mac"] and (mac is not None or self.vm_peer):
+                raise identity.IdentityError("已绑定的邻居地址无法确认。")
+            with self.mutex:
+                if epoch == self.epoch and self.clock() < self.vm_until:
+                    self.vm_until = self.clock() + identity.LIVE_SECONDS
+                    return
+        except Exception:
+            pass
+        with self.mutex:
+            if epoch != self.epoch:
+                return
+            self._revoke()
+            self.vm_error = "无法确认仍为已绑定的虚拟机，已锁网。"
+            self.log("error", self.vm_error, "lock")
+        self._stop_engine()
+
+    def _vm_guard(self):
+        while not self.done.wait(identity.POLL_SECONDS):
+            self._renew_vm()
 
     def _record_check(self, key, result, epoch):
         with self.mutex:
@@ -148,6 +349,8 @@ class Controller:
         with self.mutex:
             if epoch == self.epoch:
                 details = _probe_details(exc)
+                if key == "upstream":
+                    self.metrics.record(False, details)
                 message = self._redact(exc)[:300]
                 self.verification[key] = check(False, message, **details)
                 self.deadlines.pop(key, None)
@@ -171,12 +374,15 @@ class Controller:
                 return False
             now = self.clock()
             due = [k for k in HEALTH_NAMES if now >= self.deadlines.get(k, 0)]
-            if not due:
+            vm_expired = self.vm_sample is not None and now >= self.vm_until
+            if not due and not vm_expired:
                 return False
             for key in due:
                 self.verification[key] = check(False, HEALTH_NAMES[key] + "复核已过期，请重新检查。")
             self._revoke()
-            self.log("error", "、".join(HEALTH_NAMES[k] for k in due) + "复核过期，网关已锁定。", "lock")
+            if vm_expired:
+                self.vm_error = "虚拟机身份复核已过期。"
+            self.log("error", ("来宾身份" if vm_expired else "、".join(HEALTH_NAMES[k] for k in due)) + "复核过期，网关已锁定。", "lock")
         self._stop_engine()
         return True
 
@@ -214,6 +420,10 @@ class Controller:
         detail = event.get("host", "")
         label = event.get("message", "连接状态变更")
         kind = event.get("kind")
+        if kind == "deny" and label.startswith(("目标域名属于已封锁地区", "目标域名命中地区封锁规则")):
+            with self.mutex:
+                if self._check_id and self._check_until > self.clock():
+                    self._denied.update(k for k,v in REGION_HOSTS.items() if detail == v)
         level = {"deny":"warning","error":"error","allow":"success"}.get(kind, "info")
         self.log(level, (label + " · " + detail) if detail else label,
                  kind if kind in ("allow", "deny", "idle") else "system")
@@ -245,6 +455,9 @@ class Controller:
         with self.mutex:
             eng = self.engine.status()
             return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), interfaces=self.interfaces,
+                                 profiles=self.profiles.info(), identity=self._vm_info(), metrics=self.metrics.snapshot(),
+                                 checkup=self._check_state(), guestTest=self.guest_test,
+                                 diagnosticHold=self._hold_path.exists(), receiptReview=self._receipt_review_path.exists(),
                                  revision=self.revision, health=self._health(),
                                  status={**eng, "online":self._admit() and eng.get("running", False),
                                          "busy":self.operation.locked()},
@@ -290,10 +503,20 @@ class Controller:
             raise ValueError(result.get("message", "宿主操作失败，请重新核对原网卡。"))
         self._record_deployment(cfg, result, expect_removal=windows and action=="undo-host")
 
+    def _clear_diagnostics(self):
+        self.checkup = self.guest_test = self._check_id = None
+        self._check_until = 0
+        self._denied.clear()
+
     def _revoke(self):
         # Caller holds mutex. Do not wait for the async engine under this lock.
         self.epoch += 1
         self.online = False
+        self.vm_sample = None
+        self.vm_peer = False
+        self.vm_until = 0
+        self.vm_candidate = None
+        self._clear_diagnostics()
         self.stopping += 1
 
     def _stop_engine(self):
@@ -314,6 +537,11 @@ class Controller:
 
     def accept_receipt(self, receipt, persist=True):
         with self.mutex:
+            if self._hold_path.exists() or (not persist and self._receipt_review_path.exists()):
+                self.verification["guest"] = check(False, "需完成锁网体检并重新导入来宾回执。")
+                if persist:
+                    raise ValueError("请先在锁网状态下通过体检，再重新导入来宾回执。")
+                return
             if not isinstance(receipt, dict) or receipt.get("schema") != 1 or receipt.get("installed") is not True:
                 raise ValueError("请选择由来宾部署工具成功生成的 VMGate-Receipt.json。")
             if not isinstance(receipt.get("pairingId"), str) or not secrets.compare_digest(receipt["pairingId"], self.pairing):
@@ -344,7 +572,9 @@ class Controller:
         if persist:
             clean = {k:receipt[k] for k in ("schema","installed","pairingId","guestIp","listenIp","listenPort","platform")}
             settings.atomic_write(self.receipt_path, json.dumps({**clean, **times}).encode())
+            self._receipt_review_path.unlink(missing_ok=True)
         with self.mutex:
+            self._clear_diagnostics()
             self.verification["guest"] = check(True, message, snapshot=True, clockSkew=skew, **times)
 
     def audit(self, cfg):
@@ -369,6 +599,9 @@ class Controller:
             if not result.get("ok"):
                 raise ValueError("上游代理未通过 HTTPS 探测。")
             self._record_check("upstream", verified_link(result), epoch)
+            with self.mutex:
+                if epoch == self.epoch:
+                    self.metrics.record(True, result)
         except Exception as exc:
             self._failed_check("upstream", exc, epoch)
             raise
@@ -378,28 +611,123 @@ class Controller:
         with self.mutex:
             if self.stopping or self.done.is_set() or epoch != self.epoch:
                 raise ValueError("网关正在锁定，请稍后重试。")
+            self._clear_diagnostics()
+            self.vm_candidate = None
         if not self.verification["guest"]["ok"]:
             raise ValueError("请先在来宾应用隔离，并导入匹配的回执。")
+        if self._hold_path.exists():
+            raise ValueError("上一次来宾保护检查异常，请保持锁网并重新体检，导入通过的报告。")
         if not self.audit(cfg).get("ok"):
             raise ValueError("宿主隔离未通过，查看检查详情。")
+        self._confirm_vm(cfg, epoch)
         try:
             if cfg["blockRegions"] and not self.verify_country():
                 raise ValueError("地区库未通过完整性校验。")
             with self.mutex:
                 if self.epoch != epoch:
                     raise ValueError("启动已取消。")
-            result = self.engine.start(cfg)
+            result = self.engine.start(cfg) or {}
         except Exception as exc:
             self._failed_check("upstream", exc, epoch)
+            raise
+        # A guest can be powered off or replaced during the upstream probe.
+        # The listener cannot admit traffic until both observations match.
+        try:
+            sample = self._confirm_vm(cfg, epoch)
+        except Exception:
+            self.lock_gateway("启动期间来宾身份未通过，网关已锁定。", level="error")
             raise
         with self.mutex:
             cancelled = self.epoch != epoch or self.clock() >= self.deadlines["host"]
             if not cancelled:
                 self._record_check("upstream", verified_link(result), epoch)
+                self.metrics.record(True, result)
+                self.vm_sample = sample
+                self.vm_until = self.clock() + identity.LIVE_SECONDS if sample else 0
                 self.online = True
         if cancelled:
             self.engine.stop()
             raise ValueError("启动已取消或宿主复核已过期。")
+
+    @property
+    def _hold_path(self):
+        return self.directory / "diagnostic-hold.json"
+
+    @property
+    def _receipt_review_path(self):
+        return self.directory / "receipt-recheck.json"
+
+    def _check_state(self):
+        if not self.checkup:
+            return None
+        return {**self.checkup, "seconds":max(0, math.ceil(self._check_until-self.clock())),
+                "pending":bool(self._check_id and self.clock() < self._check_until)}
+
+    def _diagnose(self, action, cfg, payload, epoch):
+        if action == "checkup":
+            with self.mutex:
+                self._clear_diagnostics()
+            if not self.audit(cfg).get("ok"):
+                raise ValueError("宿主检查未通过，无法继续体检。")
+            try:
+                sample = self._confirm_vm(cfg, epoch)
+                if self.online and sample != self.vm_sample:
+                    raise identity.IdentityError("活动网卡与本次核验不符。")
+            except identity.IdentityError:
+                if self.online:
+                    self.lock_gateway("来宾身份复核失败，已锁定。", level="error")
+                raise
+            with self.mutex:
+                if epoch != self.epoch:
+                    raise ValueError("体检已取消。")
+            self.probe(cfg)
+            with self.mutex:
+                if epoch != self.epoch or self.online != self._admit():
+                    raise ValueError("网关状态已变化，请重新体检。")
+                self._check_id = secrets.token_hex(16)
+                self._check_until = self.clock() + CHECK_TTL
+                self.checkup = dict(time=datetime.now(timezone.utc).isoformat(), online=self.online,
+                                    vmChecked=bool(sample), regional=cfg["blockRegions"])
+            return "宿主和链路检查通过，未更改开关状态。来宾项目需导入本轮检查结果。"
+        # The online guard does not run while locked. Re-check the VM for both
+        # exporting and accepting results, without blocking the emergency lock.
+        with self.mutex:
+            if not self._check_id or self.clock() >= self._check_until or epoch != self.epoch:
+                raise ValueError("体检已过期或状态发生变化，请重新运行体检。")
+            check_id = self._check_id
+        try:
+            sample = self._confirm_vm(cfg, epoch)
+            if self.online and sample != self.vm_sample:
+                raise identity.IdentityError("活动网卡与本次核验不符。")
+        except identity.IdentityError:
+            self.lock_gateway("体检期间来宾身份已变化，已锁网。", level="error")
+            raise
+        with self.mutex:
+            if (self._check_id != check_id or self.clock() >= self._check_until or epoch != self.epoch
+                    or self.checkup["online"] != self._admit() or self.online != self._admit()):
+                raise ValueError("体检已过期或状态发生变化，请重新运行体检。")
+            if action == "check-kit":
+                return kit.check_kit(cfg, self._check_id, self.online)
+            result = evaluate(payload.get("report"), self._check_id, self.online, cfg["blockRegions"],
+                              datetime.fromisoformat(self.checkup["time"]), self._denied)
+            self._check_id = None
+            if result["passed"]:
+                if not self.online and self._hold_path.exists():
+                    self._hold_path.replace(self._receipt_review_path)
+                    self.guest_test = result
+                    return "锁网体检通过。请重新导入来宾部署回执，网关仍保持锁定。"
+                self.guest_test = result
+                return "本轮来宾测试通过。请核对时钟偏差。" if result["clockSkew"] else "本轮来宾测试通过。"
+        # No report grants access. A failed or incomplete check revokes access first.
+        self.lock_gateway("来宾体检未全部通过，已锁网。", level="error")
+        with self.mutex:
+            self.guest_test = result
+            if (not result["policy"] or not result["online"] or
+                    (result["regional"] and result["checks"]["gateway"] and
+                     not all(result["checks"][k] for k in REGION_HOSTS))):
+                self.verification["guest"] = check(False, "请核实来宾保护，重新检查并导入来宾部署回执。")
+                settings.atomic_write(self._hold_path, b'{"schema":1,"reason":"guest-check"}')
+        return "来宾体检异常，已锁定。请核实网络和保护规则后复查。"
 
     def perform(self, action, payload):
         if action == "stop":
@@ -412,10 +740,23 @@ class Controller:
                 epoch = self.epoch
                 if self.done.is_set():
                     raise ValueError("网关服务已退出。")
-                if action in VERSIONED_ACTIONS and payload.get("revision") != self.revision:
+                # Older single-profile tools may omit a revision for read-only checks or
+                # a paired receipt. Once there is a choice of profile, pin those too.
+                scoped = action in PROFILE_ACTIONS and ("revision" in payload or len(self.profiles.names) > 1)
+                if (action in VERSIONED_ACTIONS or scoped) and payload.get("revision") != self.revision:
                     raise RevisionConflict("配置版本已变化，请核对最新配置后重新提交。")
                 cfg = deepcopy(self.config)
-            if action in ("save", "import-hop"):
+            if self.profiles.error or (self.profile_error and action not in ("save","select-profile","refresh")):
+                raise ValueError(self.profiles.error or self.profile_error)
+            if action in ("checkup","check-kit","guest-test"):
+                message = self._diagnose(action, cfg, payload, epoch)
+                if isinstance(message, bytes):
+                    return message
+            elif action in ("identify", "bind"):
+                message = self._bind(action, cfg, payload, epoch)
+            elif action in ("create-profile", "select-profile"):
+                message = self._profile(action, cfg, payload)
+            elif action in ("save", "import-hop"):
                 if action == "import-hop":
                     payload = {**cfg, "secondHop": load_sakuracat_hop()}
                 for nic in self.interfaces:
@@ -423,12 +764,16 @@ class Controller:
                         payload = {**payload, "prefixLength":nic["prefixLength"]}
                         break
                 new = settings.validate(payload, cfg)
+                self.profiles.ensure_available(new)
                 changed = any(cfg[k] != new[k] for k in ("interfaceAlias","guestIp","listenIp","listenPort","prefixLength"))
                 pairing = secrets.token_urlsafe(24) if changed else self.pairing
                 self.lock_gateway("正在更新链路配置，网关已锁定。")
                 settings.save(self.config_path, new, pairing)
                 with self.mutex:
                     self.config, self.pairing = new, pairing
+                    self.profile_error = ""
+                    self.metrics = Measurements(self.clock)
+                    self.vm_error = ""
                     self.revision = secrets.token_hex(16)
                     self.deadlines.clear()
                     self.last_check.clear()
@@ -438,6 +783,7 @@ class Controller:
                         self.verification[k] = check()
                 if changed:
                     self.receipt_path.unlink(missing_ok=True)
+                    self._vm_path.unlink(missing_ok=True)
                 message = ("已导入固定第二跳，网关已锁定。请验证出网链路。"
                            if action == "import-hop" else "配置已保存，网关已锁定。")
             elif action == "kit":
@@ -477,6 +823,7 @@ class Controller:
                 settings.save(self.config_path, cfg, self.pairing)
                 with self.mutex:
                     self.config = cfg
+                    self.metrics = Measurements(self.clock)
                     self.revision = secrets.token_hex(16)
                     self.deadlines.pop("upstream", None)
                     self.last_check.pop("upstream", None)

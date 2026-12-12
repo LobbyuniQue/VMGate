@@ -160,6 +160,32 @@ def _windows_test(settings):
     return "\r\n".join(lines).encode("ascii")
 
 
+def check_kit(config, challenge, online):
+    if not re.fullmatch("[a-f0-9]{32}", challenge):
+        raise ValueError("请重新运行体检。")
+    spec = dict(**_guest(config), schema=1, challenge=challenge, online=bool(online),
+                regional=config["blockRegions"])
+    # Reuse only the installer's read-only filter and adapter checks.
+    src = (HERE/"guest-windows.ps1").read_text("utf-8-sig")
+    block = src[src.index("function OtherIPv4Ranges {"):src.index("function Verify($s,")]
+    if not block or re.search(r"(?i)\b(?:set|new|remove|enable|disable|reset|add|clear|start|stop)-", block):
+        raise ValueError("只读体检脚本校验失败。")
+    template = (HERE/"guest-check.ps1").read_text("utf-8-sig")
+    if template.count("# VMGATE_SHARED_READONLY_CHECKS") != 1:
+        raise ValueError("来宾检查模板无效。")
+    script = template.replace("# VMGATE_SHARED_READONLY_CHECKS", block)
+    launch = ('@echo off\r\nsetlocal\r\ntitle VMGate - Read-only guest check\r\n'
+              '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo '
+              '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "%~dp0guest-check.ps1"\r\n'
+              'set "rc=%errorlevel%"\r\npause\r\nexit /b %rc%\r\n')
+    result = io.BytesIO()
+    with zipfile.ZipFile(result, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("check.json", json.dumps(spec).encode())
+        archive.writestr("Windows-Check.cmd", launch.encode("ascii"))
+        archive.writestr("guest-check.ps1", script.encode("utf-8-sig"))
+    return result.getvalue()
+
+
 def build_kit(config):
     settings = _guest(config)
     pairing = config.get("pairingId", "")

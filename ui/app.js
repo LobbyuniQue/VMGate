@@ -45,7 +45,7 @@ function glyph(name) {
   node.dataset.icon = name;
   return node;
 }
-const pages = {overview: '网关总览', route: '出网链路', deploy: '部署与检查', activity: '运行记录'};
+const pages = {overview:'网关总览', profiles:'虚拟机档案', route:'出网链路', deploy:'部署与检查', health:'安全体检', activity:'运行记录'};
 const checks = [
   {key: 'host', name: '宿主机隔离', icon: 'server', waiting: '待检查', done: '已通过'},
   {key: 'guest', name: '来宾部署回执', icon: 'monitor', waiting: '待导入', done: '已匹配'},
@@ -80,7 +80,9 @@ const operations = {
   harden:'正在配置宿主机隔离', 'undo-host':'正在撤销宿主机隔离',
   start:'正在检查并开启网关', stop:'正在锁定网关', quit:'正在锁定并退出',
   audit:'正在检查宿主机', probe:'正在验证上游出口', kit:'正在生成部署包',
-  refresh:'正在读取网卡', guest:'正在核对来宾回执'
+  refresh:'正在读取网卡', guest:'正在核对来宾回执', identify:'正在识别运行中的来宾', bind:'正在复核绑定对象',
+  'select-profile':'正在切换档案', 'create-profile':'正在创建档案', checkup:'正在复核隔离、来宾和链路',
+  'check-kit':'正在生成只读检查包', 'guest-test':'正在核实来宾报告'
 };
 const changesGateway = new Set(['save','import-hop','region','harden','undo-host','start','stop','quit']);
 const deferPolling = new Set(['save','stop','quit']);
@@ -323,7 +325,7 @@ function statusOf(key) { return connected ? state?.verification?.[key] : undefin
 function isOnline() { return connected && state?.status?.online === true; }
 function serverBusy() { return connected && state?.status?.busy === true; }
 function canStop() {
-  return isOnline() || Boolean(lockOutstanding) || ['start','stop','region','quit'].includes(pending)
+  return isOnline() || (connected && state?.status?.running === true) || Boolean(lockOutstanding) || ['start','stop','region','quit'].includes(pending)
     || (!pending && serverBusy());
 }
 function renderOperation() {
@@ -340,17 +342,22 @@ function renderOperation() {
       : '上次锁定结果未确认。请等待服务核对入口状态，或重试锁定。';
   }
   document.querySelector('.topology').classList.toggle('online', active && !transition);
+  const closing = connected && !active && state?.status?.running;
   $('state-badge').querySelector('b').textContent = closed ? '网关已锁定' : !connected ? '状态未知'
-    : transition ? '操作中' : active ? '网关在线' : '网关已锁定';
+    : transition ? '操作中' : active ? '网关在线' : closing ? '入口待确认' : '网关已锁定';
   $('route-summary').textContent = closed ? '网关已锁定。重新运行 VMGate 可打开控制台。'
     : !connected ? '等待本地控制服务确认当前链路和网关状态。'
     : transition ? description + '，请等待操作结果。'
+    : closing ? '监听仍在运行，尚未确认入口关闭。可以立即锁定。'
     : active ? '代理入口已打开，仅允许指定来宾使用此链路。' : '代理入口已关闭。完成检查并启用后，来宾才可出网。';
   $('deploy-progress').textContent = !connected ? '当前检查结果待确认'
-    : transition ? description : active ? '网关在线' : '已完成 ' + checks.filter(item => valid(statusOf(item.key))).length + ' 项检查，共 3 项';
+    : transition ? description : active ? '网关在线' : state?.diagnosticHold ? '来宾保护待复核'
+    : state?.identity?.required && !state.identity.name ? '等待绑定来宾'
+    : '已完成 ' + checks.filter(item => valid(statusOf(item.key))).length + ' 项检查，共 3 项';
 }
 function readiness() {
-  return checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions || state?.country?.ready === true);
+  return !state?.diagnosticHold && !state?.receiptReview && !state?.profiles?.error && (!state?.identity?.required || Boolean(state.identity.name))
+    && checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions || state?.country?.ready === true);
 }
 function controls() {
   const busy = Boolean(pending) || serverBusy();
@@ -410,6 +417,143 @@ function controls() {
   $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。';
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
   for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
+  renderLabControls(writable, busy, active);
+}
+let profileKey = '';
+function renderLabControls(writable, busy, active) {
+  const ok = writable && !busy && !dirty && !state?.profiles?.error;
+  const locked = ok && !active && !state?.status?.running;
+  const hasProfile = Boolean(state?.profiles?.current);
+  $('profile-select').disabled = !locked || !hasProfile;
+  $('profile-switch').disabled = !locked || !hasProfile || !$('profile-select').value ||
+    $('profile-select').value === state?.profiles?.current;
+  $('profile-create').disabled = !locked || !hasProfile;
+  $('identify').disabled = !locked || !hasProfile;
+  $('bind').disabled = !locked || !state?.identity?.preview;
+  for (const id of ['profile-lock','exam-stop']) {
+    $(id).hidden = !connected || !canStop();
+    $(id).disabled = !token || pending === 'stop' || pending === 'quit';
+  }
+  $('run-checkup').disabled = !ok || !state?.metrics || Boolean(state?.identity?.required && !state.identity.name);
+  const reportAllowed = ok && state?.checkup?.pending && state.checkup.online === active;
+  $('get-check-kit').disabled = $('load-guest-test').disabled = !reportAllowed;
+  if (connected && state?.diagnosticHold) {
+    $('attest').disabled = true;
+    $('deploy-progress-note').textContent = '在锁网状态下重新体检并导入通过的来宾报告。';
+  } else if (connected && state?.receiptReview) {
+    $('deploy-progress-note').textContent = '请在来宾重新自检，并在此处导入新回执。';
+  }
+}
+function examRow(root, label, status, yes='已通过', no='未通过', idle='待检查') {
+  const row = elem('div','exam-line');
+  row.append(elem('span','',label), elem('b','check-pill' + (status === true ? ' good' : status === false ? ' bad' : ''),
+    status === true ? yes : status === false ? no : idle));
+  root.append(row);
+}
+function seconds(ms) { return Number.isFinite(ms) ? (ms / 1000).toFixed(2) + ' 秒' : '—'; }
+function drawMetrics() {
+  const metrics = connected ? state?.metrics : null;
+  const samples = metrics?.samples || [];
+  const last = samples.at(-1);
+  $('metric-rate').textContent = metrics?.count ? metrics.passed + ' / ' + metrics.count : '—';
+  $('metric-last').textContent = seconds(last?.ms?.total);
+  $('metric-p95').textContent = seconds(metrics?.p95);
+  $('metric-active').textContent = connected && Number.isInteger(state?.status?.active) ? String(state.status.active) : '—';
+  const plot = $('timing-plot');
+  const chart = document.createDocumentFragment();
+  for (const point of samples) {
+    const y = point.ms.total;
+    const bar = elem('span', point.ok ? 'segment' : 'segment err');
+    bar.style.height = Math.max(6, Math.min(100, (y || 0) / 180)) + '%';
+    bar.title = [eventTime(point.time), point.ok ? '通过' : (stageNames[point.stage] || '探测') + '失败', seconds(y)].join(' · ');
+    chart.append(bar);
+  }
+  if (!last) chart.append(elem('p','', connected ? '完成首次链路检查后显示趋势' : '正在等待控制台恢复'));
+  plot.replaceChildren(chart);
+  plot.setAttribute('aria-label', last ? '最近 ' + samples.length + ' 次探测，最近一次' +
+    (last.ok ? '通过' : '失败') + '，耗时 ' + seconds(last.ms.total) : '暂无探测数据');
+  const summary = last ? ['最近一次 ' + eventTime(last.time)] : [];
+  if (last?.stage) summary.push((stageNames[last.stage] || '探测') + '失败');
+  for (const field of ['firstHop','secondHop','exit','dns','targetTls']) {
+    if (Number.isFinite(last?.ms[field])) summary.push(stageNames[field] + ' ' + seconds(last.ms[field]));
+  }
+  $('metric-summary').textContent = summary.length ? summary.join(' · ') + '。部分阶段同时进行。' : '最多显示 60 次探测，超时上限 18 秒。';
+}
+function renderLab() {
+  const data = connected ? state : null;
+  const profiles = data?.profiles, vm = data?.identity;
+  const selected = profiles?.items?.find(item => item.id === profiles.current);
+  const fingerprint = JSON.stringify(profiles || null);
+  if (profileKey !== fingerprint) {
+    const options = (profiles?.items || []).map(row => new Option(row.name, row.id));
+    $('profile-select').replaceChildren(...options);
+    if (profiles) $('profile-select').value = profiles.current;
+    profileKey = fingerprint;
+  }
+  $('identity-bar').hidden = !profiles;
+  $('profile-name').textContent = selected?.name || '当前档案';
+  $('bound-name').textContent = vm?.name || (!data ? '状态待确认' : vm?.required ? '等待绑定来宾' : '尚未绑定');
+  $('machine-network').textContent = data ? [data.config.interfaceAlias, data.config.guestIp].join(' · ') : '连接本地控制台后核对网络';
+  const proof = $('machine-proof');
+  proof.replaceChildren();
+  examRow(proof, '来宾部署回执', data?.verification?.guest?.ok, '已匹配快照','待导入');
+  examRow(proof, '档案绑定', vm?.name ? true : null, '已保存', '', vm?.required ? '待绑定' : '未启用');
+  examRow(proof, '运行身份复核', vm?.live ? true : vm?.error ? false : null, '在线匹配', '请核对', '开启时核验');
+  examRow(proof, '连接来源网卡', vm?.peer ? true : null, '最近一次匹配', '', '等待接入');
+  $('identity-summary').textContent = data?.diagnosticHold ? '来宾保护异常，需重新体检' : data?.receiptReview ? '请重新导入来宾部署回执' :
+    (vm?.name || selected?.name || '档案') + (vm?.live ? ' · 运行身份已核验' : vm?.name ? ' · 已绑定，开网时复核' : vm?.required ? ' · 待绑定' : '');
+  $('binding-reminder').hidden = !vm?.required || Boolean(vm?.name);
+  $('profile-note').textContent = !connected ? '本地服务未连接。' : profiles?.error || vm?.error ||
+    (dirty ? '请先保存或撤销未提交的链路编辑。' : data.status.running ?
+      '锁网后可以切换档案、重新识别或绑定其他来宾。' :
+      '确认虚拟机只连接当前仅主机网络。识别时只运行目标来宾，绑定前再次核对。');
+  $('binding-actions').hidden = Boolean(data?.verification?.host?.adapterIdentity?.platform && !vm?.required);
+  $('bind').hidden = $('candidate-hint').hidden = !vm?.preview;
+  $('candidate-hint').classList.toggle('attention', Boolean(vm?.preview?.replacement));
+  $('candidate-hint').textContent = vm?.preview ? '识别到 ' + vm.preview.name + '，使用 ' + vm.preview.device +
+    '。请在两分钟内核对并确认。' + (vm.preview.replacement ? '当前身份与原绑定不同。换绑会令旧回执失效，需重新部署。' : '') : '';
+  drawMetrics();
+  const host = $('host-exam'), guest = $('guest-exam');
+  host.replaceChildren(); guest.replaceChildren();
+  const run = data?.checkup, report = data?.guestTest;
+  const local = data?.verification;
+  const phase = value => value?.ok === true ? true : value && failed(value) ? false : null;
+  const countries = local?.upstream?.result?.exitCountry;
+  examRow(host,'宿主机隔离', phase(local?.host));
+  examRow(host,'来宾部署回执', local?.guest?.ok || null, '已匹配快照');
+  examRow(host,'运行身份', vm?.live || run?.vmChecked ? true : vm?.error ? false : null, '已复核', '无法确认', vm?.required ? '待复核' : '未启用');
+  examRow(host,'HTTPS 链路', phase(local?.upstream));
+  examRow(host,'出口地区', countries && local?.upstream?.ok ? true : null, countries, '', data && !data.config.blockRegions ? '策略未启用' : '待核验');
+  examRow(host,'地区封锁', data?.config?.blockRegions, '已开启', '已关闭');
+  examRow(host,'断线保护', data?.diagnosticHold ? false : data ? true : null,
+    isOnline() ? '周期复核中' : data?.status?.running ? '核验中' : '入口已关闭', '需复查');
+  const g = report?.checks;
+  examRow(guest,'单网卡与默认路由',g?.adapter);
+  examRow(guest,'IPv4、IPv6 和 UDP 隔离',g?.boundary);
+  examRow(guest,'DNS 配置',g?.dns);
+  examRow(guest,'系统代理',g?.proxy);
+  examRow(guest,report?.online === false ? '锁网后的代理请求' : '境外 HTTPS',g?.gateway,report?.online === false ? '连接失败，符合预期' : '已连通');
+  for (const [code, label] of [['cn','中国大陆'],['hk','香港'],['mo','澳门']]) {
+    examRow(guest,label + '测试',g?.[code], '已阻断', '未确认阻断',
+      report && (!report.online || !report.regional) ? '本轮不适用' : '待检查');
+  }
+  const skew = report?.clockSkew ?? (local?.guest?.clockSkew === true ? true : null);
+  examRow(guest,'来宾时钟', skew === null ? null : !skew, '未见明显偏差', '请校时');
+  const note = $('exam-note');
+  note.classList.toggle('attention', Boolean(data?.diagnosticHold || report?.passed === false));
+  note.classList.toggle('caution', Boolean(!data?.diagnosticHold && (data?.receiptReview || (report?.passed && report?.clockSkew))));
+  note.textContent = !data ? '控制台未连接，无法核实当前保护状态。' :
+    data.diagnosticHold ? '上次保护检查未通过。请修复后保持锁网，重新运行体检并导入通过的报告。' :
+    data.receiptReview && !run?.pending ? '锁网体检已通过。请在来宾重新自检，然后到“部署与检查”导入新回执。' :
+    report ? (report.passed ? '本轮已执行的项目通过。' : '本轮检查不完整或存在异常，网关已锁定。') +
+      (report.clockSkew ? '来宾时间存在偏差，请校时后复查。' : '') + '报告导入于 ' + eventTime(report.importedAt) + '。' :
+    vm?.required && !vm?.name ? '请先到“虚拟机档案”绑定本次检查的来宾。' :
+    run?.pending ? '宿主和上游已通过。请在 ' + Math.ceil(run.seconds / 60) + ' 分钟内导入本轮来宾报告。' :
+    run ? '上一轮报告窗口已过期，请重新运行体检。' :
+    '先运行体检。锁网时可检查入口是否关闭，在线时可检查 HTTPS 和地区阻断。';
+  $('guest-exam-note').textContent = run?.pending ?
+    '将检查包解压到对应的 Windows 来宾，运行 Windows-Check.cmd，再导入生成的 VMGate-Check 文件。' :
+    '检查包只读取策略和测试结果，不会重配网络。';
 }
 function renderMigration() {
   const plan = connected && state?.migration;
@@ -601,7 +745,7 @@ function render() {
   updateHealth();
   $('checks-count').textContent = (connected ? count : '—') + ' / 3';
   if (connected) fillForm();
-  renderMigration(); renderLogs(); controls();
+  renderLab(); renderMigration(); renderLogs(); controls();
 }
 function accept(data) {
   if (!data || !data.config || !data.status) throw new Error('本地服务返回了无效状态。');
@@ -685,13 +829,13 @@ async function action(name, body = {}, fallback = '操作完成。') {
   pending = name;
   controls();
   try {
-    const res = await request(name, postOptions(body), ['audit','harden','undo-host','kit','start','region','refresh'].includes(name) ? 180000 : 60000);
+    const res = await request(name, postOptions(body), ['audit','harden','undo-host','kit','start','region','refresh','identify','bind','checkup'].includes(name) ? 180000 : 60000);
     if (issued !== epoch) return false;
-    if (name === 'kit') {
+    if (name === 'kit' || name === 'check-kit') {
       if (!(res.headers.get('content-type') || '').includes('zip')) throw new Error('服务未返回来宾部署压缩包。');
       const url = URL.createObjectURL(await res.blob());
       const link = elem('a');
-      link.href = url; link.download = 'VMGate-Guest.zip'; document.body.append(link); link.click(); link.remove();
+      link.href = url; link.download = name === 'check-kit' ? 'VMGate-Check.zip' : 'VMGate-Guest.zip'; document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
       if (issued === epoch) notice(fallback);
     } else {
@@ -707,7 +851,16 @@ async function action(name, body = {}, fallback = '操作完成。') {
       if (name === 'save' && dirty && editableFingerprint(body) === editableFingerprint(readForm())) {
         resetDraft();
       }
+      if (name === 'select-profile') resetDraft();
       if (data.state && token && !sessionExpired) accept(data.state);
+      if (name === 'guest-test' && data.state?.guestTest?.passed === false) {
+        notice(data.message || '体检未通过，网关已锁定。请核对来宾保护。','failure',true);
+        return false;
+      }
+      if (name === 'guest-test' && data.state?.guestTest?.clockSkew) {
+        notice(data.message || '来宾时间存在偏差，请校时后复查。','warning',true);
+        return true;
+      }
       if (connected && !lockOutstanding) notice(data.message || fallback);
     }
     return true;
@@ -778,6 +931,46 @@ function power() {
 decorate();
 showPage();
 window.addEventListener('hashchange', () => showPage(true));
+for (const id of ['profile-lock','exam-stop']) $(id).addEventListener('click',() => action('stop'));
+$('profile-select').addEventListener('change', controls);
+$('profile-switch').addEventListener('click', () => {
+  const id = $('profile-select').value, revision = state.revision;
+  const label = state.profiles.items.find(item => item.id === id)?.name;
+  if (label) confirmAction('切换到“' + label + '”', '将载入该档案的配置和回执，继续保持锁网。', [],
+    '确认切换', () => action('select-profile', {id,revision}));
+});
+$('new-profile').addEventListener('submit',async event => {
+  event.preventDefault();
+  const values = {name:$('profile-label').value.trim(), guestIp:$('profile-address').value.trim(), revision:state.revision};
+  if (await action('create-profile', values)) $('new-profile').reset();
+});
+$('identify').addEventListener('click', () => action('identify',{revision:state.revision}));
+$('bind').addEventListener('click', () => {
+  const preview = state.identity.preview, revision = state.revision;
+  if (!preview) return;
+  const prompt = preview.replacement ?
+    '这台来宾与原绑定不符。换绑会令旧部署包和回执失效，需重新部署。要保留旧绑定，请取消并创建独立档案。' :
+    '确认这台虚拟机与当前部署回执对应。';
+  confirmAction('绑定“' + preview.name + '”', prompt, [preview.device, '来宾地址 ' + state.config.guestIp],
+    preview.replacement ? '更换绑定并使旧回执失效' : '确认绑定', () => action('bind', {candidate:preview.token,revision}));
+});
+$('run-checkup').addEventListener('click', () => action('checkup',{revision:state.revision}));
+$('get-check-kit').addEventListener('click', () => action('check-kit',{revision:state.revision},'已下载本轮只读来宾检查包。'));
+$('load-guest-test').addEventListener('click', () => $('guest-test-file').click());
+$('guest-test-file').addEventListener('change', async () => {
+  const picker = $('guest-test-file'), file = picker.files[0], revision = state?.revision;
+  picker.value = '';
+  if (!file) return;
+  if (file.size > 12288) return notice('请导入检查包生成的 JSON 小文件。','warning');
+  try {
+    const raw = JSON.parse(await file.text());
+    if (!raw || raw.schema !== 1 || !/^[a-f0-9]{32}$/.test(raw.challenge)) throw new Error('invalid');
+    // Do not send unrelated file fields to the local controller.
+    const report = {};
+    for (const key of ['schema','challenge','checkedAt','adapter','boundary','dns','proxy','gateway','cn','hk','mo']) report[key]=raw[key];
+    await action('guest-test',{revision,report});
+  } catch { notice('无法解析本轮来宾报告。请选择 VMGate-Check 生成的 JSON 文件。','warning'); }
+});
 $('power').addEventListener('click',power);
 $('deploy-power').addEventListener('click',power);
 $('retry-lock').addEventListener('click',() => action('stop', {}, '网关已锁定。'));
@@ -827,9 +1020,9 @@ $('region-toggle').addEventListener('click',() => {
   if (isOnline()) notice('正在切换地区策略：现有连接将关闭，复核通过后恢复出网。');
   action('region',{enabled: !savedConfig().blockRegions, revision:state.revision},'地区策略已更新。');
 });
-$('audit').addEventListener('click',() => action('audit',{},'宿主机检查已完成。'));
-$('probe').addEventListener('click',() => action('probe',{},'上游验证已完成。'));
-$('kit').addEventListener('click',() => action('kit',{},'已下载来宾部署包，执行后请导入回执。'));
+$('audit').addEventListener('click',() => action('audit',{revision:state.revision},'宿主机检查已完成。'));
+$('probe').addEventListener('click',() => action('probe',{revision:state.revision},'上游验证已完成。'));
+$('kit').addEventListener('click',() => action('kit',{revision:state.revision},'已下载来宾部署包，执行后请导入回执。'));
 function confirmHostChange(name) {
   if (!connected || pending || dirty || !hasRevision()) return;
   const {revision, config} = state;
@@ -849,16 +1042,21 @@ $('confirm-dialog').addEventListener('close',() => {
   dialogHandler = null;
   if ($('confirm-dialog').returnValue === 'confirm' && fn) fn();
 });
-$('attest').addEventListener('click',() => $('receipt').click());
+let receiptRevision = null;
+$('attest').addEventListener('click',() => {
+  receiptRevision = state?.revision;
+  $('receipt').click();
+});
 $('receipt').addEventListener('change',async () => {
-  const file = $('receipt').files[0];
+  const file = $('receipt').files[0], revision = receiptRevision ?? state?.revision;
+  receiptRevision = null;
   $('receipt').value = '';
   if (!file) return;
   try {
     if (file.size > 30000) throw new Error('回执过大，请选择来宾生成的 VMGate-Receipt.json。');
     const receipt = JSON.parse((await file.text()).replace(/^\uFEFF/,''));
     if (!receipt || Array.isArray(receipt) || typeof receipt !== 'object') throw new Error();
-    await action('guest',{receipt},'来宾回执已匹配。');
+    await action('guest',{receipt,revision},'来宾回执已匹配。');
   } catch (error) { notice(error instanceof SyntaxError || !error.message ? '请选择来宾生成的有效 JSON 回执。' : error.message, 'failure', true); }
 });
 $('log-query').addEventListener('input',renderLogs);

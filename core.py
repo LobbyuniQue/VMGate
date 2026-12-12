@@ -5,10 +5,12 @@ import base64
 import bisect
 import contextlib
 import csv
+import hashlib
 import ipaddress
 import json
 import queue
 import re
+import secrets
 import socket
 import ssl
 import sys
@@ -29,6 +31,7 @@ SETUP_TIMEOUT = 18
 IDLE_TIMEOUT = 120
 MAX_CLIENTS = 64
 RESOLVER_IP = "1.1.1.1"
+_MARKER_KEY = secrets.token_bytes(32)
 RESOLVER_NAME = "cloudflare-dns.com"
 TRACE_NAME = "one.one.one.one"
 BLOCKED_COUNTRIES = {"CN", "HK", "MO"}
@@ -302,6 +305,7 @@ class Session:
         self.config = config
         self.countries = None
         self.exit_country = None
+        self.exit_marker = None
         self.tasks = set()
         self.pending_dns: dict[str, _PendingDNS] = {}
         self.probe_timings = None
@@ -592,7 +596,7 @@ async def _resolve(session, name):
     return [_public_ip(addr, session.countries) for addr in addresses]
 
 
-def _trace_country(body, countries):
+def _trace_country(body, countries, session=None):
     fields = {}
     for line in body.splitlines():
         key, sep, value = line.partition(b"=")
@@ -605,7 +609,10 @@ def _trace_country(body, countries):
         raise Denied("探测到已封锁地区的出口 " + loc)
     if countries is None or loc not in countries.country_codes or loc in UNKNOWN_COUNTRIES:
         raise Denied("出口地区无法确认，已阻断")
-    _public_ip(fields.get(b"ip", ""), countries)
+    address = _public_ip(fields.get(b"ip", ""), countries)
+    if session is not None:
+        # Only compare within this process. The observed IP never enters the panel or disk.
+        session.exit_marker = hashlib.blake2s(ipaddress.ip_address(address).packed, key=_MARKER_KEY).digest()
     return loc
 
 
@@ -619,7 +626,7 @@ async def _verify_exit(session):
         status, headers = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
         if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
             raise Denied("境外出口核验端点不可用")
-        return _trace_country(await tls.body(headers, b"text/plain", 8192), session.countries)
+        return _trace_country(await tls.body(headers, b"text/plain", 8192), session.countries, session)
     finally:
         session.drop(writer)
 
@@ -661,14 +668,30 @@ async def _probe(session):
     # so the separate hop totals must not be added to the wall-clock total.
     timer = session.probe_timings = _ProbeTimings()
 
+    target = "example.com"
+
+    async def verify_exit():
+        with timer.stage("exit"):
+            return await _verify_exit(session)
+
+    async def lookup():
+        with timer.stage("dns"):
+            return (await _resolve(session, target))[0]
+
     async def check():
         exit_country = None
         if session.config.regional:
-            with timer.stage("exit"):
-                exit_country = await _verify_exit(session)
-        target = "example.com"
-        with timer.stage("dns"):
-            addr = (await _resolve(session, target))[0]
+            # Both control operations use the already validated resolver IP and
+            # configured hops. Never send a guest name or open the target early.
+            tasks = [asyncio.create_task(verify_exit()), asyncio.create_task(lookup())]
+            try:
+                exit_country, addr = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            addr = await lookup()
         with timer.stage("targetTls"):
             status = await _probe_target(session, target, addr)
         result = dict(ok=True, target=target, address=addr, status=status, timingsMs=timer.report())
@@ -927,6 +950,7 @@ class Engine:
         self._stamp = None
         self._session = None
         self.admit_gate = None
+        self.peer_gate = None
         self._probes = set()
         self._epoch = 0
         self._view = dict(running=False, active=0, listenIp="", listenPort=0, exitCountry=None)
@@ -1017,6 +1041,10 @@ class Engine:
         try:
             result = await self._verify(session)
             if live and live is self._session and live.config == session.config:
+                if session.config.regional and (not live.exit_marker or live.exit_marker != session.exit_marker
+                                                or live.exit_country != session.exit_country):
+                    raise ProbeError("实际出口已变化或无法核对，已锁网。请确认上游后手动开启。",
+                                     "exit", result.get("timingsMs", {}))
                 live.exit_country = session.exit_country
                 live.countries = session.countries
                 self._snapshot()
@@ -1092,7 +1120,8 @@ class Engine:
         peer = writer.get_extra_info("peername")
         if (session is not self._session or session.closed or (self.admit_gate and not self.admit_gate())
                 or not peer or peer[0] != session.config.guest
-                or session.active >= MAX_CLIENTS):
+                or session.active >= MAX_CLIENTS
+                or (getattr(self, "peer_gate", None) and not self.peer_gate())):
             _abort(writer)
             return
         session.keep(writer)

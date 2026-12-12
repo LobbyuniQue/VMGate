@@ -29,7 +29,7 @@ test.after(async () => { await browser?.close(); });
 
 async function mock(t) {
   const ctx = await browser.newContext({offline:true, serviceWorkers:'block', timezoneId:'Asia/Singapore'});
-  const errors = [], requests = [], state = fixture();
+  const errors = [], requests = [], bodies = [], state = fixture();
   t.after(async () => { await ctx.close(); assert.deepEqual(errors, []); });
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
@@ -40,8 +40,10 @@ async function mock(t) {
     if (req.method() !== 'POST') return route.abort();
     const action = url.pathname.slice(5), body = req.postDataJSON();
     requests.push({action, revision:body.revision});
+    bodies.push(body);
     const writes = ['save','import-hop','region'];
-    if ([...writes,'start','harden','undo-host'].includes(action) && body.revision !== state.revision) {
+    if ([...writes,'start','harden','undo-host','bind','identify','create-profile','select-profile',
+         'checkup','check-kit','guest-test'].includes(action) && body.revision !== state.revision) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
     }
     if (action === 'save') {
@@ -65,9 +67,207 @@ async function mock(t) {
     await page.waitForFunction(() => connected && !fetching);
     return page;
   }
-  return {open, requests, state};
+  return {open, requests, bodies, state};
 }
 const idle = page => page.waitForFunction(() => !pending && !fetching);
+
+function labFixture(state) {
+  state.profiles = {current:'default', items:[{id:'default',name:'原有配置'},{id:'other',name:'开发环境'}]};
+  state.identity = {required:true,name:'测试来宾',live:false,peer:false,preview:null};
+  state.metrics = {count:60, passed:59, p95:5800,
+    samples:Array.from({length:60}, (_,n) => ({ok:n!==15, time:'2026-12-12T09:12:12+08:00',
+      ms:{total:3200+(n*773)%2450,firstHop:44,secondHop:1656,dns:1267,exit:2390,targetTls:1802}}))};
+  state.status.active = 0;
+  state.verification.upstream.result = {exitCountry:'US'};
+}
+
+test('a surviving listener keeps the emergency lock available', async t => {
+  const {open,state,requests} = await mock(t);
+  labFixture(state);
+  state.status.running = true;
+  state.status.online = false;
+  const p = await open();
+  await p.click('nav a[href="#overview"]');
+  assert.match(await p.innerText('#state-badge'),/待确认/);
+  assert.match(await p.innerText('#power'),/立即锁定/);
+  await p.click('#power');
+  await idle(p);
+  assert.equal(requests.at(-1).action,'stop');
+  assert.equal(state.status.running,false);
+});
+
+test('binding replacement warns about re-deployment; cancel preserves the original pairing', async t => {
+  const {open,state,requests} = await mock(t);
+  labFixture(state);
+  state.identity.preview = {name:'第二台虚拟机',device:'VMnet1',token:'new',replacement:true};
+  const p = await open();
+  await p.click('nav a[href="#profiles"]');
+  assert.match(await p.innerText('#candidate-hint'),/旧回执失效/);
+  await p.click('#bind');
+  assert.match(await p.innerText('#dialog-body'),/重新部署/);
+  await p.keyboard.press('Escape');
+  assert.equal(requests.length,0);
+  state.diagnosticHold = true;
+  await p.evaluate(() => refresh());
+  await p.click('nav a[href="#deploy"]');
+  assert.ok(await p.isDisabled('#attest'));
+  state.diagnosticHold = false;
+  state.receiptReview = true;
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isEnabled('#attest'));
+  assert.ok(await p.isDisabled('#deploy-power'));
+  assert.match(await p.innerText('#deploy-progress-note'),/回执/);
+});
+test('new VMware deployment waits for a binding and confirms the displayed candidate only', async t => {
+  const {open, state, bodies} = await mock(t);
+  labFixture(state);
+  state.identity.name = '';
+  state.identity.preview = {name:'Example <vm>',device:'VMnet1',token:'seen'};
+  const p = await open();
+  await p.click('nav a[href="#deploy"]');
+  assert.ok(await p.isDisabled('#deploy-power'));
+  await p.click('#binding-reminder');
+  await p.click('#bind');
+  assert.match(await p.innerText('#dialog-title'), /Example <vm>/);
+  state.identity.preview = {name:'Replacement',device:'VMnet1',token:'changed'};
+  await p.evaluate(() => refresh());
+  await Promise.all([p.waitForResponse(origin + '/api/bind'),p.click('#dialog-confirm')]);
+  await idle(p);
+  assert.equal(bodies.at(-1).candidate, 'seen');
+  assert.equal(bodies.at(-1).revision, 'rev-1');
+});
+
+test('switching needs a locked gateway and cannot silently select another profile', async t => {
+  const {open, state, requests, bodies} = await mock(t);
+  labFixture(state);
+  state.status.running = state.status.online = true;
+  const p = await open();
+  await p.click('nav a[href="#profiles"]');
+  for (const field of ['profile-create','profile-select','profile-switch','identify']) {
+    assert.ok(await p.isDisabled('#'+field),field);
+  }
+  await p.click('#profile-lock');
+  await idle(p);
+  assert.equal(requests.at(-1).action, 'stop');
+  await p.selectOption('#profile-select','other');
+  await p.evaluate(() => refresh());
+  assert.equal(await p.inputValue('#profile-select'), 'other');
+  await p.click('#profile-switch');
+  state.revision = 'newer';
+  await p.evaluate(() => refresh());
+  await Promise.all([p.waitForResponse(origin + '/api/select-profile'),p.click('#dialog-confirm')]);
+  await idle(p);
+  assert.deepEqual(requests.at(-1), {action:'select-profile',revision:'rev-1'});
+  assert.equal(bodies.at(-1).id,'other');
+  assert.match(await p.innerText('#notice'), /未执行/);
+});
+
+test('create-profile sends only a new name and guest IP, with no draft leakage', async t => {
+  const {open, state, bodies} = await mock(t);
+  labFixture(state);
+  const p = await open();
+  await p.click('nav a[href="#profiles"]');
+  await p.click('.profile-add summary');
+  await p.fill('#profile-label', '  其他虚拟机  ');
+  await p.fill('#profile-address','192.168.163.38');
+  await p.click('#profile-create');
+  await idle(p);
+  assert.deepEqual(bodies.at(-1), {name:'其他虚拟机',guestIp:'192.168.163.38',revision:'rev-1'});
+  await p.click('nav a[href="#route"]');
+  await p.click('.form-card .auth summary');
+  await p.fill('#up-user', 'draft-example');
+  await p.click('nav a[href="#profiles"]');
+  assert.ok(await p.isDisabled('#profile-create'));
+  assert.ok(await p.isDisabled('#identify'));
+  await p.click('nav a[href="#health"]');
+  assert.ok(await p.isDisabled('#run-checkup'));
+});
+
+test('checkup reports never submit unrelated fields, an unsuccessful report is visibly a failure', async t => {
+  const {open, state, requests, bodies} = await mock(t);
+  labFixture(state);
+  const p = await open();
+  await p.click('nav a[href="#health"]');
+  assert.ok(await p.isDisabled('#get-check-kit'));
+  state.checkup={pending:true, online:false, seconds:590, vmChecked:true};
+  await p.click('#run-checkup');
+  await idle(p);
+  assert.ok(await p.isEnabled('#load-guest-test'));
+  assert.equal(requests.at(-1).action, 'checkup');
+  const file = report => ({name:'sample.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(report))});
+  await p.setInputFiles('#guest-test-file', file({schema:1,challenge:'wrong',email:'unrelated'}));
+  await p.waitForFunction(() => document.getElementById('notice').textContent.includes('无法解析'));
+  assert.equal(requests.length, 1);
+  state.diagnosticHold = true;
+  state.checkup = null;
+  state.guestTest={passed:false,online:false,checks:{boundary:false},importedAt:new Date().toISOString()};
+  await p.setInputFiles('#guest-test-file',file({schema:1,challenge:'a'.repeat(32),boundary:false,email:'unrelated'}));
+  await p.waitForFunction(() => !pending && document.getElementById('exam-note').classList.contains('attention'));
+  assert.deepEqual(bodies.at(-1).report,{schema:1,challenge:'a'.repeat(32),boundary:false});
+  assert.match(await p.getAttribute('#notice','class'), /failure/);
+  assert.ok(await p.isDisabled('#load-guest-test'));
+  await p.click('nav a[href="#overview"]');
+  assert.ok(await p.isDisabled('#power'));
+});
+
+test('on disconnect no stale positive checks, binding or metrics are presented', async t => {
+  const {open, state} = await mock(t);
+  labFixture(state);
+  const p = await open();
+  await p.click('nav a[href="#health"]');
+  assert.equal(await p.innerText('#metric-rate'),'59 / 60');
+  assert.equal(await p.innerText('#metric-p95'),'5.80 秒');
+  assert.equal(await p.locator('.segment.err').count(),1);
+  await p.evaluate(() => disconnected());
+  assert.equal(await p.innerText('#metric-rate'),'—');
+  assert.equal(await p.locator('.segment, .exam-items .good').count(),0);
+  assert.ok(await p.isDisabled('#run-checkup'));
+  assert.ok(await p.isHidden('#identity-bar'));
+  assert.ok(await p.isDisabled('#bind'));
+});
+
+test('six navigation entries and new pages fit desktop and narrow screens with long profile names', async t => {
+  const {open, state} = await mock(t);
+  labFixture(state);
+  state.identity.name = 'W'.repeat(72);
+  state.profiles.items[0].name = 'A'.repeat(48);
+  state.status.running = state.status.online = true;
+  const p = await open();
+  for (const width of [1340, 820, 651, 410, 320]) {
+    await p.setViewportSize({width,height:800});
+    for (const tab of ['profiles','health','overview']) {
+      await p.click('nav a[href="#'+tab+'"]');
+      await p.waitForSelector('#'+tab+':visible');
+      const span = await p.evaluate(() => [document.body.scrollWidth,document.documentElement.clientWidth]);
+      assert.ok(span[0]<=span[1],tab+' width '+width+' '+span);
+    }
+  }
+});
+
+test('health and binding summaries represent the same selected guest, including clock warnings', async t => {
+  const {open, state} = await mock(t);
+  labFixture(state);
+  state.identity.live = state.identity.peer = state.status.running = state.status.online = true;
+  state.status.active = 2;
+  state.guestTest = {passed:true,online:true,regional:true,clockSkew:true,importedAt:'2026-12-12T09:13:14+08:00',
+    checks:{adapter:true,boundary:true,dns:true,proxy:true,gateway:true,cn:true,hk:true,mo:true}};
+  const p = await open();
+  for (const width of [1320,390]) {
+    await p.setViewportSize({width,height:900});
+    for (const tab of ['profiles','health']) {
+      await p.click('nav a[href="#'+tab+'"]');
+      await p.waitForSelector('#'+tab+':visible');
+      if (process.env.VMGATE_PREVIEWS) {
+        await p.screenshot({path:path.join(process.env.VMGATE_PREVIEWS,tab+'-'+width+'.png'),fullPage:true});
+      }
+    }
+  }
+  assert.match(await p.innerText('#exam-note'), /校时/);
+  assert.match(await p.innerText('#guest-exam'), /已阻断/);
+  assert.match(await p.innerText('#host-exam'), /US/);
+  assert.ok(await p.isEnabled('#exam-stop'));
+  assert.equal(await p.innerText('#metric-active'),'2');
+});
 
 test('host changes pin the original confirmation even when polling selects a new adapter', async t => {
   const {open, state, requests} = await mock(t);

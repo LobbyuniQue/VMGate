@@ -122,7 +122,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         action = self.path.removeprefix("/api/")
         if not self.path.startswith("/api/") or action not in {
-                "save","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit"}:
+                "save","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit",
+                "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test"}:
             return self.reply(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
             return self.reply(415)
@@ -140,8 +141,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             result = self.server.ctrl.perform(action, payload)
             if isinstance(result, bytes):
+                download = "VMGate-Check.zip" if action == "check-kit" else "VMGate-Guest.zip"
                 return self.reply(200, result, "application/zip",
-                                  {"Content-Disposition":'attachment; filename="VMGate-Guest.zip"'})
+                                  {"Content-Disposition":'attachment; filename="' + download + '"'})
             self.json_reply(200, dict(ok=True, message=result, state=self.server.ctrl.state()))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
