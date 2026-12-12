@@ -12,7 +12,8 @@ const trafficPanel = (() => {
   let processKey = '', profile;
   let selected = null, context = '', generation = 0, received = '', failure = false;
   let sortBy = '', direction = -1;
-  const entries = new Map();
+  const entries = new Map(), groupEntries = new Map();
+  let view = 'list', drill = null;
 
   function controls(writable,busy) {
     const issued = Boolean(state?.observerIssued);
@@ -34,6 +35,11 @@ const trafficPanel = (() => {
     paused = false;
     received = '';
     entries.clear();
+    groupEntries.clear();
+    drill = null;
+    $('group-origin').textContent = '';
+    $('group-return').hidden = $('group-panel').hidden = true;
+    $('group-rows').replaceChildren();
     processKey = '';
     $('watch-process').replaceChildren(new Option('全部应用',''));
     $('watch-rows').replaceChildren();
@@ -44,6 +50,8 @@ const trafficPanel = (() => {
     if (profile !== current) {
       profile = current;
       scope = 'all';
+      view = 'list';
+      $('group-order').value = 'problems';
       $('watch-query').value = '';
       sortBy = '';
       direction = -1;
@@ -90,11 +98,131 @@ const trafficPanel = (() => {
       loading = false;
     }
   }
-  function summary(rows) {
-    const times = rows.map(r => r.connectMs).filter(Number.isFinite).sort((a,b) => a-b);
+  function median(times) {
+    if (!times.length) return null;
+    times.sort((a,b)=>a-b);
     const mid = Math.floor(times.length/2);
-    const median = times.length % 2 ? times[mid] : (times[mid-1] + times[mid]) / 2;
-    $('watch-ms').textContent = millis(median);
+    return times.length % 2 ? times[mid] : (times[mid-1] + times[mid]) / 2;
+  }
+
+  // The two summaries are derived from the same filtered, volatile snapshot.
+  function bucket(row, by) {
+    if (by === 'app') {
+      if (row.app) return 'app:' + row.app.toLowerCase();
+      return row.attribution === 'pending' ? 'pending' : 'unmatched';
+    }
+    return JSON.stringify([(row.host || '').toLowerCase(),row.port ?? null]);
+  }
+  function groupTitle(row) {
+    if (view === 'app') return row.app || (row.attribution === 'pending' ? '识别中' : '未识别');
+    const name = row.host || '未知目标';
+    return (name.includes(':') ? '[' + name + ']' : name) + (row.port ? ':' + row.port : '');
+  }
+  function aggregate(rows) {
+    const groups = new Map();
+    for (const row of rows) {
+      const key = bucket(row,view);
+      if (!groups.has(key)) groups.set(key, {key, title:groupTitle(row), count:0, blocked:0, errors:0,
+        samples:[], bytes:0, peers:new Set(), sources:new Set()});
+      const item = groups.get(key);
+      item.count++;
+      if (row.state === 'blocked') item.blocked++;
+      if (row.state === 'error') item.errors++;
+      if (Number.isFinite(row.connectMs)) item.samples.push(row.connectMs);
+      item.bytes += (row.downloaded || 0) + (row.uploaded || 0);
+      if (view === 'app') {
+        if (row.pid) item.sources.add(row.pid);
+        if (row.host) item.peers.add(bucket(row,'host'));
+      } else {
+        if (row.app) item.sources.add(bucket(row,'app'));
+        if (row.ip) item.peers.add(row.ip);
+      }
+    }
+    const order = $('group-order').value;
+    const all = [...groups.values()];
+    for (const item of all) item.latency = median(item.samples);
+    return all.sort((a,b)=>{
+      if (order === 'problems') {
+        const problem = (b.blocked+b.errors)-(a.blocked+a.errors);
+        if (problem) return problem;
+      } else if (order === 'latency') {
+        const time = (b.latency ?? -1) - (a.latency ?? -1);
+        if (time) return time;
+      }
+      return b.count - a.count || a.title.localeCompare(b.title);
+    });
+  }
+  function groupButton(g) {
+    const main = elem('button','group-row');
+    main.type = 'button';
+    const name = elem('span','group-name');
+    const title = elem('strong'), subtitle = elem('small');
+    name.append(title,subtitle);
+    const count = elem('span','group-stat'), issues = elem('span','group-stat group-issues');
+    const latency = elem('span','group-stat'), bytes = elem('span','group-stat');
+    const numbers = elem('span','group-problems'), line = elem('span','group-meter');
+    line.setAttribute('aria-hidden','true');
+    line.append(elem('i'),elem('i'));
+    issues.append(numbers,line);
+    const labels = ['连接','阻断 / 异常','建连中位数','上下行合计'];
+    [count,issues,latency,bytes].forEach((n,i)=>n.dataset.label=labels[i]);
+    main.append(name,count,issues,latency,bytes,glyph('arrow-right'));
+    const key = g.key;
+    main.addEventListener('click',()=>{
+      drill = {by:view, key, title:title.textContent};
+      view = 'list';
+      selected = null;
+      draw();
+      $('group-return').focus({preventScroll:true});
+    });
+    decorate(main);
+    return {main,title,subtitle,count,numbers,line,latency,bytes};
+  }
+  function displayGroups(rows) {
+    const grouped = view !== 'list';
+    for (const btn of $('watch-mode').children) btn.setAttribute('aria-pressed',String(btn.dataset.mode === view));
+    $('group-order-label').hidden = !grouped;
+    $('group-return').hidden = !drill;
+    $('group-origin').textContent = drill ? (drill.by === 'app' ? '返回应用列表 · ' : '返回目标列表 · ') + drill.title : '';
+    $('group-panel').hidden = !grouped || !rows.length;
+    const groups = grouped ? aggregate(rows) : [];
+    const root = $('group-rows'), keep = new Set(groups.map(g=>g.key));
+    const active = root.contains(document.activeElement) ? document.activeElement : null;
+    for (const [key,item] of groupEntries) {
+      if (keep.has(key)) continue;
+      item.main.remove();
+      groupEntries.delete(key);
+    }
+    if (!grouped) return;
+    $('group-column').textContent = view === 'app' ? '应用名称' : '目标与端口';
+    if (data) $('watch-total').textContent = groups.length + ' 组 · ' + rows.length + ' / ' + data.rows.length + ' 条';
+    let next = root.firstChild;
+    for (const g of groups) {
+      if (!groupEntries.has(g.key)) groupEntries.set(g.key,groupButton(g));
+      const item = groupEntries.get(g.key);
+      const set = (node,value) => { if (node.textContent !== value) node.textContent = value; };
+      set(item.title,g.title);
+      const sources = view === 'app' ? (g.sources.size ? g.sources.size + ' 个 PID' : '暂无 PID')
+        : (g.sources.size ? g.sources.size + ' 个已识别应用' : '应用未识别');
+      const peers = view === 'app' ? g.peers.size + ' 个目标' : g.peers.size ? g.peers.size + ' 个 IP' : '无已确认 IP';
+      set(item.subtitle,sources + ' · ' + peers);
+      set(item.count,String(g.count));
+      set(item.numbers,g.blocked + ' / ' + g.errors);
+      item.line.children[0].style.width = g.blocked / g.count * 100 + '%';
+      item.line.children[1].style.width = g.errors / g.count * 100 + '%';
+      item.numbers.classList.toggle('has-issues',Boolean(g.blocked + g.errors));
+      set(item.latency,millis(g.latency));
+      item.latency.title = '有建连计时的请求共 ' + g.samples.length + ' 条';
+      set(item.bytes,size(g.bytes));
+      item.main.setAttribute('aria-label','查看 ' + g.title + ' 的 ' + g.count + ' 条连接，其中阻断 ' +
+        g.blocked + ' 条，异常 ' + g.errors + ' 条，建连中位数 ' + millis(g.latency) + '，上下行合计 ' + size(g.bytes));
+      if (item.main !== next) root.insertBefore(item.main,next);
+      next = item.main.nextSibling;
+    }
+    if (active && active.isConnected && active !== document.activeElement) active.focus({preventScroll:true});
+  }
+  function summary(rows) {
+    $('watch-ms').textContent = millis(median(rows.map(r => r.connectMs).filter(Number.isFinite)));
     $('watch-open').textContent = data ? rows.filter(live).length : '—';
     $('watch-blocked').textContent = data ? rows.filter(r => r.state === 'blocked').length : '—';
     const samples = data?.samples || [];
@@ -234,6 +362,7 @@ const trafficPanel = (() => {
     chooser.disabled = !names.length;
     const q = $('watch-query').value.trim().toLowerCase();
     const rows = all.filter(row => (scope === 'all' || (scope === 'live' ? live(row) : scope === row.state))
+      && (!drill || bucket(row,drill.by) === drill.key)
       && (!chooser.value || (row.app || '?') === chooser.value)
       && (!q || [row.app,row.pid,row.host,row.ip,row.sourcePort,row.reason].join(' ').toLowerCase().includes(q)));
     summary(all);
@@ -259,22 +388,41 @@ const trafficPanel = (() => {
       : paused ? '已暂停 · ' + received + ' 的快照' : data ? '实时更新 · 每秒' : '正在读取会话';
     if (status.textContent !== message) status.textContent = message;
     $('watch-total').textContent = data ? rows.length + ' / ' + all.length + ' 条' : '';
-    $('watch-table').hidden = !rows.length;
+    displayGroups(rows);
+    $('watch-table').hidden = view !== 'list' || !rows.length;
     $('watch-empty').hidden = Boolean(rows.length);
     if (!rows.length) {
       const [title, body] = !connected ? ['等待控制台重新连接','上一次的连接信息已清空。']
         : !isOnline() ? ['网关已锁定','完成部署检查并启用网关后，这里会显示来宾连接。']
         : failure ? ['连接数据暂时无法读取','正在重新获取本机数据。']
         : !data ? ['正在读取会话','等待本机网关返回数据。']
+        : drill ? ['本组暂无匹配的连接','返回分组列表或更改筛选条件。']
         : all.length ? ['没有匹配的连接','试试其他关键词或选择“全部”。']
         : ['等待来宾发起请求','在来宾中打开网页，即可看到经过网关的请求。'];
       $('empty-title').textContent = title;
       $('empty-body').textContent = body;
       $('empty-deploy').hidden = !connected || isOnline();
     }
-    display(rows);
+    display(view === 'list' ? rows : []);
   }
   function bind() {
+    $('watch-mode').addEventListener('click',e=>{
+      const btn = e.target.closest('button[data-mode]');
+      if (!btn) return;
+      view = btn.dataset.mode;
+      selected = drill = null;
+      draw();
+    });
+    $('group-order').addEventListener('change',draw);
+    $('group-return').addEventListener('click',()=>{
+      if (!drill) return;
+      const {by,key} = drill;
+      view = by;
+      drill = null;
+      selected = null;
+      draw();
+      (groupEntries.get(key)?.main || $('watch-mode').querySelector('[aria-pressed="true"]')).focus({preventScroll:true});
+    });
     $('watch-query').addEventListener('input',draw);
     $('watch-process').addEventListener('change',draw);
     $('watch-filter').addEventListener('click',e => {

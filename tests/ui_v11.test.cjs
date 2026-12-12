@@ -31,13 +31,15 @@ async function mock(t) {
   const ctx = await browser.newContext({offline:true, serviceWorkers:'block', timezoneId:'Asia/Singapore'});
   const errors = [], requests = [], bodies = [], state = fixture();
   const traffic = {session:'sample',observer:true,rows:[],samples:Array(60).fill(0)};
+  const previews = [], versions = [], proofs = [];
+  state.ruleHistory = {limit:10,count:0,invalid:false};
   state.customLimit = 64;
   state.config.customRules = [];
   t.after(async () => { await ctx.close(); assert.deepEqual(errors, []); });
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
@@ -47,14 +49,32 @@ async function mock(t) {
       if (body.domain.includes('*')) return route.fulfill({status:400,json:{message:'只填写精确域名'}});
       return route.fulfill({json:{domain:body.domain.toLowerCase().replace(/\.$/,'')}});
     }
+    if (action === 'preview' || action === 'rule-history') {
+      if (body.revision !== state.revision) return route.fulfill({status:409,json:{message:'版本冲突'}});
+      if (action === 'rule-history') return route.fulfill({json:{revision:state.revision,items:versions}});
+      previews.push(body);
+      const cfg = body.draft;
+      const rebind = body.target === 'save' && cfg.listenPort !== state.config.listenPort;
+      const rows = rebind ? [{kind:'network',label:'监听端口',before:String(state.config.listenPort),after:String(cfg.listenPort)}]
+        : [{kind:'custom',label:'docs.example.org',before:'启用',after:'停用'}];
+      return route.fulfill({json:{target:body.target,rows,rebind,activeRules:cfg.allowedRuleIds.length,revision:state.revision,
+        blockRegions:true,adjustedPrefix:null,proof:'a'.repeat(88)}});
+    }
+    if (action === 'save' || action === 'save-rules') {
+      proofs.push(req.headers()['x-vmgate-review']);
+      if (proofs.at(-1) !== 'a'.repeat(88)) return route.fulfill({status:400,json:{message:'未核对'}});
+    }
     requests.push({action, revision:body.revision});
     bodies.push(body);
-    const writes = ['save','save-rules','import-hop','region'];
+    if (action==='removal-kit') return route.fulfill({contentType:'application/zip',body:'test only'});
+    const writes = ['save','save-rules','import-hop','region','clear-rule-history'];
     if ([...writes,'start','harden','undo-host','bind','identify','create-profile','select-profile',
          'checkup','check-kit','guest-test'].includes(action) && body.revision !== state.revision) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
     }
-    if (action === 'save-rules') {
+    if (action === 'clear-rule-history') {
+      versions.length=state.ruleHistory.count=0;
+    } else if (action === 'save-rules') {
       state.config.customRules = body.customRules;
       state.config.allowedRuleIds = body.allowedRuleIds;
       state.status.running = state.status.online = false;
@@ -79,7 +99,7 @@ async function mock(t) {
     await page.waitForFunction(() => connected && !fetching);
     return page;
   }
-  return {open, requests, bodies, state, traffic};
+  return {open, requests, bodies, state, traffic, previews, versions, proofs};
 }
 // Native dialog.close() queues a close event. Wait until its callback has
 // actually dispatched the POST before interpreting an idle page as success.
@@ -557,9 +577,10 @@ test('a 409 just before refresh keeps the draft and locks further saves', async 
   const {open, requests, state} = await mock(t);
   const page = await open();
   await page.fill('#listen-port', '18777');
+  await page.click('#save');
+  await page.waitForSelector('#confirm-dialog[open]');
   state.config.upstream.port = 12345;
   state.revision = 'newer';
-  await page.click('#save');
   await page.click('#dialog-confirm');
   await idle(page);
   assert.deepEqual(requests, [{action:'save', revision:'rev-1'}]);
@@ -660,6 +681,7 @@ test('unified whitelist validates without writing, filters, remembers disabled e
   assert.equal(requests.length,0);
   assert.equal(await p.locator('#custom-rows tr:visible').count(),1);
   await p.click('#save');
+  await p.click('#dialog-confirm');
   await idle(p);
   assert.deepEqual(state.config.customRules,[{domain:'api.example.com',enabled:true},{domain:'docs.example.com',enabled:false}]);
   assert.equal(state.config.allowedRuleIds.length,6);
@@ -788,6 +810,7 @@ test('RC4 rules-only save excludes hidden network edits and leaves the route dra
   assert.equal(await p.inputValue('#up-pass'),'fake-private-draft');
   assert.ok(await p.isEnabled('#save'));
   await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
   assert.match(await p.innerText('#dialog-body'),/回执/);
   await p.keyboard.press('Escape');
   await p.click('#undo');
@@ -958,4 +981,165 @@ test('RC4 a concurrent revision returned with a rules save cannot rebase a draft
   await p.click('nav a[href="#route"]');
   assert.ok(await p.isDisabled('#save'));
   assert.deepEqual(requests,[]);
+});
+
+async function previewRc5(p,name,widths=[1360,820,390,320]) {
+  for (const width of widths) {
+    await p.setViewportSize({width,height:width>820?960:840});
+    await p.evaluate(()=>document.fonts.ready);
+    const overflow=await p.evaluate(()=>document.documentElement.scrollWidth-innerWidth);
+    assert.ok(overflow<=1,name+' overflows at '+width+' by '+overflow);
+    if (process.env.VMGATE_PREVIEW_DIR)
+      await p.screenshot({path:path.join(process.env.VMGATE_PREVIEW_DIR,name+'-'+width+'.png'),fullPage:true});
+  }
+}
+
+test('RC5 matches separate removal kits, rejects downgrade and hides unavailable actions', async t=>{
+  const {open,state,requests}=await mock(t);
+  labFixture(state);
+  state.guestBuild=2;
+  state.status.online=state.status.running=false;
+  state.verification.guest.guestBuild=2;
+  const p=await open();
+  await p.click('nav a[href="#deploy"]');
+  await p.waitForSelector('#guest-update:visible');
+  assert.match(await p.innerText('#guest-version-note'),/G2/);
+  assert.match(await p.innerText('#guest-update'),/Windows-Setup/);
+  assert.doesNotMatch(await p.innerText('#guest-update'),/linux-setup/);
+  await p.selectOption('#guest-platform','Linux');
+  assert.match(await p.innerText('#guest-update'),/linux-setup/);
+  assert.doesNotMatch(await p.innerText('#guest-update'),/Windows-Setup/);
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.inputValue('#guest-platform'),'Linux');
+  await p.selectOption('#guest-platform','Windows');
+  await previewRc5(p,'guest-guide');
+  await p.click('[data-guest-mode=remove]');
+  assert.ok(await p.isHidden('#guest-kit-actions'));
+  assert.equal(await p.isDisabled('#removal-kit'),false);
+  await previewRc5(p,'uninstall',[1360,390,320]);
+  const download=p.waitForEvent('download');
+  await p.click('#removal-kit');
+  assert.equal((await download).suggestedFilename(),'VMGate-Guest-Remove-G2.zip');
+  await idle(p);
+  assert.deepEqual(requests.map(r=>r.action),['removal-kit']);
+  state.status.running=true;
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.isDisabled('#removal-kit'),true);
+  state.status.running=false;state.verification.guest.guestBuild=3;
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.isDisabled('#kit'),true);
+  await p.click('[data-guest-mode=remove]');
+  assert.equal(await p.isDisabled('#removal-kit'),true);
+  assert.match(await p.innerText('#removal-note'),/原部署包/);
+  assert.deepEqual(requests.map(r=>r.action),['removal-kit']);
+});
+
+test('RC5 config comparison cancels stale reviews, never puts a password into displayed changes', async t=>{
+  const {open,state,requests,previews,proofs}=await mock(t);
+  const p=await open();
+  await p.fill('#listen-port','18922');
+  await p.click('details.auth:first-of-type summary');
+  await p.fill('#up-pass','fixture-pass-never-shown');
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog.change-review[open]');
+  assert.equal(previews.length,1);
+  assert.equal(previews[0].target,'save');
+  assert.equal(requests.length,0);
+  assert.match(await p.innerText('#dialog-body'),/18922/);
+  assert.doesNotMatch(await p.innerText('#confirm-dialog'),/fixture-pass-never-shown/);
+  await previewRc5(p,'review',[1360,390,320]);
+  state.revision='changed-elsewhere';
+  await p.evaluate(()=>refresh());
+  await p.waitForSelector('#confirm-dialog',{state:'hidden'});
+  assert.equal(proofs.length,0);
+  assert.equal(requests.length,0);
+  assert.equal(await p.inputValue('#listen-port'),'18922');
+});
+
+function historyFixture(state,versions) {
+  versions.push({allowedRuleIds:[],customRules:[{domain:'history.example.com',enabled:true}],
+    replacedAt:'2026-12-12T11:40:00Z', rows:[{label:'history.example.com',kind:'custom',before:'无',after:'启用'}]});
+  state.ruleHistory.count=versions.length;
+}
+
+test('RC5 history loads only as draft and commits only explicitly reviewed rules',async t=>{
+  const {open,state,requests,previews,versions,bodies,proofs}=await mock(t);
+  historyFixture(state,versions);
+  const p=await open();
+  await p.fill('#up-port','12467');
+  await p.click('nav a[href="#domain-rules"]');
+  await p.click('#rule-history summary');
+  await p.waitForSelector('#history-load:enabled');
+  await previewRc5(p,'history',[1360,390,320]);
+  await p.click('#history-load');
+  assert.equal(requests.length,0);
+  assert.deepEqual(state.config.customRules,[]);
+  assert.equal(await p.locator('#custom-rows input[value="history.example.com"]').count(),1);
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  assert.deepEqual(Object.keys(previews[0].draft).sort(),['allowedRuleIds','customRules']);
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.deepEqual(requests.map(r=>r.action),['save-rules']);
+  assert.equal(proofs[0],'a'.repeat(88));
+  assert.deepEqual(bodies[0].customRules,versions[0].customRules);
+  assert.equal(state.config.upstream.port,12450);
+  await p.click('nav a[href="#route"]');
+  assert.equal(await p.inputValue('#up-port'),'12467');
+});
+
+test('RC5 clearing inactive history keeps current rules and requires a locked guest',async t=>{
+  const {open,state,requests,versions}=await mock(t);
+  historyFixture(state,versions);
+  state.status.online=state.status.running=true;
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.click('#rule-history summary');
+  await p.waitForSelector('#history-clear:visible');
+  assert.ok(await p.isDisabled('#history-clear'));
+  state.status.online=state.status.running=false;
+  await p.evaluate(()=>refresh());
+  await p.click('#history-clear');
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.deepEqual(requests.map(r=>r.action),['clear-rule-history']);
+  assert.equal(versions.length,0);
+  assert.deepEqual(state.config.allowedRuleIds,['example']);
+  assert.deepEqual(state.config.customRules,[]);
+});
+
+test('RC5 app and host groups preserve port identity, unknown apps and latency samples',async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  traffic.rows[3].attribution='pending';
+  traffic.rows.push({...traffic.rows[0],id:55,port:8443,connectMs:null,app:'MSEDGE.EXE',state:'error',reason:'测试异常'});
+  const p=await open();
+  await p.click('nav a[href="#monitor"]');
+  await p.waitForSelector('#watch-rows .watch-row');
+  await p.click('[data-mode=app]');
+  assert.equal(await p.locator('.group-row').count(),5);
+  assert.match(await p.innerText('#group-rows'),/识别中/);
+  assert.match(await p.innerText('#group-rows'),/未识别/);
+  await p.selectOption('#group-order','latency');
+  assert.match(await p.locator('.group-row').first().innerText(),/curl\.exe/);
+  const edge=p.locator('.group-row').filter({hasText:/msedge.exe/i});
+  assert.match(await edge.innerText(),/141 ms/);
+  await previewRc5(p,'applications');
+  await edge.click();
+  assert.equal(await p.locator('.watch-row').count(),3);
+  await p.click('#group-return');
+  await p.click('[data-mode=host]');
+  assert.equal(await p.locator('.group-row').count(),7);
+  await p.fill('#watch-query','docs.example.com');
+  assert.equal(await p.locator('.group-row').count(),2);
+  await p.locator('.group-row').filter({hasText:':8443'}).click();
+  assert.equal(await p.locator('.watch-row').count(),1);
+  await p.click('#group-return');
+  await p.fill('#watch-query','');
+  await previewRc5(p,'targets',[1360,390]);
+  state.status.running=state.status.online=false;
+  await p.evaluate(()=>refresh());
+  await p.waitForSelector('#group-rows .group-row',{state:'detached'});
+  assert.equal(await p.innerText('#group-origin'),'');
+  assert.equal(requests.length,0);
 });

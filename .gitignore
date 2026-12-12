@@ -7,6 +7,10 @@
 !/THIRD-PARTY.txt
 !/app.py
 !/controller.py
+!/changes.py
+!/docs/
+/docs/*
+!/docs/gateway-design.md
 !/core.py
 !/traffic.py
 !/claude_rules.py

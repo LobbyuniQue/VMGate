@@ -20,7 +20,7 @@ class OfflineGuestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
             root=Path(directory)
             kit=root/"kit";kit.mkdir()
-            (kit/"gateway.json").write_text(json.dumps(dict(gateway="192.168.163.1",guest="192.168.163.20",prefix=24,port=18443,pairingId="test")))
+            (kit/"gateway.json").write_text(json.dumps(dict(gateway="192.168.163.1",guest="192.168.163.20",prefix=24,port=18443,pairingId="test",guestFormat=2,guestBuild=2,removalOnly=False)))
             ns={"__name__":"isolated"}
             with patch.object(sys,"argv",["test",str(kit),"freeze"]):
                 exec(compile(code,"linux-setup.sh","exec"),ns)
@@ -102,3 +102,33 @@ class OfflineGuestTests(unittest.TestCase):
             run("install")
             self.assertEqual(mode,"ready")
             self.assertTrue(ns["receipt"].exists())
+            # A legacy record and G1 can be adopted on the verified link,
+            # never by replacing the original network baseline.
+            current=json.loads(ns["state"].read_text())
+            self.assertEqual(current["guestBuild"],2)
+            legacy=dict(current,pairing="old")
+            for field in ("guestBuild","guestFormat","bindingId","prefix"):legacy.pop(field)
+            ns["state"].write_text(json.dumps(legacy))
+            with self.assertRaisesRegex(ValueError,"update"):
+                run("install")
+            with self.assertRaisesRegex(ValueError,"取消"):
+                run("update")
+            self.assertEqual(json.loads(ns["state"].read_text()),legacy)
+            ns["ask"]=lambda _:"UPDATE"
+            run("update")
+            saved=json.loads(ns["state"].read_text())
+            self.assertEqual(saved,current)
+            self.assertNotIn("pairing",saved)
+            self.assertEqual(json.loads(ns["receipt"].read_text())["guestBuild"],2)
+            ns["state"].write_text(json.dumps(dict(current,guestBuild=1,bindingId="other")))
+            run("update")
+            self.assertEqual(json.loads(ns["state"].read_text()),current)
+            with self.assertRaisesRegex(ValueError,"卸载"):
+                run("undo")
+            future=dict(current,guestBuild=3)
+            ns["state"].write_text(json.dumps(future))
+            for action in ("freeze","check","install","update"):
+                with self.assertRaisesRegex(ValueError,"旧版"):
+                    run(action)
+                self.assertEqual(json.loads(ns["state"].read_text()),future)
+            self.assertEqual(mode,"ready")

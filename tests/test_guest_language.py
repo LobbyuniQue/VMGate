@@ -57,22 +57,19 @@ function Tell($s,$title){$ui.notice="$title $s"}
 function Bootstrap {$ui.calls+='L'}
 function Prepare {$ui.calls+='F'}
 function Recheck {$ui.calls+='C'}
-function Undo {$ui.calls+='R'}
-function VerifyEdgeNotice([switch]$Restored) {
+function Update-Guest {$ui.calls+='U';return $true}
+function Show-Paired {}
+function VerifyEdgeNotice {
  foreach($term in 'edge://policy','Reload Policies','edge://restart'){
   if(!$ui.notice.Contains($term)){throw "Missing policy refresh guidance: $term"}
  }
- if($Restored){
-  if($ui.notice.Contains('false')){throw 'Restore must respect the original value'}
- }else{
-  foreach($term in 'registry','EncryptedClientHelloEnabled','false','OK'){
-   if(!$ui.notice.Contains($term)){throw "Missing registry check guidance: $term"}
-  }
+ foreach($term in 'registry','EncryptedClientHelloEnabled','false','OK'){
+  if(!$ui.notice.Contains($term)){throw "Missing registry check guidance: $term"}
  }
 }
 """ + messages + "\n" + declarations + r"""
 & $buttons['1. Lock offline']
-& $buttons['Restore']
+& $buttons['Update / re-pair']
 if($ui.calls){throw 'Cancel changed the guest'}
 $ui.confirm=$true
 & $buttons['1. Lock offline']
@@ -82,9 +79,9 @@ if($ui.notice -notmatch 'VMGate-Receipt.json'){throw 'Missing handoff guidance'}
 VerifyEdgeNotice
 & $buttons['Check and export']
 VerifyEdgeNotice
-& $buttons['Restore']
-VerifyEdgeNotice -Restored
-if($ui.calls -cne 'LFCR'){throw 'Wrong button action'}
+& $buttons['Update / re-pair']
+VerifyEdgeNotice
+if($ui.calls -cne 'LFCU'){throw 'Wrong button action'}
 function Recheck {throw 'simulated failure'}
 & $buttons['Check and export']
 if($ui.notice -notmatch 'simulated failure'){throw 'Lost failure reason'}

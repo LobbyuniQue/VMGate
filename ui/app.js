@@ -87,6 +87,7 @@ const operations = {
   start:'正在检查并开启网关', stop:'正在锁定网关', quit:'正在锁定并退出',
   audit:'正在检查宿主机', probe:'正在验证上游出口', kit:'正在生成部署包',
   refresh:'正在读取网卡', guest:'正在核对来宾回执', identify:'正在识别运行中的来宾', bind:'正在复核绑定对象',
+  'clear-rule-history':'正在清空白名单历史',
   'select-profile':'正在切换档案', 'create-profile':'正在创建档案', checkup:'正在复核隔离、来宾和链路',
   'observer-kit':'正在生成应用识别包', 'revoke-observer':'正在撤销应用识别',
   'check-kit':'正在生成只读检查包', 'guest-test':'正在核实来宾报告'
@@ -519,6 +520,48 @@ function readiness() {
   return !state?.diagnosticHold && !state?.receiptReview && !state?.profiles?.error && (!state?.identity?.required || Boolean(state.identity.name))
     && checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions || state?.country?.ready === true);
 }
+let guestMode = '', guestModeKey = '';
+function guestGuide() {
+  const receipt = statusOf('guest');
+  const build = connected && Number.isSafeInteger(state?.guestBuild) ? state.guestBuild : 0;
+  const reported = receipt?.ok && Number.isSafeInteger(receipt.guestBuild) ? receipt.guestBuild : null;
+  const profile = [state?.profiles?.active, state?.identity?.name, state?.config?.guestIp, build, reported].join('|');
+  if (profile !== guestModeKey) {
+    guestModeKey = profile;
+    guestMode = receipt?.ok ? 'update' : 'first';
+    if (connected) $('guest-platform').value = receipt?.platform === 'Linux' ? 'Linux' : 'Windows';
+  }
+  $('guest-build').textContent = build ? '当前部署包 G' + build : '部署包版本待核对';
+  $('guest-version-note').textContent = !connected ? '服务未连接' : !receipt?.ok ? '还没有匹配的回执'
+    : !reported ? '旧回执未记录版本，请在来宾核对' : '最近回执 G' + reported +
+      (reported === build ? ' · 同版可重新配对' : reported > build ? ' · 请使用更新的部署包' : ' · 可以升级');
+  for (const tab of document.querySelectorAll('[data-guest-mode]')) {
+    const chosen = tab.dataset.guestMode === guestMode;
+    tab.setAttribute('aria-pressed', String(chosen));
+    $(tab.getAttribute('aria-controls')).hidden = !chosen;
+  }
+  for (const line of document.querySelectorAll('[data-guest-os]')) {
+    line.hidden = line.dataset.guestOs !== $('guest-platform').value;
+  }
+  const removing = guestMode === 'remove';
+  $('guest-receipt-info').hidden = removing;
+  $('guest-kit-actions').hidden = $('kit-gate').hidden = removing;
+  const knownMismatch = reported !== null && reported !== build;
+  const locked = connected && state?.status?.online === false && state?.status?.running === false && !lockOutstanding;
+  $('removal-kit').disabled = !build || !hasRevision() || !locked || Boolean(pending) || serverBusy() || dirty || knownMismatch;
+  $('removal-note').textContent = !connected ? '请重新连接控制台。' : knownMismatch ? '回执与此包版本不一致，请用原部署包随附的卸载包。'
+    : !locked ? '锁定网关后才能下载。' : dirty ? '请先保存或撤销未提交的更改。'
+    : '仅用于当前档案和版本。改绑后请用原部署包内的卸载包。下载不会执行卸载。';
+  if (reported > build && build) {
+    $('kit').disabled = true;
+    $('kit-gate').textContent = '来宾版本较新。请使用更新的主机程序，或按卸载与降级步骤处理。';
+  }
+}
+$('guest-platform').addEventListener('change', guestGuide);
+for (const tab of document.querySelectorAll('[data-guest-mode]')) {
+  tab.addEventListener('click', () => {guestMode = tab.dataset.guestMode; guestGuide();});
+}
+
 function controls() {
   const busy = Boolean(pending) || serverBusy();
   const active = isOnline();
@@ -555,7 +598,7 @@ function controls() {
   const onlyRules = location.hash === '#domain-rules';
   const diffs = dirty ? compareDraft() : {};
   const changed = onlyRules ? diffs.rules : dirty;
-  const saveLabel = onlyRules ? '保存白名单并锁定' : '保存并锁定';
+  const saveLabel = onlyRules || (diffs.rules && !diffs.route) ? '核对白名单' : '核对并保存';
   if ($('save-bottom').textContent !== saveLabel) {
     $('save-bottom').textContent = saveLabel;
     $('save').lastChild.textContent = saveLabel;
@@ -579,6 +622,7 @@ function controls() {
   $('kit-gate').textContent = !ok ? '宿主隔离检查结果待确认。' : dirty ? '请先保存或撤销链路编辑，再检查宿主隔离。'
     : hostReady ? '导出时会再次检查宿主机隔离，确认专属网关端口受保护。'
       : '请先应用宿主机隔离规则并通过上一步检查，再下载来宾部署包。';
+  guestGuide();
   $('form-message').textContent = !ok ? '连接本地控制台后可核对和编辑当前配置。'
     : !writable ? '服务未提供配置版本。请重新打开新版 VMGate 控制台。'
     : conflict ? '配置有冲突，草稿已保留。请先核对页面顶部的变更。'
@@ -597,6 +641,7 @@ function controls() {
   for (const button of $('custom-rows').querySelectorAll('button')) button.disabled = !canEdit;
   filterRules();
   renderLabControls(writable, busy, active);
+  changePanel.sync();
   diagnosticsPanel.sync(writable, busy);
   trafficPanel.controls(writable, busy);
   trafficPanel.sync();
@@ -1011,7 +1056,7 @@ async function refresh() {
 function postOptions(body) {
   return {method:'POST', headers:{'Content-Type':'application/json','X-VMGate-Token':token}, body:JSON.stringify(body)};
 }
-async function action(name, body = {}, fallback = '操作完成。') {
+async function action(name, body = {}, fallback = '操作完成。', proof = '') {
   const locking = name === 'stop' || name === 'quit';
   if (!connected || !token || (!locking && pending)) return false;
   if (!locking && serverBusy()) {
@@ -1022,13 +1067,15 @@ async function action(name, body = {}, fallback = '操作完成。') {
   pending = name;
   controls();
   try {
-    const res = await request(name, postOptions(body), ['audit','harden','undo-host','kit','start','region','refresh','identify','bind','checkup'].includes(name) ? 180000 : 60000);
+    const options = postOptions(body);
+    if (proof) options.headers['X-VMGate-Review'] = proof;
+    const res = await request(name, options, ['audit','harden','undo-host','kit','start','region','refresh','identify','bind','checkup'].includes(name) ? 180000 : 60000);
     if (issued !== epoch) return false;
-    if (name === 'kit' || name === 'check-kit' || name === 'observer-kit') {
+    if (name === 'kit' || name === 'removal-kit' || name === 'check-kit' || name === 'observer-kit') {
       if (!(res.headers.get('content-type') || '').includes('zip')) throw new Error('服务未返回来宾部署压缩包。');
       const url = URL.createObjectURL(await res.blob());
       const link = elem('a');
-      link.href = url; link.download = name === 'observer-kit' ? 'VMGate-Observer.zip' : name === 'check-kit' ? 'VMGate-Check.zip' : 'VMGate-Guest.zip'; document.body.append(link); link.click(); link.remove();
+      link.href = url; link.download = name === 'removal-kit' ? 'VMGate-Guest-Remove-G' + state.guestBuild + '.zip' : name === 'observer-kit' ? 'VMGate-Observer.zip' : name === 'check-kit' ? 'VMGate-Check.zip' : 'VMGate-Guest.zip'; document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
       if (issued === epoch) notice(fallback);
     } else {
@@ -1122,18 +1169,11 @@ function submitForm() {
     $('custom-domain').focus();
     return;
   }
-  const diff = compareDraft(), revision = formBase.revision;
+  const diff = compareDraft();
   const rulesOnly = location.hash === '#domain-rules';
   if (rulesOnly || !diff.route) {
     if (!diff.rules) return;
-    const body = {...ruleFields(readForm()),revision};
-    const saveRules = () => {
-      if (ruleKey(readForm()) === ruleKey(body)) action('save-rules',body,'白名单已保存，网关已锁定。');
-    };
-    if (diff.route) {
-      confirmAction('仅保存白名单？','网关会锁定。以下链路编辑留在原草稿，不会提交。',
-        [diff.routeFields], '仅保存白名单', saveRules);
-    } else saveRules();
+    changePanel.preview('save-rules',ruleFields(readForm()),diff.route ? diff.routeFields : '');
     return;
   }
   if (!$('config-form').reportValidity()) return;
@@ -1148,20 +1188,13 @@ function submitForm() {
     $('clear-hop-pass').focus();
     return;
   }
-  const save = () => {
-    if (editableFingerprint(readForm()) === editableFingerprint(cfg)) action('save', {...cfg,revision},'已保存出网链路。');
-  };
-  if (diff.rebind || diff.rules) {
-    const warning = diff.rebind
-      ? '网卡或地址变更会使当前来宾回执、绑定和应用识别包失效，需重新部署。保存后网关将锁定。'
-      : '这次会同时保存链路和白名单。要单独保存规则，请先返回域名白名单。';
-    confirmAction('核对本次改动',warning,[changedFields(formBase.config,cfg)],'确认保存并锁定',save);
-  } else save();
+  changePanel.preview('save',cfg);
 }
 function power() {
   if (canStop()) action('stop', {}, '网关已锁定。');
   else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
 }
+changePanel.bind();
 trafficPanel.bind();
 diagnosticsPanel.bind();
 decorate();
@@ -1280,7 +1313,8 @@ $('region-toggle').addEventListener('click',() => {
 });
 $('audit').addEventListener('click',() => action('audit',{revision:state.revision},'宿主机检查已完成。'));
 $('probe').addEventListener('click',() => action('probe',{revision:state.revision},'上游验证已完成。'));
-$('kit').addEventListener('click',() => action('kit',{revision:state.revision},'已下载来宾部署包，执行后请导入回执。'));
+$('kit').addEventListener('click',() => action('kit',{revision:state.revision},'已下载部署包，内含匹配的独立卸载包。请保留原包并导入本次回执。'));
+$('removal-kit').addEventListener('click',() => action('removal-kit',{revision:state.revision},'已下载卸载包。请先断开虚拟网线，再在来宾中使用。'));
 function confirmHostChange(name) {
   if (!connected || pending || dirty || !hasRevision()) return;
   const {revision, config} = state;
@@ -1298,6 +1332,7 @@ $('undo-host').addEventListener('click',() => confirmHostChange('undo-host'));
 $('confirm-dialog').addEventListener('close',() => {
   const fn = dialogHandler;
   dialogHandler = null;
+  changePanel.onClose();
   if ($('confirm-dialog').returnValue === 'confirm' && fn) fn();
 });
 let receiptRevision = null;

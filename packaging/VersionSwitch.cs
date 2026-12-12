@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 sealed class ReleaseSwitch {
     const string Portable = "VMGate-Windows-x64";
-    internal const string Stable = "v1.2", RC = "v1.2-rc.4";
+    internal const string Stable = "v1.2", RC = "v1.2-rc.5";
     const string StableZip = "715F3901B8E56E3CE71B5474216F56336DF459E94C90BECFBD983A599FC2CB34";
     const string RcZip = ReleasePin.Candidate;
     readonly string root, folder, profile, backups, stages;
@@ -203,7 +203,7 @@ class SwitchWindow {
                 old == ReleaseSwitch.Stable ? "当前为 v1.2。要切换到 " + ReleaseSwitch.RC + " 候选版吗？" :
                 "当前为 " + ReleaseSwitch.RC + " 候选版。要恢复 v1.2 联调版吗？";
             string note = "\n\n请先锁网并退出 VMGate。切换会保留当前程序副本、配置、回执和放行表。" +
-                "防火墙规则保持原样。切换后需要自己打开网关。\n" +
+                "防火墙规则保持原样。此工具只切换宿主程序。来宾降级需断线并先运行配套卸载包。切换后需要自己打开网关。\n" +
                 (old == ReleaseSwitch.Stable ? "新版启用前需确认 VMware 来宾身份。" :
                  "旧版只读取原默认档案，不执行新版身份核对或体检锁定。请重新核对来宾与地区策略。") +
                 "\n\n安装位置\n" + swap.Install;

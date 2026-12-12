@@ -6,7 +6,7 @@ import stat
 import tarfile
 import zipfile
 
-from build import APP_FILES, DOCS, ROOT, RUNTIME_HASH
+from build import APP_FILES, DOCS, ROOT, RUNTIME_HASH, VERSION, check_guest_release
 
 PORTABLE = "VMGate-Windows-x64"
 WINDOWS = PORTABLE + ".zip"
@@ -29,6 +29,7 @@ def require_data(source, size, expected):
 
 
 def verify(out, runtime):
+    check_guest_release(ROOT, VERSION)
     base = out / PORTABLE
     if digest(runtime) != RUNTIME_HASH:
         raise ValueError("Unexpected embedded Python archive.")

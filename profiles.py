@@ -95,14 +95,14 @@ class Profiles:
         settings.save(path / "config.json", cfg, secrets.token_urlsafe(24))
         self._store({**self.names, key:name}, self.current)
 
-    def select(self, key):
+    def select(self, key, *, with_history=False):
         if not isinstance(key, str) or key not in self.names:
             raise ValueError("所选档案不存在。")
         directory = self.location(key)
         path = directory / "config.json"
         if not path.is_file():
             raise ValueError("档案配置丢失，请先恢复原文件。")
-        cfg, pairing = settings.load(path)
-        self._unique(cfg, key)
+        loaded = settings.load(path, with_history=with_history)
+        self._unique(loaded[0], key)
         self._store(self.names, key)
-        return directory, cfg, pairing
+        return directory, *loaded

@@ -211,9 +211,10 @@ def display(config):
     return result
 
 
-def load(path):
+def load(path, *, with_history=False):
     if not path.exists():
-        return deepcopy(DEFAULT), secrets.token_urlsafe(24)
+        result = deepcopy(DEFAULT), secrets.token_urlsafe(24)
+        return (*result, []) if with_history else result
     doc = json.loads(path.read_text("utf-8"))
     raw = doc["config"]
     for part in ("upstream", "secondHop"):
@@ -224,14 +225,18 @@ def load(path):
     pairing = doc["pairingId"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{20,90}", pairing):
         raise ValueError("部署编号无效。")
-    return validate(raw), pairing
+    result = validate(raw), pairing
+    return (*result, doc.get("ruleHistory", [])) if with_history else result
 
 
-def save(path, config, pairing):
+def save(path, config, pairing, *, rule_history=()):
     raw = deepcopy(config)
     for part in ("upstream", "secondHop"):
         if raw.get(part):
             raw[part]["encryptedPassword"] = protect(raw[part].pop("password"))
             if part == "secondHop":
                 raw[part]["encryptedUsername"] = protect(raw[part].pop("username"))
-    atomic_write(path, json.dumps(dict(config=raw, pairingId=pairing), ensure_ascii=False).encode())
+    document = dict(config=raw, pairingId=pairing)
+    if rule_history:
+        document["ruleHistory"] = rule_history
+    atomic_write(path, json.dumps(document, ensure_ascii=False).encode())

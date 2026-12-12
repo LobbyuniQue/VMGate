@@ -24,7 +24,7 @@ class Guest:
         kit = root / "kit"
         kit.mkdir()
         cfg = dict(gateway="192.168.163.1", guest="192.168.163.20", prefix=24,
-                   port=18443, pairingId="test")
+                   port=18443, pairingId="test", guestFormat=2, guestBuild=2, removalOnly=True)
         (kit / "gateway.json").write_text(json.dumps(cfg), encoding="utf-8")
         ns = self.ns = {"__name__": "isolated"}
         with patch.object(sys, "argv", ["test", str(kit), "undo"]):
@@ -32,7 +32,7 @@ class Guest:
         self.base = base = root / "vmgate"
         base.mkdir()
         self.state = base / "state.json"
-        ns.update(base=base, state=self.state, policy=base / "egress.nft", unit=root / GUARD)
+        ns.update(REMOVAL_ONLY=True,base=base, state=self.state, policy=base / "egress.nft", unit=root / GUARD)
         for key in ("dependency", "network", "envfile", "shellenv"):
             ns[key] = root / key
         ns["paths"] = [ns[k] for k in ("unit", "dependency", "network", "envfile", "shellenv")]
@@ -40,7 +40,7 @@ class Guest:
         self.link.parent.mkdir()
         for path in ns["paths"] + [ns["receipt"], ns["policy"], self.link]:
             path.write_text("mock", encoding="utf-8")
-        self.state.write_text(json.dumps(dict(pairing="test", ip=cfg["guest"], gw=cfg["gateway"],
+        self.state.write_text(json.dumps(dict(bindingId="test", guestFormat=2, guestBuild=2, prefix=24, ip=cfg["guest"], gw=cfg["gateway"],
                                               port=18443, dev="eth0", stage="installed")))
         ns["os"] = Mock(wraps=os)
         ns["os"].geteuid = Mock(return_value=0)
@@ -65,7 +65,11 @@ class Guest:
             if check:
                 raise RuntimeError("simulated command failure")
             return types.SimpleNamespace(stdout="", stderr="simulated failure", returncode=1)
-        if args == ("systemd-detect-virt", "--vm"):
+        if args == ("ip","-j","link","show"):
+            flags = [] if self.ignore=="disabled-adapter" else ["UP"]
+            if self.ignore=="carrier": flags.append("LOWER_UP")
+            out = json.dumps([dict(ifname="eth0",flags=flags,operstate="UP" if self.ignore=="connected" else "DOWN")])
+        elif args == ("systemd-detect-virt", "--vm"):
             out = "vmware"
         elif args == ("systemctl", "is-active", NETWORKD):
             out = "active"
@@ -125,6 +129,37 @@ class LinuxUndoTests(unittest.TestCase):
         guest.run()
         self.assert_restored(guest)
 
+    def test_uninstall_requires_disconnect_and_matching_build(self):
+        for fault in ("connected", "newer", "older", "disabled-adapter", "carrier"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                g = Guest(Path(folder))
+                g.ignore = fault
+                if fault in ("older", "newer"):
+                    saved = json.loads(g.state.read_text())
+                    saved.update(guestBuild=3 if fault=="newer" else 1)
+                    g.state.write_text(json.dumps(saved))
+                with self.assertRaises(ValueError):
+                    g.run()
+                self.assertTrue(g.table and g.active and g.required and g.ns["receipt"].exists())
+
+    def test_confirming_removal_cannot_reuse_a_stale_cable_or_record_check(self):
+        for change in ("plug", "record"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as folder:
+                g=Guest(Path(folder))
+                def confirm(_):
+                    if change=="plug":
+                        g.ignore="connected"
+                    else:
+                        record=json.loads(g.state.read_text())
+                        record["bindingId"]="next"
+                        g.state.write_text(json.dumps(record))
+                    return "RESTORE"
+                g.ns["ask"]=confirm
+                with self.assertRaises(ValueError):
+                    g.run()
+                self.assertTrue(g.table and g.active and g.required and g.ns["receipt"].exists())
+                self.assertEqual(json.loads(g.state.read_text())["stage"],"installed")
+
     def test_undo_and_repeat_after_success(self):
         with tempfile.TemporaryDirectory() as folder:
             g = Guest(Path(folder))
@@ -138,7 +173,8 @@ class LinuxUndoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             sample = Guest(Path(folder))
             sample.run()
-        # Skip the VM and networkd preflight. Fail each subsequent operation, including readbacks.
+        # The new cable preflight runs before confirmation and before journaling.
+        self.assertEqual(sample.calls[2], ("ip","-j","link","show"))
         for n, call in enumerate(sample.calls[2:], 3):
             with self.subTest(call=call, index=n), tempfile.TemporaryDirectory() as folder:
                 g = Guest(Path(folder))
@@ -146,7 +182,14 @@ class LinuxUndoTests(unittest.TestCase):
                 with self.assertRaises((RuntimeError, ValueError)):
                     g.run()
                 self.assertTrue(g.ns["policy"].exists())
-                self.assert_retry(g)
+                if n in (3,4):
+                    self.assertEqual(json.loads(g.state.read_text())["stage"], "installed")
+                    self.assertTrue(g.active and g.enabled and g.table and g.ns["receipt"].exists())
+                    g.fault = None
+                    g.run()
+                    self.assert_restored(g)
+                else:
+                    self.assert_retry(g)
 
     def test_success_codes_do_not_prove_removal(self):
         for ignored in ("disable", "link", "dependency", "unit", "stop", "delete", "status", "nft-status"):
@@ -212,7 +255,7 @@ class LinuxUndoTests(unittest.TestCase):
                     g.state.unlink()
                 else:
                     if case == "wrong-kit":
-                        saved["pairing"] = "other"
+                        saved["bindingId"] = "other"
                     else:
                         saved.update(stage="undoing", undoStep="unknown")
                     g.state.write_text(json.dumps(saved))

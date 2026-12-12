@@ -34,7 +34,7 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
-            for path in ["/","/style.css","/app.js","/traffic.js","/diagnose.js"]:
+            for path in ["/","/style.css","/app.js","/traffic.js","/changes.js","/diagnose.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
             assert len(state["ruleCatalog"])==10 and state["config"]["customRules"]==[]
@@ -49,7 +49,13 @@ def smoke(root, with_sakuracat_hop=False):
             rules = dict(revision=state["revision"], allowedRuleIds=state["config"]["allowedRuleIds"],
                          customRules=[dict(domain="docs.example.org",enabled=False)])
             encoded = json.dumps(rules).encode()
-            status, _, content = req("POST","/api/save-rules",credentials,encoded)
+            draft={k:v for k,v in rules.items() if k!="revision"}
+            plan=json.dumps(dict(revision=state["revision"],target="save-rules",draft=draft)).encode()
+            status, _, content = req("POST","/api/preview",credentials,plan)
+            review=json.loads(content)
+            assert status==200 and review["rows"] and not review["rebind"]
+            assert req("POST","/api/save-rules",{**credentials,"X-VMGate-Review":"bad"},encoded)[0]==400
+            status, _, content = req("POST","/api/save-rules",{**credentials,"X-VMGate-Review":review["proof"]},encoded)
             result = json.loads(content)
             assert status == 200 and result["savedRevision"] != state["revision"]
             state = result["state"]
@@ -57,6 +63,19 @@ def smoke(root, with_sakuracat_hop=False):
             assert not state["status"]["running"] and state["config"]["blockRegions"]
             assert req("POST","/api/save-rules",credentials,encoded)[0] == 409
             print("Packaged diagnostics, independent whitelist, locked traffic and guest pairing checks OK.")
+            current=json.dumps({"revision":state["revision"]}).encode()
+            status, _, data = req("POST","/api/rule-history",credentials,current)
+            records=json.loads(data)
+            assert status==200 and len(records["items"])==1 and records["items"][0]["customRules"]==[]
+            assert state["guestBuild"]>=2
+            status, _, data=req("POST","/api/removal-kit",credentials,current)
+            assert status==200
+            with zipfile.ZipFile(io.BytesIO(data)) as removal:
+                spec=json.loads(removal.read("gateway.json"))
+                assert spec["removalOnly"] and spec["guestBuild"]==state["guestBuild"]
+                assert "Windows-Remove.cmd" in removal.namelist() and "Windows-Setup.cmd" not in removal.namelist()
+                assert "upstream" not in spec and "secondHop" not in spec
+            print("Packaged review, history and separate guest removal archive OK.")
             status, _, data = req("POST","/api/kit", credentials, b"{}")
             if status == 400:
                 assert not json.loads(data)["state"]["verification"]["host"]["ok"]
@@ -67,6 +86,8 @@ def smoke(root, with_sakuracat_hop=False):
                     spec = json.loads(guest.read("gateway.json"))
                     assert "upstream" not in spec and "pairingId" in spec
                     assert "VMGate-Receipt.json" not in guest.namelist()
+                    assert not spec["removalOnly"] and spec["guestBuild"]==state["guestBuild"]
+                    assert f"VMGate-Guest-Remove-G{state['guestBuild']}.zip" in guest.namelist()
                     print("Portable UI and protected-host guest ZIP OK.")
             status, _, data = req("POST","/api/start", credentials,json.dumps({"revision":state["revision"]}).encode())
             assert status == 400 and not json.loads(data)["state"]["status"]["running"]

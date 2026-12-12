@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 
+import changes
 import settings
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
@@ -29,7 +30,7 @@ VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
-VERSIONED_ACTIONS = {"save", "save-rules", "import-hop", "region", "harden", "undo-host", "start",
+VERSIONED_ACTIONS = {"removal-kit", "preview", "rule-history", "clear-rule-history", "save", "save-rules", "import-hop", "region", "harden", "undo-host", "start",
                      "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test",
                      "observer-kit", "revoke-observer"}
 PROFILE_ACTIONS = {"kit", "guest", "audit", "probe"}
@@ -112,6 +113,8 @@ class Controller:
         self.last_check = {}
         self.stopping = 0
         self.revision = secrets.token_hex(16)
+        self._review_key = secrets.token_bytes(32)
+        self.rule_history, self.history_invalid = [], False
         self.events = deque(maxlen=100)
         self.last_lock = None
         self.epoch = 0
@@ -129,8 +132,9 @@ class Controller:
         try:
             if self.profiles.path.exists() and not self.config_path.is_file():
                 raise ValueError("档案配置缺失。")
-            self.config, self.pairing = settings.load(self.config_path)
+            self.config, self.pairing, records = settings.load(self.config_path, with_history=True)
             self.profiles.ensure_available(self.config)
+            self.rule_history, self.history_invalid = changes.load_history(records)
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             self.config, self.pairing = deepcopy(settings.DEFAULT), secrets.token_urlsafe(24)
             self.profile_error = "保存的配置无法读取。请重新核对并保存配置。"
@@ -167,7 +171,8 @@ class Controller:
                 self.revision = secrets.token_hex(16)
             return "新档案已创建，当前档案保持不变。请切换后单独配置并部署。"
         with self.mutex:
-            directory, cfg, pairing = self.profiles.select(payload.get("id"))
+            directory, cfg, pairing, records = self.profiles.select(payload.get("id"), with_history=True)
+            self.rule_history, self.history_invalid = changes.load_history(records)
             self.directory = directory
             self.config_path, self.receipt_path = directory / "config.json", directory / "receipt.json"
             self.config, self.pairing = cfg, pairing
@@ -243,11 +248,12 @@ class Controller:
                 pairing = secrets.token_urlsafe(24)
                 sample = identity.replace_pairing(sample, adapter, cfg, pairing)
                 settings.save(self.config_path, cfg, pairing)
+                self.rule_history, self.history_invalid = [], False
                 self.pairing = pairing
                 self.verification["guest"] = check(False, "已更换来宾身份，请使用新部署包并重新导入回执。")
                 self.revision = secrets.token_hex(16)
             elif not self.config_path.exists():
-                settings.save(self.config_path, cfg, self.pairing)
+                settings.save(self.config_path, cfg, self.pairing, rule_history=self.rule_history)
             identity.save(self._vm_path, sample)
             self.vm_error = ""
             self.revision = secrets.token_hex(16)
@@ -483,7 +489,9 @@ class Controller:
     def state(self):
         with self.mutex:
             eng = self.engine.status()
-            return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), interfaces=self.interfaces,
+            return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
+                                 ruleHistory=dict(count=len(self.rule_history), limit=changes.HISTORY_LIMIT,
+                                                  invalid=self.history_invalid),
                                  customLimit=MAX_CUSTOM_RULES, observerIssued=bool(observer.load(self.directory, self.pairing)),
                                  profiles=self.profiles.info(), identity=self._vm_info(), metrics=self.metrics.snapshot(),
                                  checkup=self._check_state(), guestTest=self.guest_test,
@@ -579,6 +587,9 @@ class Controller:
             if (receipt.get("platform") not in ("Windows","Linux") or
                     any(receipt.get(k) != self.config[k] for k in ("guestIp","listenIp","listenPort"))):
                 raise ValueError("回执中的系统或网络参数与当前配置不匹配。")
+            build = receipt.get("guestBuild", 0)
+            if type(build) is not int or not 0 <= build <= 2**31 - 1:
+                raise ValueError("无法识别来宾回执的版本，请重新导出。")
             checked = _instant(receipt.get("checkedAt"))
             # Only the host can timestamp an import. On startup use its saved timestamp.
             imported = datetime.now(timezone.utc) if persist else _instant(receipt.get("importedAt"))
@@ -601,11 +612,13 @@ class Controller:
                 message += "来宾自检时间晚于宿主导入时间超过 5 分钟，请校准来宾时钟后重新自检并导入。"
         if persist:
             clean = {k:receipt[k] for k in ("schema","installed","pairingId","guestIp","listenIp","listenPort","platform")}
+            if build:
+                clean["guestBuild"] = build
             settings.atomic_write(self.receipt_path, json.dumps({**clean, **times}).encode())
             self._receipt_review_path.unlink(missing_ok=True)
         with self.mutex:
             self._clear_diagnostics()
-            self.verification["guest"] = check(True, message, snapshot=True, clockSkew=skew, **times)
+            self.verification["guest"] = check(True, message, snapshot=True, clockSkew=skew, guestBuild=build, platform=receipt['platform'], **times)
 
     def audit(self, cfg):
         epoch = self.epoch
@@ -761,18 +774,67 @@ class Controller:
                 settings.atomic_write(self._hold_path, b'{"schema":1,"reason":"guest-check"}')
         return "来宾体检异常，已锁定。请核实网络和保护规则后复查。"
 
-    def _save_rules(self, cfg, payload):
-        # Never merge form fields, rescan an adapter prefix, rotate a pairing or
-        # rehydrate credentials from the masked browser state on a rules edit.
-        if set(payload) != {"revision", "allowedRuleIds", "customRules"} or not isinstance(payload["allowedRuleIds"], list):
-            raise ValueError("单独保存白名单时只接受完整的两张规则表和配置版本。")
-        ids = normalize_ids(payload)
-        cfg.update(allowedRuleIds=ids, customRules=normalize_custom(payload["customRules"]),
-                   claudeEch=settings.LEGACY_CLAUDE_RULES.issubset(ids))
+    def _candidate(self, target, cfg, payload):
+        """One normalisation path for a read-only preview and the actual write."""
+        if target == "save-rules":
+            # Retain every non-rule field, including the saved prefix and hidden credentials.
+            if set(payload) != {"revision", "allowedRuleIds", "customRules"} or not isinstance(payload["allowedRuleIds"], list):
+                raise ValueError("单独保存白名单时只接受完整的两张规则表和配置版本。")
+            ids = normalize_ids(payload)
+            return dict(cfg, allowedRuleIds=ids, customRules=normalize_custom(payload["customRules"]),
+                        claudeEch=settings.LEGACY_CLAUDE_RULES.issubset(ids))
+        if target != "save":
+            raise ValueError("请选择出网链路或白名单。")
+        for nic in self.interfaces:
+            if nic.get("alias") == payload.get("interfaceAlias") and nic.get("ip") == payload.get("listenIp"):
+                payload = {**payload, "prefixLength": nic["prefixLength"]}
+                break
+        new = settings.validate(payload, cfg)
+        self.profiles.ensure_available(new)
+        return new
+
+    def _preview(self, cfg, payload):
+        if set(payload) != {"revision", "target", "draft"} or not isinstance(payload["draft"], dict):
+            raise ValueError("请提交一份待核对的配置草稿。")
+        target, submitted = payload["target"], payload["draft"]
+        if "revision" in submitted or target not in ("save", "save-rules"):
+            raise ValueError("配置草稿的版本或类型不正确。")
+        body = dict(submitted, revision=self.revision)
+        new = self._candidate(target, cfg, body)
+        plan = changes.describe(target, cfg, new, submitted)
+        plan.update(revision=self.revision,
+                    proof=changes.issue(self._review_key, target, self.revision, body, new))
+        return plan
+
+    def _rule_versions(self, action, payload):
+        if set(payload) != {"revision"}:
+            raise ValueError("请重新获取当前档案的规则历史。")
+        if action == "rule-history":
+            items = [dict(**record, rows=list(changes.rule_diff(self.config, record)))
+                     for record in self.rule_history]
+            return dict(revision=self.revision, items=deepcopy(items),
+                        invalid=self.history_invalid, limit=changes.HISTORY_LIMIT)
+        if self.online or self.engine.status().get("running"):
+            raise ValueError("请先锁定网关，再清空本档案的白名单历史。")
+        if not self.rule_history and not self.history_invalid:
+            raise ValueError("当前没有可清空的版本。")
+        settings.save(self.config_path, self.config, self.pairing)
+        with self.mutex:
+            self.rule_history, self.history_invalid = [], False
+            self.revision = secrets.token_hex(16)
+        return "本档案的白名单历史已清空。当前规则未改变。"
+
+    def _persist_candidate(self, new, pairing):
+        records = [] if pairing != self.pairing else changes.remember(self.rule_history, self.config, new)
+        settings.save(self.config_path, new, pairing, rule_history=records)
+        return records
+
+    def _save_rules(self, cfg):
         self.lock_gateway("正在保存域名白名单，网关已锁定。")
-        settings.save(self.config_path, cfg, self.pairing)
+        records = self._persist_candidate(cfg, self.pairing)
         with self.mutex:
             self.config = cfg
+            self.rule_history, self.history_invalid = records, False
             self.revision = secrets.token_hex(16)
             self.deadlines.clear()
             self.last_check.clear()
@@ -782,7 +844,7 @@ class Controller:
             self.log("info", message)
             return dict(message=message, savedRevision=self.revision)
 
-    def perform(self, action, payload):
+    def perform(self, action, payload, *, review=None):
         if action == "stop":
             self.lock_gateway("已手动断网，活动连接已关闭。")
             return "已断网"
@@ -799,9 +861,16 @@ class Controller:
                 if (action in VERSIONED_ACTIONS or scoped) and payload.get("revision") != self.revision:
                     raise RevisionConflict("配置版本已变化，请核对最新配置后重新提交。")
                 cfg = deepcopy(self.config)
-            if self.profiles.error or (self.profile_error and action not in ("save","select-profile","refresh")):
+            recovery = action == "preview" and payload.get("target") == "save"
+            if self.profiles.error or (self.profile_error and not recovery and action not in ("save","select-profile","refresh")):
                 raise ValueError(self.profiles.error or self.profile_error)
-            if action in ("checkup","check-kit","guest-test"):
+            if action == "preview":
+                return self._preview(cfg, payload)
+            if action in ("rule-history", "clear-rule-history"):
+                message = self._rule_versions(action, payload)
+                if action == "rule-history":
+                    return message
+            elif action in ("checkup","check-kit","guest-test"):
                 message = self._diagnose(action, cfg, payload, epoch)
                 if isinstance(message, bytes):
                     return message
@@ -813,23 +882,22 @@ class Controller:
                 message = self._bind(action, cfg, payload, epoch)
             elif action in ("create-profile", "select-profile"):
                 message = self._profile(action, cfg, payload)
-            elif action == "save-rules":
-                return self._save_rules(cfg, payload)
-            elif action in ("save", "import-hop"):
+            elif action in ("save", "save-rules", "import-hop"):
                 if action == "import-hop":
                     payload = {**cfg, "secondHop": load_sakuracat_hop()}
-                for nic in self.interfaces:
-                    if nic.get("alias") == payload.get("interfaceAlias") and nic.get("ip") == payload.get("listenIp"):
-                        payload = {**payload, "prefixLength":nic["prefixLength"]}
-                        break
-                new = settings.validate(payload, cfg)
-                self.profiles.ensure_available(new)
-                changed = any(cfg[k] != new[k] for k in ("interfaceAlias","guestIp","listenIp","listenPort","prefixLength"))
+                target = "save" if action == "import-hop" else action
+                new = self._candidate(target, cfg, payload)
+                if review is not None and not changes.matches(review, self._review_key, target, self.revision, payload, new):
+                    raise ValueError("草稿或实际网卡参数已变化，请重新核对后保存。")
+                if action == "save-rules":
+                    return self._save_rules(new)
+                changed = changes.rebind(cfg, new)
                 pairing = secrets.token_urlsafe(24) if changed else self.pairing
                 self.lock_gateway("正在更新链路配置，网关已锁定。")
-                settings.save(self.config_path, new, pairing)
+                records = self._persist_candidate(new, pairing)
                 with self.mutex:
                     self.config, self.pairing = new, pairing
+                    self.rule_history, self.history_invalid = records, False
                     self.profile_error = ""
                     self.metrics = Measurements(self.clock)
                     self.vm_error = ""
@@ -845,10 +913,18 @@ class Controller:
                     self._vm_path.unlink(missing_ok=True)
                 message = ("已导入固定第二跳，网关已锁定。请验证出网链路。"
                            if action == "import-hop" else "配置已保存，网关已锁定。")
+            elif action == "removal-kit":
+                if self.online or self.engine.status().get("running"):
+                    raise ValueError("请先锁定网关，再下载来宾卸载包。")
+                last = self.verification["guest"]
+                if last.get("ok") and last.get("guestBuild") != kit.GUEST_BUILD:
+                    raise ValueError("回执与当前卸载包版本不符，请使用原部署包随附的卸载包。")
+                safe = {k:cfg[k] for k in ("listenIp","listenPort","guestIp","prefixLength")}
+                return self.deploy.removal_kit({**safe, "pairingId": self.pairing})
             elif action == "kit":
                 if not self.audit(cfg).get("ok"):
                     raise ValueError("请先在宿主完成隔离并通过检查，再导出来宾部署包。")
-                settings.save(self.config_path, cfg, self.pairing)
+                settings.save(self.config_path, cfg, self.pairing, rule_history=self.rule_history)
                 safe = {k:cfg[k] for k in ("interfaceAlias","listenIp","listenPort","guestIp","prefixLength")}
                 return self.deploy.build_kit({**safe, "pairingId":self.pairing})
             elif action == "guest":
@@ -879,7 +955,7 @@ class Controller:
                     epoch = self.epoch
                 self._stop_engine()
                 cfg["blockRegions"] = enabled
-                settings.save(self.config_path, cfg, self.pairing)
+                settings.save(self.config_path, cfg, self.pairing, rule_history=self.rule_history)
                 with self.mutex:
                     self.config = cfg
                     self.metrics = Measurements(self.clock)
@@ -909,7 +985,8 @@ class Controller:
         except Exception as exc:
             if action in ("start", "probe", "audit", "harden") and epoch == self.epoch:
                 self.lock_gateway("检查或启动失败，已锁定。" + str(exc), level="error")
-            self.log("error", str(exc)[:300])
+            if action not in ("preview", "rule-history"):
+                self.log("error", str(exc)[:300])
             raise
         finally:
             self.operation.release()

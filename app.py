@@ -110,6 +110,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply(200, {**self.server.ctrl.state(), "token":self.server.token})
         static = {"/":("index.html","text/html; charset=utf-8"), "/index.html":("index.html","text/html; charset=utf-8"),
                   "/traffic.js":("traffic.js","text/javascript; charset=utf-8"),
+                  "/changes.js":("changes.js","text/javascript; charset=utf-8"),
                   "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
         if path.path not in static:
@@ -142,7 +143,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject_post(403)
         action = self.path.removeprefix("/api/")
         if not self.path.startswith("/api/") or action not in {
-                "save","save-rules","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit",
+                "preview","rule-history","clear-rule-history",
+                "save","save-rules","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","removal-kit","refresh","quit",
                 "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule"}:
             return self.reject_post(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
@@ -162,9 +164,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_reply(200, {"ok":True, "message":"网关已断网，程序已退出。"})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
-            result = self.server.ctrl.perform(action, payload)
+            proof = self.headers.get_all("X-VMGate-Review", [])
+            if proof and (len(proof) != 1 or action not in ("save", "save-rules")):
+                return self.reply(400)
+            if proof:
+                result = self.server.ctrl.perform(action, payload, review=proof[0])
+            else:
+                result = self.server.ctrl.perform(action, payload)
+            if action in ("preview", "rule-history"):
+                return self.json_reply(200, result)
             if isinstance(result, bytes):
-                download = {"check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip"}.get(
+                download = {"removal-kit":"VMGate-Guest-Remove.zip", "check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip"}.get(
                     action, "VMGate-Guest.zip")
                 return self.reply(200, result, "application/zip",
                                   {"Content-Disposition":'attachment; filename="' + download + '"'})
@@ -174,11 +184,12 @@ class Handler(BaseHTTPRequestHandler):
             self.json_reply(200, dict(ok=True, message=result, state=self.server.ctrl.state()))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
-        except RevisionConflict as exc:
-            self.json_reply(409, dict(ok=False, message=str(exc), state=self.server.ctrl.state()))
         except Exception as exc:
-            self.json_reply(400, dict(ok=False, message=self.server.ctrl.public_error(exc),
-                                      state=self.server.ctrl.state()))
+            conflict = isinstance(exc, RevisionConflict)
+            error = dict(ok=False, message=self.server.ctrl.public_error(exc))
+            if action not in ("preview", "rule-history"):
+                error["state"] = self.server.ctrl.state()
+            self.json_reply(409 if conflict else 400, error)
 
 
 @contextlib.contextmanager

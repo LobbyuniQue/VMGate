@@ -4,6 +4,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec python3 - "$root" "$@" <<'PY'
 import ipaddress, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+GUEST_BUILD = 2
+REMOVAL_ONLY = False
 P = pathlib.Path
 kit = P(sys.argv[1])
 action = sys.argv[2] if len(sys.argv) > 2 else "help"
@@ -38,6 +40,31 @@ def write(path, text, perm=0o644):
         os.replace(temp,path)
     finally:
         if os.path.exists(temp): os.unlink(temp)
+
+def read_version(s):
+    if not isinstance(s,dict):
+        raise ValueError("无法识别来宾恢复记录")
+    legacy="pairing" in s and not {"guestFormat","guestBuild","bindingId"}.intersection(s)
+    if legacy:
+        if not isinstance(s["pairing"],str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",s["pairing"]):
+            raise ValueError("旧版配对记录损坏")
+        return 0
+    if ("pairing" in s or s.get("guestFormat")!=2 or type(s.get("guestBuild")) is not int
+            or s["guestBuild"]<1 or type(s.get("prefix")) is not int or not 8<=s["prefix"]<=30
+            or not isinstance(s.get("bindingId"),str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",s["bindingId"])):
+        raise ValueError("版本记录损坏，已停止。请保留原恢复文件")
+    if s["guestBuild"]>GUEST_BUILD:
+        raise ValueError("禁止旧版覆盖新版。请先断开虚拟网线并使用已安装版本的卸载包")
+    return s["guestBuild"]
+
+def verify_cable(dev,disconnected=False):
+    links=[a for a in data("ip","-j","link","show") if a.get("ifname")!="lo"]
+    if len(links)!=1 or links[0].get("ifname")!=dev:
+        raise ValueError("请仅保留原来的隔离网卡")
+    flags=links[0].get("flags")
+    if disconnected and (not isinstance(flags,list) or "UP" not in flags
+                         or "LOWER_UP" in flags or links[0].get("operstate")!="DOWN"):
+        raise ValueError("请保持原网卡启用，并在虚拟机设置中断开虚拟网线，再执行卸载")
 
 def restore_guest(s, nft):
     guard = unit.name
@@ -114,6 +141,7 @@ def restore_guest(s, nft):
                 return True
         return False
     def remove_table():
+        if s is not None: verify_cable(s["dev"],True)
         verify_services()
         if table_present():
             cmd(nft,"delete","table","inet","vmgate_guest")
@@ -165,11 +193,15 @@ def restore_guest(s, nft):
     print("已移除来宾保护，原网络配置将在重新配置或重启后接管。")
 
 def main():
-    if action not in ("freeze","install","check","undo"):
-        print("从来宾控制台运行 sudo sh linux-setup.sh freeze | install | check | undo")
+    if REMOVAL_ONLY != (action=="undo"):
+        raise ValueError("卸载须断线后单独运行专用卸载包 sudo sh linux-remove.sh undo")
+    if action not in ("freeze","install","check","update","undo"):
+        print("从来宾控制台运行 sudo sh linux-setup.sh freeze | install | check | update")
         return
     if os.geteuid() != 0: raise ValueError("请使用来宾本机 root 权限")
     cfg=json.loads((kit/"gateway.json").read_text(encoding="utf-8-sig"))
+    if cfg.get("guestBuild")!=GUEST_BUILD or cfg.get("guestFormat")!=2 or cfg.get("removalOnly") is not REMOVAL_ONLY:
+        raise ValueError("部署文件与版本不符，请将整个压缩包解压到空目录")
     gw=ipaddress.IPv4Address(cfg["gateway"]); guest=ipaddress.IPv4Address(cfg["guest"])
     prefix=int(cfg["prefix"]);port=int(cfg["port"]);pairing=cfg["pairingId"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",pairing) or not 1<=port<=65535 or not 8<=prefix<=30 or not gw.is_private or guest==gw or guest not in ipaddress.ip_network(f"{gw}/{prefix}",strict=False):
@@ -184,10 +216,16 @@ def main():
     def routes():
         return [r for af in ("-4","-6") for r in data("ip","-j",af,"route","show","table","all")
                 if r.get("dst") in ("default","0.0.0.0/0","::/0")]
-    def saved():
+    def saved(updating=False):
+        if base.is_symlink() or state.is_symlink() or not state.is_file():
+            raise ValueError("来宾恢复路径异常，已停止")
         s=json.loads(state.read_text())
-        if s["pairing"]!=pairing or s["ip"]!=str(guest) or s["gw"]!=str(gw) or s["port"]!=port:
-            raise ValueError("请使用先前部署的同一份安装包")
+        build=read_version(s)
+        if (s.get("ip")!=str(guest) or s.get("gw")!=str(gw) or s.get("port")!=port
+                or (build and s["prefix"]!=prefix) or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,15}",s.get("dev",""))):
+            raise ValueError("与原先的隔离网络不同，请核对地址、端口和网卡")
+        if not updating and (build!=GUEST_BUILD or s.get("bindingId")!=pairing):
+            raise ValueError("请用已安装版本的配套卸载包" if REMOVAL_ONLY else "请先用本包执行 update 升级或重新配对")
         return s
     held_rules='''table inet vmgate_guest {
  chain out { type filter hook output priority -200; policy drop; oifname "lo" accept; }
@@ -238,15 +276,52 @@ def main():
             raise ValueError("固定地址或默认路由不符")
     def export():
         try:
-            write(receipt,json.dumps(dict(schema=1,installed=True,pairingId=pairing,guestIp=str(guest),
+            write(receipt,json.dumps(dict(schema=1,installed=True,guestBuild=GUEST_BUILD,pairingId=pairing,guestIp=str(guest),
                   checkedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),
                   listenIp=str(gw),listenPort=port,platform="Linux"),indent=2))
         except OSError as exc:
             raise ValueError("网络自检通过，回执写入失败。请检查目录权限并重试 check") from exc
         print("已验证保护并导出 "+str(receipt))
+    if action=="update":
+        if not state.exists():
+            raise ValueError("尚未部署，先断开网线并执行 freeze")
+        old=saved(updating=True)
+        if old.get("stage") not in ("installed","held"):
+            raise ValueError("请先用原包完成保护或恢复操作，再更新来宾")
+        verify_cable(old["dev"])
+        if ask(f"确认宿主已锁定，原地升级或重新配对到 Guest G{GUEST_BUILD}。请输入 UPDATE: ")!="UPDATE":
+            raise ValueError("已取消")
+        held=old["stage"]=="held"
+        try:
+            verify(old,held)
+        except Exception as exc:
+            lock_again(old)
+            raise ValueError("旧版保护复核失败，保持锁网。请先修复再更新") from exc
+        if old!=saved(updating=True):
+            raise ValueError("复核期间记录发生变化，已停止")
+        updated=dict(old,guestBuild=GUEST_BUILD,guestFormat=2,bindingId=pairing,prefix=prefix)
+        updated.pop("pairing",None)
+        receipt.unlink(missing_ok=True)
+        write(state,json.dumps(updated),0o600)
+        try:
+            actual=saved()
+            verify(actual,held)
+        except Exception as exc:
+            lock_again(updated)
+            raise ValueError("升级后复核失败，已转入全阻断，请使用本版本 install 修复") from exc
+        if held:
+            print("已更新配对，保持全阻断。接回原隔离网卡并执行 install。")
+        else:
+            export()
+        return
     if action=="undo":
         s=saved() if state.exists() else None
+        if s is not None: verify_cable(s["dev"],True)
         if s is not None and ask("恢复原网络权限请输入 RESTORE: ")!="RESTORE": raise ValueError("已取消")
+        if s is not None:
+            # The confirmation prompt can remain open across a cable change.
+            verify_cable(s["dev"],True)
+            if s!=saved(): raise ValueError("确认期间恢复记录发生变化，请重新核对")
         restore_guest(s,nft)
         return
     if state.exists() and saved().get("stage")=="undoing":
@@ -301,7 +376,7 @@ def main():
             if any("table" in e for e in data(nft,"-j","list","tables")["nftables"]):raise ValueError("来宾已有 nftables 表，拒绝覆盖")
             if ask(f"将对 {dev} 设置持久全阻断。继续请输入 APPLY: ")!="APPLY":raise ValueError("已取消")
             base.mkdir(mode=0o700)
-            s=dict(pairing=pairing,ip=str(guest),gw=str(gw),port=port,dev=dev,stage="snapshot")
+            s=dict(guestFormat=2,guestBuild=GUEST_BUILD,bindingId=pairing,prefix=prefix,ip=str(guest),gw=str(gw),port=port,dev=dev,stage="snapshot")
             write(state,json.dumps(s),0o600)
         if carrier or dev!=s["dev"]:raise ValueError("离线锁定核验前请断开原来宾的虚拟网线")
         receipt.unlink(missing_ok=True)
@@ -338,6 +413,11 @@ def main():
         raise
     export()
 if __name__=="__main__":
-    try: main()
+    try:
+        import fcntl
+        if os.geteuid()!=0: raise ValueError("请使用来宾本机 root 权限")
+        with open("/run/vmgate-guest-setup.lock","a") as handle:
+            fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            main()
     except Exception as e: sys.exit("VMGate: "+str(e))
 PY

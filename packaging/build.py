@@ -1,5 +1,6 @@
 """Build Windows x64 portable folder and ZIP from an official, pinned Python embed ZIP."""
 import argparse
+import ast
 from datetime import datetime
 import hashlib
 from pathlib import Path
@@ -12,18 +13,39 @@ import os
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v1.2-rc.4"
-DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt")
+VERSION = "v1.2-rc.5"
+DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
-    "core.py", "controller.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
+    "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
     "diagnostics.py", "profiles.py", "deploy/identity.py", "traffic.py",
     "deploy/observer.py", "deploy/Observer.cs", "deploy/Start-Observer.cmd",
-    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/traffic.js", "ui/diagnose.js",
+    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/traffic.js", "ui/changes.js", "ui/diagnose.js",
     "data/country.csv", "deploy/__init__.py", "deploy/kit.py", "deploy/history.py", "deploy/host.ps1",
     "deploy/guest-windows.ps1", "deploy/guest-check.ps1", "deploy/Windows-Setup.cmd", "deploy/linux-setup.sh",
     "deploy/linux_host.py", "deploy/README.txt",
 )
+
+
+def check_guest_release(root, version):
+    """Validate both guest installers from source before creating any output."""
+    source = root / "deploy"
+    module = ast.parse((source / "kit.py").read_text(encoding="utf-8-sig"))
+    rows = [ast.literal_eval(node.value) for node in module.body
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GUEST_RELEASES"
+                                                   for t in node.targets)]
+    ledger = rows[0] if len(rows) == 1 else None
+    if (not isinstance(ledger, tuple) or ledger[:2] != ("rc4-migration", "v1.2-rc.5")
+            or any(not isinstance(item, str) or not item.strip() for item in ledger)
+            or len(set(ledger)) != len(ledger) or ledger[-1] != version):
+        raise ValueError("Append this host version to the existing Guest release history.")
+    number = len(ledger)
+    for filename, prefix in (("guest-windows.ps1", "$guestBuild="),
+                             ("linux-setup.sh", "GUEST_BUILD = ")):
+        lines = (source / filename).read_text(encoding="utf-8-sig").splitlines()
+        if [line for line in lines if line.startswith(prefix)] != [prefix + str(number)]:
+            raise ValueError(f"{filename} must use Guest G{number} for {version}.")
+    return number
 
 
 def output_folder(out=None):
@@ -41,6 +63,7 @@ def output_folder(out=None):
 
 
 def build(runtime, out):
+    check_guest_release(ROOT, VERSION)
     out = output_folder(out)
     with runtime.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != RUNTIME_HASH:
@@ -60,6 +83,7 @@ def build(runtime, out):
         file.parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/file.relative_to(app),file)
     for name in DOCS:
+        (dest/name).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT/name, dest/name)
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     subprocess.run([str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",

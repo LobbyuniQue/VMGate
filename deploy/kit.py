@@ -186,23 +186,80 @@ def check_kit(config, challenge, online):
     return result.getvalue()
 
 
-def build_kit(config):
-    settings = _guest(config)
+# Append one entry for every published installer, regardless of the host's
+# channel or its SemVer. G1 was the one-time RC4 Windows migration kit.
+GUEST_RELEASES = ("rc4-migration", "v1.2-rc.5")
+GUEST_BUILD = len(GUEST_RELEASES)
+REMOVAL_ZIP = f"VMGate-Guest-Remove-G{GUEST_BUILD}.zip"
+
+
+def _kit_spec(config, removal):
     pairing = config.get("pairingId", "")
     if not isinstance(pairing, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pairing):
         raise ValueError("需要控制台生成的来宾部署编号")
-    settings["pairingId"] = pairing
+    return dict(**_guest(config), pairingId=pairing, guestBuild=GUEST_BUILD,
+                guestFormat=2, removalOnly=removal)
+
+
+def _installers(removal):
+    windows = (HERE / "guest-windows.ps1").read_text("utf-8-sig")
+    linux = (HERE / "linux-setup.sh").read_text("utf-8-sig")
+    # Both interpreters pin the revision in executable code. The JSON is
+    # descriptive only and must agree. Refuse incomplete or mixed installs.
+    for text, marker in ((windows, f"$guestBuild={GUEST_BUILD}\n"),
+                         (linux, f"GUEST_BUILD = {GUEST_BUILD}\n"),
+                         (windows, "$removalOnly=$false\n"), (linux, "REMOVAL_ONLY = False\n")):
+        if text.count(marker) != 1:
+            raise ValueError("来宾脚本版本不一致，未生成部署包。")
+    if removal:
+        windows = windows.replace("$removalOnly=$false", "$removalOnly=$true")
+        windows = windows[:windows.index("$installed='New installation'")]
+        linux = linux.replace("REMOVAL_ONLY = False", "REMOVAL_ONLY = True")
+    else:
+        windows = (windows[:windows.index("function Assert-RemovalTarget")] +
+                   windows[windows.index("$mutex=[Threading.Mutex]"):])
+        windows = (windows[:windows.index("if($removalOnly){\n try{")] +
+                   windows[windows.index("$installed='New installation'"):])
+    return windows.encode("utf-8-sig"), linux.encode("utf-8")
+
+
+def _bundle(config, removal):
+    spec = _kit_spec(config, removal)
+    ps, sh = _installers(removal)
+    cmd = (HERE/"Windows-Setup.cmd").read_text("ascii").replace("\n", "\r\n")
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("gateway.json", json.dumps(settings, indent=2) + "\n")
-        z.writestr("Windows-Test.cmd", _windows_test(settings))
-        for name in ("Windows-Setup.cmd", "guest-windows.ps1", "linux-setup.sh", "README.txt"):
-            body=(HERE/name).read_bytes()
-            if name.endswith(".sh"):
-                body=body.replace(b"\r\n", b"\n")
-            elif name.endswith(".ps1") and not body.startswith(b"\xef\xbb\xbf"):
-                body=b"\xef\xbb\xbf"+body
-            elif name.endswith(".cmd"):
-                body=body.replace(b"\r\n",b"\n").replace(b"\n",b"\r\n")
-            z.writestr(name, body)
+        z.writestr("gateway.json", json.dumps(spec, indent=2) + "\n")
+        if removal:
+            z.writestr("Windows-Remove.cmd", cmd.replace("guest-windows.ps1", "guest-remove.ps1"))
+            z.writestr("guest-remove.ps1", ps)
+            z.writestr("linux-remove.sh", sh)
+            z.writestr("README.txt", (
+                f"VMGate Guest G{GUEST_BUILD} removal only\r\n"
+                "Lock the host. Disconnect the virtual cable and disable Connect at power on.\r\n"
+                "Run Windows-Remove.cmd or sudo sh linux-remove.sh undo. Restoring the original\r\n"
+                "firewall overwrites later local changes. Keep the cable disconnected until the\r\n"
+                "replacement version confirms its offline lock. Delete old receipts separately.\r\n\r\n"
+                "请先锁定宿主网关，断开虚拟网线并取消启动时连接。保持来宾网卡启用。\r\n"
+                "Windows 运行 Windows-Remove.cmd，Linux 运行 sudo sh linux-remove.sh undo。\r\n"
+                "卸载将恢复原有网络权限，覆盖后加的 Windows 防火墙规则。请勿复用旧回执。\r\n"
+                "更换版本期间全程保持断线，目标版本离线锁定成功后才能接回仅主机网卡。\r\n"
+            ).encode("utf-8-sig"))
+        else:
+            z.writestr("Windows-Setup.cmd", cmd)
+            z.writestr("Windows-Test.cmd", _windows_test(spec))
+            z.writestr("guest-windows.ps1", ps)
+            z.writestr("linux-setup.sh", sh)
+            z.writestr("README.txt", (HERE/"README.txt").read_bytes())
+            # Preserve an exact, separately extracted uninstaller even after
+            # the host rotates its pairing or the operator switches profiles.
+            z.writestr(REMOVAL_ZIP, _bundle(config, True))
     return bundle.getvalue()
+
+
+def build_kit(config):
+    return _bundle(config, False)
+
+
+def removal_kit(config):
+    return _bundle(config, True)
