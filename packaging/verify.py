@@ -1,0 +1,85 @@
+"""Check a VMGate build against the source and pinned runtime without executing the archives."""
+import argparse
+import hashlib
+from pathlib import Path
+import stat
+import tarfile
+import zipfile
+
+from build import APP_FILES, DOCS, ROOT, RUNTIME_HASH
+
+PORTABLE = "VMGate-Windows-x64"
+WINDOWS = PORTABLE + ".zip"
+LINUX = "VMGate-Linux.tar.gz"
+
+
+def digest(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def require_names(actual, expected):
+    if len(actual) != len(expected) or set(actual) != set(expected):
+        raise ValueError("Unexpected, missing or duplicated release files.")
+
+
+def require_data(source, size, expected):
+    if size != len(expected) or source.read(size + 1) != expected:
+        raise ValueError("Release file differs from the build inputs.")
+
+
+def verify(out, runtime):
+    base = out / PORTABLE
+    if digest(runtime) != RUNTIME_HASH:
+        raise ValueError("Unexpected embedded Python archive.")
+    shared = {"app/" + name:(ROOT / name).read_bytes() for name in APP_FILES}
+    shared.update({name:(ROOT / name).read_bytes() for name in DOCS})
+    linux = {"VMGate/" + name:data for name, data in shared.items()}
+    linux["VMGate/start-linux.py"] = (ROOT/"packaging/start-linux.py").read_bytes().replace(b"\r\n", b"\n")
+    with tarfile.open(out / LINUX, "r:gz") as archive:
+        require_names(archive.getnames(), linux)
+        for entry in archive:
+            if not entry.isfile() or entry.issym() or entry.islnk():
+                raise ValueError("Linux package must only contain regular files.")
+            with archive.extractfile(entry) as source:
+                require_data(source, entry.size, linux[entry.name])
+    with zipfile.ZipFile(runtime) as embedded:
+        windows = {**shared, **{"runtime/" + item.filename:embedded.read(item)
+                                for item in embedded.infolist() if not item.is_dir()}}
+    launcher = (base / "VMGate.exe").read_bytes()
+    if not launcher.startswith(b"MZ"):
+        raise ValueError("Missing Windows launcher.")
+    windows["VMGate.exe"] = launcher
+    windows["runtime/python314._pth"] = b"python314.zip\r\n.\r\n../app\r\n"
+    require_names([p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file()], windows)
+    with zipfile.ZipFile(out / WINDOWS) as archive:
+        require_names(archive.namelist(), {PORTABLE + "/" + name for name in windows})
+        for entry in archive.infolist():
+            if entry.is_dir() or stat.S_ISLNK(entry.external_attr >> 16):
+                raise ValueError("Windows package must only contain regular files.")
+            name = entry.filename.split("/", 1)[1]
+            expected = windows[name]
+            path = base / name
+            if path.is_symlink() or base.resolve() not in path.resolve().parents or path.read_bytes() != expected:
+                raise ValueError("Portable files do not match build inputs.")
+            with archive.open(entry) as source:
+                require_data(source, entry.file_size, expected)
+    print(f"Verified {len(windows)} Windows files, {len(linux)} Linux files, {len(shared)} shared files.")
+    return "".join(f"{digest(out/name)}  {name}\n" for name in [WINDOWS, LINUX])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out", type=Path)
+    parser.add_argument("runtime", type=Path)
+    parser.add_argument("--write-checksums", action="store_true")
+    opts = parser.parse_args()
+    checksums = verify(opts.out, opts.runtime)
+    manifest = opts.out / "SHA256SUMS.txt"
+    if manifest.exists():
+        if manifest.read_text("ascii") != checksums:
+            raise ValueError("Package checksums have changed.")
+    elif opts.write_checksums:
+        with manifest.open("x", encoding="ascii", newline="\n") as handle:
+            handle.write(checksums)
+    print(checksums, end="")
