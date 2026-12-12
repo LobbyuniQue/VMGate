@@ -94,6 +94,30 @@ async def smoke(exe):
             print("Verified curl.exe PID, response and finished-flow attribution.")
             print("Verified Windows PID, port, authenticated replies and labels for 4 parallel connections:",
                   {r["app"] for r in snap["rows"]})
+            async def blocked_client(index):
+                local_read, local_write = await asyncio.open_connection("127.0.0.1",port)
+                try:
+                    local_port = local_write.get_extra_info("sockname")[1]
+                    host = ("example.cn","example.hk","example.mo")[index % 3]
+                    local_write.write(("CONNECT "+host+":443 HTTP/1.1\r\n\r\n").encode())
+                    await local_write.drain()
+                    response = await asyncio.wait_for(local_read.read(),2)
+                    assert response.startswith(b"HTTP/1.1 403")
+                    return local_port
+                finally:
+                    local_write.close()
+                    await local_write.wait_closed()
+
+            ports=[]
+            for batch in range(4):
+                ports.extend(await asyncio.gather(*(blocked_client(i) for i in range(12))))
+            recent=[r for r in engine.connections()["rows"] if r["state"]=="blocked"]
+            assert len(recent)==len(ports)==48 and len(remote)==5
+            assert sorted(r["sourcePort"] for r in recent)==sorted(ports)
+            assert all(not r["ip"] and r["stage"]=="policy" and r["pid"] in (None,os.getpid()) for r in recent)
+            attributed=sum(r["pid"]==os.getpid() and bool(r["app"]) for r in recent)
+            print("Immediate denials: %d/48 attributed, no mismatched PIDs or additional upstream calls."%attributed)
+            assert attributed >= 44, "Too few short connections matched"
             session.traffic.authorize(None)
             await asyncio.wait_for(child.wait(),8)
             assert child.returncode == 0
@@ -102,8 +126,11 @@ async def smoke(exe):
                 r.feed_data(b"HTTP/1.0 200 OK\r\n\r\nhello")
             for reader,writer in pairs:
                 assert await asyncio.wait_for(reader.readexactly(24),2) == b"HTTP/1.0 200 OK\r\n\r\nhello"
-            await until(lambda:all(r["downloaded"]==24 for r in engine.connections()["rows"] if r["pid"]==os.getpid()))
-            assert all(r["firstByteMs"] is not None for r in engine.connections()["rows"])
+            def ongoing():
+                return [r for r in engine.connections()["rows"] if r["state"]=="active"]
+            await until(lambda:len(ongoing())==4 and all(r["downloaded"]==24 for r in ongoing()))
+            assert all(r["firstByteMs"] is not None for r in engine.connections()["rows"] if r["ip"])
+            assert all(r["firstByteMs"] is None and not r["downloaded"] for r in recent)
             await engine._stop()
             assert not engine.connections() and not engine.status()["running"]
             print("Revocation preserved active data streams. Lock closed all streams and cleared the view.")

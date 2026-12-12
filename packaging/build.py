@@ -12,14 +12,14 @@ import os
 
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "v1.2-rc.3"
+VERSION = "v1.2-rc.4"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
     "core.py", "controller.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
     "diagnostics.py", "profiles.py", "deploy/identity.py", "traffic.py",
     "deploy/observer.py", "deploy/Observer.cs", "deploy/Start-Observer.cmd",
-    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/traffic.js",
+    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/traffic.js", "ui/diagnose.js",
     "data/country.csv", "deploy/__init__.py", "deploy/kit.py", "deploy/history.py", "deploy/host.ps1",
     "deploy/guest-windows.ps1", "deploy/guest-check.ps1", "deploy/Windows-Setup.cmd", "deploy/linux-setup.sh",
     "deploy/linux_host.py", "deploy/README.txt",

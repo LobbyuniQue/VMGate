@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "v1.2-rc.3"
+VERSION = "v1.2-rc.4"
 FOLDER = Path("工作区", "04-发布", VERSION)
 PORTABLE = "VMGate-Windows-x64"
 

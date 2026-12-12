@@ -17,6 +17,9 @@ MAX_REPLY = 20000
 MAX_BATCH = 64
 HEARTBEAT = 4
 READ_TIMEOUT = 3
+# Only the local rejection reply can wait. No DNS or remote socket is opened.
+OWNER_GRACE = .050
+EMPTY_RETRY = .015
 
 
 def elapsed(start, now):
@@ -33,9 +36,10 @@ class Flow:
         self.clock = clock
         self.sent_at = None
         self.attempts = 0
+        self.owner_ready = None
         self.data = dict(id=number, sourcePort=source, host=host, port=port,
                          ip=None, app=None, pid=None, state="connecting",
-                         rule=None, reason="", canSuggest=False,
+                         rule=None, reason="", canSuggest=False, stage=None, attribution="offline",
                          startedAt=int(time.time() * 1000), connectMs=None, firstByteMs=None,
                          uploaded=0, downloaded=0)
 
@@ -103,6 +107,8 @@ class Traffic:
         with self.lock:
             self.serial += 1
             flow = Flow(self.serial, source, host, port, now, self.clock)
+            if self.ready and source:
+                flow.data["attribution"] = "pending"
             self.live[flow.number] = flow
             tick = math.floor(now)
             if not self.samples or self.samples[-1][0] != tick:
@@ -111,12 +117,29 @@ class Traffic:
         self.wake.set()
         return flow
 
-    def finish(self, flow, state, reason="", suggest=False):
+    async def identify_denial(self, flow):
+        """The policy decision is final. Keep only this local socket available
+        for one bounded lookup before replying. Never query a historical port."""
+        if (not self.ready or not flow.source or flow.data["app"] or flow.attempts >= 3
+                or self.live.get(flow.number) is not flow):
+            return
+        flow.owner_ready = asyncio.Event()
+        self.wake.set()
+        try:
+            await asyncio.wait_for(flow.owner_ready.wait(), OWNER_GRACE)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            flow.owner_ready = None
+
+    def finish(self, flow, state, reason="", suggest=False, stage=None):
         with self.lock:
             if self.live.pop(flow.number, None) is not flow:
                 return
             flow.end = self.clock()
-            flow.data.update(state=state, reason=reason[:200], canSuggest=bool(suggest))
+            flow.data.update(state=state, reason=reason[:200], canSuggest=bool(suggest), stage=stage)
+            if flow.data["attribution"] == "pending":
+                flow.data["attribution"] = "unconfirmed"
             self.history.appendleft(flow)
             self._prune(flow.end)
         self._schedule_prune()
@@ -149,6 +172,7 @@ class Traffic:
             self._expiry = None
         with self.lock:
             self.history.clear()
+            self._detach()
             self.live.clear()
             self.samples.clear()
             self.key = None
@@ -164,6 +188,14 @@ class Traffic:
                         samples=[counts.get(i, 0) for i in range(tick - 59, tick + 1)],
                         rows=[item.snapshot(now) for item in (*reversed(self.live.values()), *self.history)])
 
+    def _detach(self):
+        self.ready = False
+        for flow in self.live.values():
+            if not flow.data["app"]:
+                flow.data["attribution"] = "offline"
+            if flow.owner_ready is not None:
+                flow.owner_ready.set()
+
     def authorize(self, key):
         """Changing or revoking a kit ends only its reporting channel."""
         if key == self.key:
@@ -172,7 +204,7 @@ class Traffic:
         if self.writer is not None:
             self.writer.close()
         self.writer = None
-        self.ready = False
+        self._detach()
         self.wake.set()
         for f in self.live.values():
             f.attempts = 0
@@ -211,6 +243,8 @@ class Traffic:
         self.writer, self.ready = writer, True
         for f in self.live.values():
             f.attempts = 0
+            if f.source and not f.data["app"]:
+                f.data["attribution"] = "pending"
         seq = 0
         try:
             while self.writer is writer and self.key == key:
@@ -226,7 +260,8 @@ class Traffic:
                 if self.writer is not writer or self.key != key:
                     break
                 seq += 1
-                requested = dict(list(pending.items())[:MAX_BATCH])
+                # Newly accepted sockets take precedence over repeated misses.
+                requested = dict(sorted(pending.items(), key=lambda item: item[1].attempts)[:MAX_BATCH])
                 for flow in requested.values():
                     flow.attempts += 1
                 ports = b",".join(str(port).encode() for port in requested) or b"-"
@@ -237,9 +272,24 @@ class Traffic:
                     flow = requested[port]
                     # A source port may be reused. Never transfer a reply to another flow.
                     if self.live.get(flow.number) is flow:
-                        flow.data.update(app=name, pid=pid)
-                if requested:
-                    await asyncio.sleep(.08)
+                        flow.data.update(app=name, pid=pid, attribution="matched")
+                retry = False
+                for flow in requested.values():
+                    if self.live.get(flow.number) is not flow:
+                        continue
+                    if not flow.data["app"] and flow.attempts < 3:
+                        retry = True
+                        continue
+                    if not flow.data["app"]:
+                        flow.data["attribution"] = "unconfirmed"
+                    if flow.owner_ready is not None:
+                        flow.owner_ready.set()
+                if retry and not self.wake.is_set():
+                    try:
+                        await asyncio.wait_for(self.wake.wait(), EMPTY_RETRY)
+                    except asyncio.TimeoutError:
+                        pass
         finally:
             if self.writer is writer:
-                self.writer, self.ready = None, False
+                self.writer = None
+                self._detach()

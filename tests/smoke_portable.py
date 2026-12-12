@@ -34,7 +34,7 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
-            for path in ["/","/style.css","/app.js","/traffic.js"]:
+            for path in ["/","/style.css","/app.js","/traffic.js","/diagnose.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
             assert len(state["ruleCatalog"])==10 and state["config"]["customRules"]==[]
@@ -46,7 +46,17 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and json.loads(valid)["domain"]=="app.example.com"
             assert req("POST","/api/check-rule",credentials,b'{"domain":"claude.ai"}')[0]==400
             assert req("POST","/api/observer-kit",credentials,json.dumps({"revision":state["revision"]}).encode())[0]==400
-            print("Packaged whitelist, locked traffic and guest pairing checks OK.")
+            rules = dict(revision=state["revision"], allowedRuleIds=state["config"]["allowedRuleIds"],
+                         customRules=[dict(domain="docs.example.org",enabled=False)])
+            encoded = json.dumps(rules).encode()
+            status, _, content = req("POST","/api/save-rules",credentials,encoded)
+            result = json.loads(content)
+            assert status == 200 and result["savedRevision"] != state["revision"]
+            state = result["state"]
+            assert state["revision"] == result["savedRevision"] and state["config"]["customRules"] == rules["customRules"]
+            assert not state["status"]["running"] and state["config"]["blockRegions"]
+            assert req("POST","/api/save-rules",credentials,encoded)[0] == 409
+            print("Packaged diagnostics, independent whitelist, locked traffic and guest pairing checks OK.")
             status, _, data = req("POST","/api/kit", credentials, b"{}")
             if status == 400:
                 assert not json.loads(data)["state"]["verification"]["host"]["ok"]

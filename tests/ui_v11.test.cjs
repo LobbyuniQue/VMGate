@@ -37,7 +37,7 @@ async function mock(t) {
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
@@ -49,18 +49,22 @@ async function mock(t) {
     }
     requests.push({action, revision:body.revision});
     bodies.push(body);
-    const writes = ['save','import-hop','region'];
+    const writes = ['save','save-rules','import-hop','region'];
     if ([...writes,'start','harden','undo-host','bind','identify','create-profile','select-profile',
          'checkup','check-kit','guest-test'].includes(action) && body.revision !== state.revision) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
     }
-    if (action === 'save') {
+    if (action === 'save-rules') {
+      state.config.customRules = body.customRules;
+      state.config.allowedRuleIds = body.allowedRuleIds;
+      state.status.running = state.status.online = false;
+    } else if (action === 'save') {
       for (const key of ['listenPort','allowedRuleIds','customRules']) state.config[key] = body[key];
       state.config.upstream.username = body.upstream.username;
     } else if (action === 'region') state.config.blockRegions = body.enabled;
     if (writes.includes(action)) state.revision = 'rev-' + (requests.length + 1);
     if (action === 'start' || action === 'stop') state.status.running = state.status.online = action === 'start';
-    return route.fulfill({json:{ok:true,state}});
+    return route.fulfill({json:{ok:true,state,savedRevision:action==='save-rules' ? state.revision : undefined}});
   });
   async function open() {
     const page = await ctx.newPage();
@@ -77,7 +81,9 @@ async function mock(t) {
   }
   return {open, requests, bodies, state, traffic};
 }
-const idle = page => page.waitForFunction(() => !pending && !fetching);
+// Native dialog.close() queues a close event. Wait until its callback has
+// actually dispatched the POST before interpreting an idle page as success.
+const idle = page => page.waitForFunction(() => !dialogHandler && !pending && !fetching);
 
 function labFixture(state) {
   state.profiles = {current:'default', items:[{id:'default',name:'原有配置'},{id:'other',name:'开发环境'}]};
@@ -516,6 +522,7 @@ test('polling preserves an old draft and never re-enables a revoked rule', async
   await b.click('details.auth:first-of-type summary');
   await b.fill('#up-user', 'mock-private-username');
   await b.click('#save');
+  await b.click('#dialog-confirm');
   await idle(b);
   assert.deepEqual(requests, [{action:'save', revision:'rev-1'}]);
   await a.evaluate(() => refresh());
@@ -540,6 +547,7 @@ test('polling preserves an old draft and never re-enables a revoked rule', async
   assert.equal(await a.inputValue('#up-pass'), '');
   await a.fill('#listen-port', '18778');
   await a.click('#save');
+  await a.click('#dialog-confirm');
   await idle(a);
   assert.deepEqual(requests.at(-1), {action:'save', revision:'rev-2'});
   assert.deepEqual(state.config.allowedRuleIds, []);
@@ -552,6 +560,7 @@ test('a 409 just before refresh keeps the draft and locks further saves', async 
   state.config.upstream.port = 12345;
   state.revision = 'newer';
   await page.click('#save');
+  await page.click('#dialog-confirm');
   await idle(page);
   assert.deepEqual(requests, [{action:'save', revision:'rev-1'}]);
   assert.match(await page.innerText('#conflict-remote'), /上游端口/);
@@ -747,4 +756,206 @@ test('monitor and unified whitelist have usable compact and wide layouts', async
       }
     }
   }
+});
+
+test('RC4 rules-only save excludes hidden network edits and leaves the route draft intact', async t => {
+  const {open,state,traffic,requests,bodies}=await mock(t);
+  monitorFixture(state,traffic);
+  const p=await open();
+  await p.fill('#listen-port','18555');
+  await p.click('details.auth:first-of-type summary');
+  await p.fill('#up-pass','fake-private-draft');
+  await p.click('nav a[href="#domain-rules"]');
+  assert.ok(await p.isDisabled('#save'));
+  await p.uncheck('#custom-rows input[value="docs.example.com"]');
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  assert.match(await p.innerText('#dialog-body'),/监听端口/);
+  assert.doesNotMatch(await p.innerText('#dialog-body'),/fake-private/);
+  await p.keyboard.press('Escape');
+  assert.equal(requests.length,0);
+  await p.click('#save-bottom');
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.equal(requests.length,1);
+  assert.equal(requests[0].action,'save-rules');
+  assert.deepEqual(Object.keys(bodies[0]).sort(),['allowedRuleIds','customRules','revision']);
+  assert.equal(state.config.customRules[0].enabled,false);
+  assert.equal(state.config.listenPort,18443);
+  assert.ok(await p.isDisabled('#save'));
+  await p.click('nav a[href="#route"]');
+  assert.equal(await p.inputValue('#listen-port'),'18555');
+  assert.equal(await p.inputValue('#up-pass'),'fake-private-draft');
+  assert.ok(await p.isEnabled('#save'));
+  await p.click('#save');
+  assert.match(await p.innerText('#dialog-body'),/回执/);
+  await p.keyboard.press('Escape');
+  await p.click('#undo');
+  assert.equal(await p.inputValue('#listen-port'),'18443');
+  assert.equal(await p.isChecked('#custom-rows input[value="docs.example.com"]'),false);
+});
+
+test('RC4 invalid hidden port does not stop a rules-only save and a stale revision cannot overwrite', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  const p=await open();
+  await p.fill('#listen-port','');
+  await p.click('nav a[href="#domain-rules"]');
+  await p.uncheck('#rule-rows input[value="claude.ai"]');
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  state.revision='remote';
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.equal(requests[0].action,'save-rules');
+  assert.equal(state.config.allowedRuleIds.includes('claude.ai'),true);
+  assert.ok(await p.isVisible('#config-conflict'));
+  assert.equal(await p.inputValue('#listen-port'),'');
+});
+
+test('RC4 exact whitelist review never picks a matching subdomain, filters reset for a new profile', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  const target='assets.example.org';
+  state.config.customRules=[{domain:'www.'+target,enabled:true},{domain:target,enabled:false}];
+  const p=await open();
+  await p.click('nav a[href="#monitor"]');
+  await p.waitForSelector('.watch-row');
+  await p.click('#watch-filter [data-scope=blocked]');
+  await p.fill('#watch-query',target);
+  await p.locator('.watch-row').filter({hasText:target}).locator('.row-toggle').click();
+  await p.click('.watch-review:visible');
+  await p.waitForSelector('#custom-domain:visible');
+  await p.waitForFunction(h=>document.activeElement?.value===h,target);
+  assert.equal(await p.locator('#custom-rows tr:visible').count(),1);
+  assert.ok(!await p.isChecked('#custom-rows input[value="'+target+'"]'));
+  assert.equal(requests.length,0);
+  state.profiles.current='other';
+  state.identity.name='next';
+  state.status.connectionSession=traffic.session='new';
+  state.revision='new';
+  traffic.rows=traffic.rows.slice(0,2);
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.inputValue('#rule-query'),'');
+  await p.click('nav a[href="#monitor"]');
+  await p.waitForSelector('.watch-row');
+  assert.equal(await p.inputValue('#watch-query'),'');
+  assert.equal(await p.locator('.watch-row').count(),2);
+  assert.equal(await p.locator('#watch-filter [aria-pressed=true]').getAttribute('data-scope'),'all');
+});
+
+test('RC4 diagnoses the selected failure separately from the probe and filters failed events', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  state.events=[
+    {action:'deny',level:'warning',message:'地区阻断 · example.cn',stage:'policy',time:'2026-12-12T15:40:00+08:00'},
+    {action:'error',level:'error',message:'代理连接失败 · sample.example.org',stage:'secondHop',time:'2026-12-12T15:39:59+08:00'}
+  ];
+  state.config.secondHop={scheme:'socks5',host:'192.0.2.3',port:1080};
+  state.verification.upstream={ok:false,failedStage:'dns',message:'解析失败',timingsMs:{total:2000,firstHop:51,dns:2000}};
+  traffic.rows[0]={...traffic.rows[0],ip:null,rule:null,state:'error',stage:'secondHop',reason:'上游错误'};
+  const p=await open();
+  await p.click('nav [href="#monitor"]');
+  await p.click('#watch-filter [data-scope=error]');
+  await p.click('.watch-row .row-toggle');
+  await p.click('.watch-diagnose');
+  await p.waitForSelector('#diagnose:visible');
+  assert.match(await p.innerText('#fault-selection'),/第二跳/);
+  assert.match(await p.innerText('#fault-selection'),/docs\.example\.com/);
+  assert.match(await p.innerText('#fault-probe'),/DNS/);
+  assert.ok(await p.isVisible('#fault-probe [data-phase="dns"][data-result="failed"]'));
+  assert.equal(requests.length,0);
+  await p.click('#fault-list button');
+  assert.match(await p.innerText('#fault-selection'),/example.cn/);
+  assert.doesNotMatch(await p.innerText('#fault-selection'),/docs\.example\.com/);
+  for(const width of [1350,820,390,320]){
+    await p.setViewportSize({width,height:850});
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    if(process.env.VMGATE_PREVIEW_DIR) await p.screenshot({
+      path:path.join(process.env.VMGATE_PREVIEW_DIR,'diagnose-'+width+'.png'),fullPage:true
+    });
+  }
+  await p.click('#fault-retry');
+  await idle(p);
+  assert.deepEqual(requests,[{action:'probe',revision:'rev-1'}]);
+  await p.click('nav a[href="#activity"]');
+  await p.selectOption('#log-action','error');
+  assert.match(await p.innerText('#all-events'),/sample\.example\.org/);
+  assert.doesNotMatch(await p.innerText('#all-events'),/example\.cn/);
+});
+
+test('RC4 diagnostics discard a selected flow on lock, profile switch and disconnect', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  state.events=[{action:'error',level:'error',time:1720000000,stage:'firstHop',message:'<svg onload=bad()> 旧事件'}];
+  const p=await open();
+  await p.click('nav a[href="#monitor"]');
+  await p.locator('.watch-row').filter({hasText:'blocked.example.cn'}).locator('.row-toggle').click();
+  await p.click('.watch-diagnose');
+  await p.waitForSelector('#diagnose:visible');
+  assert.match(await p.innerText('#fault-selection'),/blocked\.example\.cn/);
+  const lock=p.waitForResponse(origin + '/api/stop');
+  await p.click('#fault-lock');
+  await lock;
+  await idle(p);
+  assert.doesNotMatch(await p.innerText('#fault-selection'),/blocked\.example\.cn/);
+  assert.ok(await p.isDisabled('#fault-lock'));
+  assert.match(await p.innerText('#fault-selection'),/<svg onload=bad/);
+  assert.equal(await p.locator('#fault-selection svg,#fault-list svg').count(),0);
+  state.profiles.current='next';
+  state.revision='next-rev';
+  state.status.connectionSession=null;
+  state.events=[{action:'deny',level:'warning',time:1720000041,stage:'policy',message:'另一档案'}];
+  state.verification.upstream={ok:false,message:'尚未检查'};
+  await p.evaluate(()=>refresh());
+  assert.doesNotMatch(await p.innerText('#diagnose'),/旧事件/);
+  assert.match(await p.innerText('#fault-list'),/另一档案/);
+  assert.equal(await p.locator('#fault-probe [data-result="passed"]').count(),0);
+  await p.evaluate(()=>disconnected(''));
+  assert.ok(await p.isDisabled('#fault-retry'));
+  assert.doesNotMatch(await p.innerText('#diagnose'),/另一档案|旧事件/);
+  assert.deepEqual(requests.map(r=>r.action),['stop']);
+});
+
+test('RC4 old data warning and draft do not initiate network probes', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  state.country.version='2000-01';
+  const p=await open();
+  await p.click('nav a[href="#overview"]');
+  assert.match(await p.innerText('#database-age'),/自然月/);
+  assert.ok(await p.isVisible('#database-age'));
+  state.country.version='unavailable';
+  await p.evaluate(()=>refresh());
+  assert.ok(await p.isHidden('#database-age'));
+  await p.click('nav a[href="#route"]');
+  await p.fill('#up-port','12451');
+  await p.click('nav a[href="#diagnose"]');
+  assert.ok(await p.isDisabled('#fault-retry'));
+  assert.match(await p.innerText('#fault-test-help'),/草稿/);
+  assert.ok(await p.isEnabled('#fault-lock'));
+  assert.deepEqual(requests,[]);
+});
+
+test('RC4 a concurrent revision returned with a rules save cannot rebase a draft onto another tab', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  const p=await open();
+  await p.fill('#listen-port','18555');
+  await p.click('nav a[href="#domain-rules"]');
+  await p.uncheck('#custom-rows input[value="docs.example.com"]');
+  await p.route(origin + '/api/save-rules',route=>{
+    state.revision='changed-after-save';
+    state.config.upstream.port=3456;
+    return route.fulfill({json:{ok:true,savedRevision:'local-version',state}});
+  });
+  await p.click('#save');
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.ok(await p.isVisible('#config-conflict'));
+  assert.equal(await p.inputValue('#listen-port'),'18555');
+  assert.ok(await p.isDisabled('#save-bottom'));
+  await p.click('nav a[href="#route"]');
+  assert.ok(await p.isDisabled('#save'));
+  assert.deepEqual(requests,[]);
 });

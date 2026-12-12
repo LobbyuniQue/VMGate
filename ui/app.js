@@ -1,6 +1,7 @@
 'use strict';
 
 const icons = {
+  diagnose: '<circle cx="10" cy="10" r="7.5"/><path d="m16 16 5 5M5 10h2.8l1.6-3.8 2.1 7.5L13 10h2"/>',
   radio: '<circle cx="12" cy="12" r="2"/><path d="M7.7 7.7a6 6 0 0 0 0 8.6m8.6 0a6 6 0 0 0 0-8.6M5 5a10 10 0 0 0 0 14m14 0a10 10 0 0 0 0-14"/>',
   pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
   play: '<path d="M7 4v16l13-8z"/>',
@@ -50,7 +51,7 @@ function glyph(name) {
   node.dataset.icon = name;
   return node;
 }
-const pages = {overview:'网关总览', monitor:'实时通信', profiles:'虚拟机档案', route:'出网链路', deploy:'部署与检查', health:'安全体检', activity:'运行记录'};
+const pages = {overview:'网关总览', monitor:'实时通信', diagnose:'故障诊断', profiles:'虚拟机档案', route:'出网链路', deploy:'部署与检查', health:'安全体检', activity:'运行记录'};
 const checks = [
   {key: 'host', name: '宿主机隔离', icon: 'server', waiting: '待检查', done: '已通过'},
   {key: 'guest', name: '来宾部署回执', icon: 'monitor', waiting: '待导入', done: '已匹配'},
@@ -81,7 +82,7 @@ let lastSync = '';
 let unresolvedAction = '';
 let lockOutstanding = '';
 const operations = {
-  save:'正在保存并锁定网关', 'import-hop':'正在导入第二跳', region:'正在切换地区策略',
+  save:'正在保存并锁定网关', 'save-rules':'正在单独保存白名单并锁定网关', 'import-hop':'正在导入第二跳', region:'正在切换地区策略',
   harden:'正在配置宿主机隔离', 'undo-host':'正在撤销宿主机隔离',
   start:'正在检查并开启网关', stop:'正在锁定网关', quit:'正在锁定并退出',
   audit:'正在检查宿主机', probe:'正在验证上游出口', kit:'正在生成部署包',
@@ -90,11 +91,11 @@ const operations = {
   'observer-kit':'正在生成应用识别包', 'revoke-observer':'正在撤销应用识别',
   'check-kit':'正在生成只读检查包', 'guest-test':'正在核实来宾报告'
 };
-const changesGateway = new Set(['save','import-hop','region','harden','undo-host','start','stop','quit']);
-const deferPolling = new Set(['save','stop','quit']);
+const changesGateway = new Set(['save','save-rules','import-hop','region','harden','undo-host','start','stop','quit']);
+const deferPolling = new Set(['save','save-rules','stop','quit']);
 const reopenHint = '请在宿主机重新打开 VMGate.exe，Linux 使用 start-linux.py。';
 const stageNames = {firstHop:'第一跳', secondHop:'第二跳', exit:'出口核验', dns:'DNS 解析', targetTls:'目标 TLS', total:'总耗时'};
-const actionNames = {allow:'放行', deny:'阻断', lock:'锁网', idle:'空闲回收', system:'系统'};
+const actionNames = {allow:'放行', deny:'阻断', error:'故障', lock:'锁网', idle:'空闲回收', system:'系统'};
 
 function showPage(moveFocus = false) {
   const requested = location.hash.slice(1);
@@ -107,7 +108,7 @@ function showPage(moveFocus = false) {
   }
   $('route').classList.toggle('rules-only',rulesOnly);
   $('route-title').textContent = rulesOnly ? '域名白名单' : '出网链路';
-  $('route-copy').textContent = rulesOnly ? '为当前来宾管理内置和自定义规则。与出网链路共用一份草稿。'
+  $('route-copy').textContent = rulesOnly ? '这里只保存域名规则。对出网链路的编辑会保留在草稿中。'
     : '指定允许接入的来宾、宿主机入口和上游代理。';
   $('route-shortcut').href = rulesOnly ? '#route' : '#domain-rules';
   $('route-shortcut').firstElementChild.textContent = rulesOnly ? '查看完整出网链路' : '域名白名单';
@@ -115,7 +116,19 @@ function showPage(moveFocus = false) {
   document.title = $('crumb').textContent + ' · VMGate';
   if (moveFocus) $('main').focus({preventScroll: true});
   if (moveFocus || rulesOnly) window.scrollTo(0, 0);
+  $('config-form').noValidate = rulesOnly;
+  if (state) controls();
   trafficPanel.sync();
+  if (rulesOnly && focusReview) {
+    focusReview = false;
+    requestAnimationFrame(() => {
+      if (location.hash !== '#domain-rules') return;
+      const input = reviewedId
+        ? [...$('rules-table').querySelectorAll('tr:not([hidden]) input')].find(n => n.value === reviewedId)
+        : $('custom-domain');
+      input?.focus();
+    });
+  }
 }
 function notice(message, kind = '', lasting = false) {
   connectionNotice = false;
@@ -187,7 +200,12 @@ function renderConflict() {
   $('reload-config').disabled = !connected || Boolean(pending) || !newer;
 }
 let checkingDomain = false;
-let ruleScope = 'all';
+let ruleScope = 'all', reviewedId = '', focusReview = false;
+function resetRuleFilter() {
+  reviewedId = '';
+  ruleScope = 'all';
+  $('rule-query').value = '';
+}
 let customRevision = '';
 function readCustom() {
   return [...$('custom-rows').querySelectorAll('input')].map(row => ({domain:row.value, enabled:row.checked}));
@@ -241,7 +259,7 @@ function filterRules() {
   for (const [id, scope] of [['custom-rows','custom'],['rule-rows','builtin']]) {
     for (const tr of $(id).rows) {
       const show = (ruleScope === 'all' || ruleScope === scope || (ruleScope === 'enabled' && tr.querySelector('input').checked))
-        && tr.textContent.toLowerCase().includes(q);
+        && (reviewedId ? tr.querySelector('input').value === reviewedId : tr.textContent.toLowerCase().includes(q));
       tr.hidden = !show;
       if (show) seen++;
     }
@@ -266,8 +284,7 @@ async function addCustom() {
     if (existing.some(row => row.domain === domain)) throw new Error('该域名已在自定义白名单中。');
     drawCustom([{domain,enabled:true}, ...existing]);
     input.value = '';
-    $('rule-query').value = '';
-    ruleScope = 'all';
+    resetRuleFilter();
     ruleHint('已加入草稿。点击“保存并锁定”后生效。');
     markDirty();
     input.focus();
@@ -287,16 +304,15 @@ function reviewHost(host) {
   const builtin = state.ruleCatalog.find(r => r.id === host ||
     (r.match === 'rotating12' && /^[0-9a-f]{12}\.w\.hcaptcha\.com$/.test(host)));
   const existing = readCustom().find(item => item.domain === host);
+  reviewedId = builtin?.id || existing?.domain || '';
+  focusReview = true;
   location.hash = 'domain-rules';
   ruleScope = 'all';
   $('rule-query').value = builtin?.domain || existing?.domain || '';
   $('custom-domain').value = builtin || existing ? '' : host;
   ruleHint(builtin || existing ? '此域名已有规则，请核对勾选状态。' : '已带入被阻断的目标。核对后再加入草稿。');
   filterRules();
-  requestAnimationFrame(() => {
-    const entry = $('rules-table').querySelector('tr:not([hidden]) input');
-    (builtin || existing ? entry : $('custom-domain'))?.focus();
-  });
+
 }
 function checkedRuleIds() {
   return Array.from($('rule-rows').querySelectorAll('input:checked'), input => input.value);
@@ -437,6 +453,22 @@ function fillForm() {
   $('hop-pass').placeholder = cfg.secondHop?.passwordSet ? '留空以保留已存密码' : '未填写';
   $('clear-hop-pass-row').hidden = !cfg.secondHop?.passwordSet && !cfg.secondHop?.usernameSet;
 }
+function ruleFields(cfg) {
+  return {allowedRuleIds:cfg.allowedRuleIds || [], customRules:cfg.customRules || []};
+}
+function ruleKey(cfg) {
+  return JSON.stringify([[...(cfg.allowedRuleIds || [])].sort(), cfg.customRules || []]);
+}
+function compareDraft() {
+  const base = formConfig(), draft = readForm();
+  const sameRules = {...draft,...ruleFields(base)};
+  return {
+    rules:ruleKey(base) !== ruleKey(draft),
+    route:editableFingerprint(base) !== editableFingerprint(sameRules),
+    routeFields:changedFields(base, sameRules),
+    rebind:['interfaceAlias','listenIp','listenPort','prefixLength','guestIp'].some(k=>base[k] !== draft[k])
+  };
+}
 function markDirty() {
   dirty = hasConflict() || editableFingerprint(readForm()) !== editableFingerprint(formConfig());
   controls();
@@ -520,9 +552,17 @@ function controls() {
     : total ? '' : '当前版本未提供域名放行规则。';
   if ($('rules-status').textContent !== ruleStatus) $('rules-status').textContent = ruleStatus;
   $('rules-status').hidden = !ruleStatus;
-  $('save-bottom').disabled = $('save').disabled = !writable || conflict || !rulesReady || !dirty || busy;
-  $('undo').disabled = !ok || !dirty || Boolean(pending) || (conflict && $('reload-config').disabled);
-  $('undo').textContent = conflict ? '放弃草稿并载入新版' : '撤销未保存编辑';
+  const onlyRules = location.hash === '#domain-rules';
+  const diffs = dirty ? compareDraft() : {};
+  const changed = onlyRules ? diffs.rules : dirty;
+  const saveLabel = onlyRules ? '保存白名单并锁定' : '保存并锁定';
+  if ($('save-bottom').textContent !== saveLabel) {
+    $('save-bottom').textContent = saveLabel;
+    $('save').lastChild.textContent = saveLabel;
+  }
+  $('save-bottom').disabled = $('save').disabled = !writable || conflict || !rulesReady || !changed || busy;
+  $('undo').disabled = !ok || (!changed && !conflict) || Boolean(pending) || (conflict && $('reload-config').disabled);
+  $('undo').textContent = conflict ? '放弃草稿并载入新版' : onlyRules ? '撤销白名单编辑' : '撤销未保存编辑';
   $('preset').disabled = !writable || Boolean(pending);
   $('hop-toggle').disabled = !writable || Boolean(pending);
   $('refresh-ifaces').disabled = !ok || busy;
@@ -542,6 +582,9 @@ function controls() {
   $('form-message').textContent = !ok ? '连接本地控制台后可核对和编辑当前配置。'
     : !writable ? '服务未提供配置版本。请重新打开新版 VMGate 控制台。'
     : conflict ? '配置有冲突，草稿已保留。请先核对页面顶部的变更。'
+    : onlyRules && diffs.route ? '出网链路另有草稿。本页只保存白名单，保留链路编辑。'
+    : onlyRules && diffs.rules ? '仅更新域名规则。保存后网关将锁定。'
+    : diffs.rebind ? '网卡或地址有改动。保存会使原回执失效，请核对后再提交。'
     : dirty ? '有未保存的修改。保存链路后，网关将锁定并要求重新检查。' : '配置已同步。修改并保存后需重新检查链路。';
   $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。';
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
@@ -554,6 +597,7 @@ function controls() {
   for (const button of $('custom-rows').querySelectorAll('button')) button.disabled = !canEdit;
   filterRules();
   renderLabControls(writable, busy, active);
+  diagnosticsPanel.sync(writable, busy);
   trafficPanel.controls(writable, busy);
   trafficPanel.sync();
 }
@@ -845,6 +889,12 @@ function render() {
   $('region-toggle').hidden = !connected;
   const db = state?.country || {};
   $('database-status').textContent = !connected ? '地区策略待确认' : db.ready ? '地区库就绪' + (db.version ? ' · ' + db.version : '') : '地区库未就绪';
+  const version = /^(\d{4})-(0[1-9]|1[012])$/.exec(db.version || '');
+  const now = new Date();
+  const months = version ? (now.getUTCFullYear() - Number(version[1])) * 12 + now.getUTCMonth() + 1 - Number(version[2]) : 0;
+  const age = $('database-age');
+  age.hidden = !connected || !db.ready || months < 3;
+  age.textContent = age.hidden ? '' : '地区库已超过两个自然月，部分归属可能有变化。请核对新版数据包，当前封锁规则继续生效。';
   const probe = statusOf('upstream');
   $('exit-check-summary').textContent = probe?.message && probe.message !== '尚未检查'
     ? probe.message : connected ? '尚无出口验证结果。' : '当前出口待确认。';
@@ -887,6 +937,11 @@ function render() {
 }
 function accept(data) {
   if (!data || !data.config || !data.status) throw new Error('本地服务返回了无效状态。');
+  if (state && state.profiles?.current !== data.profiles?.current) {
+    resetRuleFilter();
+    focusReview = false;
+    $('log-query').value = $('log-action').value = $('log-level').value = '';
+  }
   state = data;
   healthReceivedAt = performance.now();
   token = data.token || token;
@@ -989,6 +1044,19 @@ async function action(name, body = {}, fallback = '操作完成。') {
       if (name === 'save' && dirty && editableFingerprint(body) === editableFingerprint(readForm())) {
         resetDraft();
       }
+      if (name === 'save-rules' && dirty) {
+        // Only rebase onto the exact revision returned by our own operation.
+        // Another tab can save or switch profile between the POST and the snapshot.
+        const cfg = data.state?.config;
+        if (cfg && data.savedRevision && data.savedRevision === data.state.revision &&
+            data.state.profiles?.current === state.profiles?.current && ruleKey(body) === ruleKey(readForm())) {
+          if (compareDraft().route) {
+            formBase = {revision:data.savedRevision, config:cfg};
+            customRevision = data.savedRevision;
+            formFingerprint = '';
+          } else resetDraft();
+        } else draftRejected = true;
+      }
       if (name === 'select-profile') resetDraft();
       if (data.state && token && !sessionExpired) accept(data.state);
       if (name === 'guest-test' && data.state?.guestTest?.passed === false) {
@@ -1006,7 +1074,7 @@ async function action(name, body = {}, fallback = '操作完成。') {
     if (issued === epoch) {
       if (locking) lockOutstanding = name;
       if (error instanceof RevisionConflict) {
-        if (name === 'save' && dirty) {
+        if ((name === 'save' || name === 'save-rules') && dirty) {
           draftRejected = true;
           renderConflict();
           $('config-conflict').scrollIntoView({block:'nearest'});
@@ -1054,9 +1122,18 @@ function submitForm() {
     $('custom-domain').focus();
     return;
   }
-  if (!$('config-form').checkValidity() && location.hash === '#domain-rules') {
-    location.hash = 'route';
-    notice('出网链路还有未填完整的内容，请核对后再保存。','warning');
+  const diff = compareDraft(), revision = formBase.revision;
+  const rulesOnly = location.hash === '#domain-rules';
+  if (rulesOnly || !diff.route) {
+    if (!diff.rules) return;
+    const body = {...ruleFields(readForm()),revision};
+    const saveRules = () => {
+      if (ruleKey(readForm()) === ruleKey(body)) action('save-rules',body,'白名单已保存，网关已锁定。');
+    };
+    if (diff.route) {
+      confirmAction('仅保存白名单？','网关会锁定。以下链路编辑留在原草稿，不会提交。',
+        [diff.routeFields], '仅保存白名单', saveRules);
+    } else saveRules();
     return;
   }
   if (!$('config-form').reportValidity()) return;
@@ -1071,13 +1148,22 @@ function submitForm() {
     $('clear-hop-pass').focus();
     return;
   }
-  action('save', {...cfg, revision:formBase.revision}, '已保存出网链路。');
+  const save = () => {
+    if (editableFingerprint(readForm()) === editableFingerprint(cfg)) action('save', {...cfg,revision},'已保存出网链路。');
+  };
+  if (diff.rebind || diff.rules) {
+    const warning = diff.rebind
+      ? '网卡或地址变更会使当前来宾回执、绑定和应用识别包失效，需重新部署。保存后网关将锁定。'
+      : '这次会同时保存链路和白名单。要单独保存规则，请先返回域名白名单。';
+    confirmAction('核对本次改动',warning,[changedFields(formBase.config,cfg)],'确认保存并锁定',save);
+  } else save();
 }
 function power() {
   if (canStop()) action('stop', {}, '网关已锁定。');
   else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
 }
 trafficPanel.bind();
+diagnosticsPanel.bind();
 decorate();
 showPage();
 window.addEventListener('hashchange', () => showPage(true));
@@ -1130,11 +1216,11 @@ $('custom-domain').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addCustom(); }
 });
 $('custom-domain').addEventListener('input', () => ruleHint());
-$('rule-query').addEventListener('input', filterRules);
+$('rule-query').addEventListener('input', () => { reviewedId = ''; filterRules(); });
 $('rule-query').addEventListener('keydown',e => { if (e.key === 'Enter') e.preventDefault(); });
 $('rule-filter').addEventListener('click',e => {
   const btn = e.target.closest('button');
-  if (btn) { ruleScope = btn.dataset.scope; filterRules(); }
+  if (btn) { reviewedId = ''; ruleScope = btn.dataset.scope; filterRules(); }
 });
 $('config-form').addEventListener('input',markDirty);
 $('config-form').addEventListener('change',markDirty);
@@ -1169,6 +1255,17 @@ function undoDraft() {
     fillForm();
     controls();
   };
+  if (!hasConflict() && location.hash === '#domain-rules') {
+    if (!connected || pending) return;
+    const base = formConfig();
+    drawCustom(base.customRules || []);
+    for (const field of $('rule-rows').querySelectorAll('input')) field.checked = base.allowedRuleIds.includes(field.value);
+    $('custom-domain').value = '';
+    ruleHint();
+    resetRuleFilter();
+    markDirty();
+    return;
+  }
   if (!hasConflict()) return discard();
   confirmAction('放弃本页草稿并载入新版？',
     '未保存的编辑和刚输入的凭据将清除。已保存的配置和网关运行状态保持不变。',

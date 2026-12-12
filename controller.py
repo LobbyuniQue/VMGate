@@ -15,7 +15,7 @@ import time
 import settings
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
-from claude_rules import catalog, MAX_CUSTOM_RULES
+from claude_rules import catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids
 from strict_upstream import load_sakuracat_hop
 from core import Engine
 from deploy import identity, kit, observer
@@ -29,7 +29,7 @@ VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
-VERSIONED_ACTIONS = {"save", "import-hop", "region", "harden", "undo-host", "start",
+VERSIONED_ACTIONS = {"save", "save-rules", "import-hop", "region", "harden", "undo-host", "start",
                      "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test",
                      "observer-kit", "revoke-observer"}
 PROFILE_ACTIONS = {"kit", "guest", "audit", "probe"}
@@ -426,8 +426,12 @@ class Controller:
                 if self._check_id and self._check_until > self.clock():
                     self._denied.update(k for k,v in REGION_HOSTS.items() if detail == v)
         level = {"deny":"warning","error":"error","allow":"success"}.get(kind, "info")
+        stage = event.get("stage")
+        fields = {}
+        if kind in ("error", "deny") and stage in (*PROBE_STAGES, "connect", "request", "policy", "ech", "transfer"):
+            fields["stage"] = stage
         self.log(level, (label + " · " + detail) if detail else label,
-                 kind if kind in ("allow", "deny", "idle") else "system")
+                 kind if kind in ("allow", "deny", "error", "idle") else "system", **fields)
 
     def verify_country(self):
         try:
@@ -757,6 +761,27 @@ class Controller:
                 settings.atomic_write(self._hold_path, b'{"schema":1,"reason":"guest-check"}')
         return "来宾体检异常，已锁定。请核实网络和保护规则后复查。"
 
+    def _save_rules(self, cfg, payload):
+        # Never merge form fields, rescan an adapter prefix, rotate a pairing or
+        # rehydrate credentials from the masked browser state on a rules edit.
+        if set(payload) != {"revision", "allowedRuleIds", "customRules"} or not isinstance(payload["allowedRuleIds"], list):
+            raise ValueError("单独保存白名单时只接受完整的两张规则表和配置版本。")
+        ids = normalize_ids(payload)
+        cfg.update(allowedRuleIds=ids, customRules=normalize_custom(payload["customRules"]),
+                   claudeEch=settings.LEGACY_CLAUDE_RULES.issubset(ids))
+        self.lock_gateway("正在保存域名白名单，网关已锁定。")
+        settings.save(self.config_path, cfg, self.pairing)
+        with self.mutex:
+            self.config = cfg
+            self.revision = secrets.token_hex(16)
+            self.deadlines.clear()
+            self.last_check.clear()
+            for key in ("host", "upstream"):
+                self.verification[key] = check()
+            message = "已单独保存白名单，网关已锁定。请复核后再开启。"
+            self.log("info", message)
+            return dict(message=message, savedRevision=self.revision)
+
     def perform(self, action, payload):
         if action == "stop":
             self.lock_gateway("已手动断网，活动连接已关闭。")
@@ -788,6 +813,8 @@ class Controller:
                 message = self._bind(action, cfg, payload, epoch)
             elif action in ("create-profile", "select-profile"):
                 message = self._profile(action, cfg, payload)
+            elif action == "save-rules":
+                return self._save_rules(cfg, payload)
             elif action in ("save", "import-hop"):
                 if action == "import-hop":
                     payload = {**cfg, "secondHop": load_sakuracat_hop()}

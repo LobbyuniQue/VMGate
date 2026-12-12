@@ -110,6 +110,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply(200, {**self.server.ctrl.state(), "token":self.server.token})
         static = {"/":("index.html","text/html; charset=utf-8"), "/index.html":("index.html","text/html; charset=utf-8"),
                   "/traffic.js":("traffic.js","text/javascript; charset=utf-8"),
+                  "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
         if path.path not in static:
             return self.reply(404)
@@ -141,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject_post(403)
         action = self.path.removeprefix("/api/")
         if not self.path.startswith("/api/") or action not in {
-                "save","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit",
+                "save","save-rules","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit",
                 "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule"}:
             return self.reject_post(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
@@ -167,6 +168,9 @@ class Handler(BaseHTTPRequestHandler):
                     action, "VMGate-Guest.zip")
                 return self.reply(200, result, "application/zip",
                                   {"Content-Disposition":'attachment; filename="' + download + '"'})
+            if action == "save-rules":
+                return self.json_reply(200, dict(ok=True, message=result["message"],
+                                                 savedRevision=result["savedRevision"], state=self.server.ctrl.state()))
             self.json_reply(200, dict(ok=True, message=result, state=self.server.ctrl.state()))
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return

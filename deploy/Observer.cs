@@ -24,7 +24,11 @@ internal sealed class Observer
     private readonly int port;
     private readonly byte[] key;
     private volatile bool stopping;
-    private volatile string status = "正在连接网关";
+    private static readonly bool Chinese =
+        System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
+    private static string TextFor(string zh, string en) { return Chinese ? zh : en; }
+    private static readonly string Online = TextFor("已连接 · 正在识别应用", "Connected - reporting applications");
+    private volatile string status = TextFor("正在连接网关", "Connecting to gateway");
     private readonly ManualResetEvent quit = new ManualResetEvent(false);
     private volatile TcpClient current;
 
@@ -165,7 +169,7 @@ internal sealed class Observer
                         (seq == 0 && query != "-")) throw new InvalidDataException();
                     string reply = Lookup(query, ownPort);
                     writer.Write(Mac(nonce, "C", seq, reply) + " " + reply + "\n");
-                    status = "已连接 · 正在识别应用";
+                    status = Online;
                 }
             }
         }
@@ -178,8 +182,8 @@ internal sealed class Observer
             try { Connect(); }
             catch (Exception) { /* Reconnect to this exact IP and port only. */ }
             current = null;
-            if (status.StartsWith("已连接")) delay = 2;
-            status = "等待网关 · 请核对识别包";
+            if (status == Online) delay = 2;
+            status = TextFor("等待网关 · 请核对识别包", "Waiting for gateway - check pairing");
             if (quit.WaitOne(delay * 1000)) break;
             delay = Math.Min(15, delay + 3);
         }
@@ -193,12 +197,14 @@ internal sealed class Observer
             icon.Icon = SystemIcons.Information;
             var line = menu.Items.Add(status);
             line.Enabled = false;
-            menu.Items.Add("网关  " + gateway + ":" + port).Enabled = false;
-            menu.Items.Add("退出应用识别", null, delegate { Application.ExitThread(); });
+            menu.Items.Add(TextFor("网关  ", "Gateway  ") + gateway + ":" + port).Enabled = false;
+            menu.Items.Add(TextFor("退出应用识别", "Exit VMGate Observer"), null, delegate { Application.ExitThread(); });
             icon.ContextMenuStrip = menu;
             icon.Text = "VMGate · " + status;
             icon.Visible = true;
-            icon.ShowBalloonTip(3500, "VMGate · 应用识别", "仅识别连接此网关的应用。右击托盘图标可退出。", ToolTipIcon.Info);
+            icon.ShowBalloonTip(3500, TextFor("VMGate · 应用识别", "VMGate Observer"),
+                TextFor("仅识别连接此网关的应用。右击托盘图标可退出。",
+                        "Only apps using this gateway are identified. Right-click the tray icon to exit."), ToolTipIcon.Info);
             timer.Interval = 1000;
             timer.Tick += delegate { line.Text = status; icon.Text = "VMGate · " + status; };
             timer.Start();
@@ -223,14 +229,16 @@ internal sealed class Observer
         bool created;
         using (var unique = new Mutex(true, @"Local\VMGate.WindowsObserver.v1", out created)) {
             if (!created) {
-                MessageBox.Show("已有应用识别组件正在运行。请从托盘退出后再打开新版。", "VMGate");
+                MessageBox.Show(TextFor("已有应用识别组件正在运行。请从托盘退出后再打开新版。",
+                    "VMGate Observer is running. Exit it from the tray before starting a new version."), "VMGate");
                 return;
             }
             try {
                 var app = FromSettings(File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "observer.ini")));
                 app.Show();
             } catch (Exception) {
-                MessageBox.Show("无法载入识别配置。请重新解压完整的 Windows 应用识别包。", "VMGate");
+                MessageBox.Show(TextFor("无法载入识别配置。请重新解压完整的 Windows 应用识别包。",
+                    "Could not load the configuration. Extract the entire Windows Observer package."), "VMGate");
             }
         }
     }

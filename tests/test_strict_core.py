@@ -141,7 +141,12 @@ class StrictTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(engine._emit.call_args.kwargs["address"], ips[0])
                 else:
                     tunnel.assert_not_awaited()
-                    self.assertEqual(engine._emit.call_args.args[0], "deny")
+                    if not ips:  # empty A + AAAA is a resolver failure, still fail closed
+                        self.assertEqual(engine._emit.call_args.args[0], "error")
+                        self.assertEqual(engine._emit.call_args.kwargs["stage"], "dns")
+                        self.assertIn("没有可用公网地址",engine._emit.call_args.args[1])
+                    else:
+                        self.assertEqual(engine._emit.call_args.args[0], "deny")
 
     async def test_first_hop_cannot_resume_routing_if_fixed_socks_rejects(self):
         session = strict_session()

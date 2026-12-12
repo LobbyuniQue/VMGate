@@ -168,6 +168,10 @@ class ObserverActions(unittest.TestCase):
         status,head,body = req("/api/connections",headers)
         self.assertEqual((status,head["Cache-Control"],json.loads(body)["traffic"]),(200,"no-store",None))
         self.assertEqual(req("/api/check-rule",headers,{"domain":"example.org"})[0],403)
+        rules = dict(allowedRuleIds=["claude.ai"],customRules=[],revision=c.revision)
+        public = {"Content-Type":"application/json"}
+        self.assertEqual(req("/api/save-rules",public,rules)[0],403)
+        self.assertEqual(req("/api/save-rules",headers,rules)[0],403)
         headers.update({"X-VMGate-Token":server.token,"Content-Type":"application/json"})
         rev = c.revision
         self.assertEqual(json.loads(req("/api/check-rule",headers,{"domain":"EXAMPLE.ORG."})[2]),
@@ -179,6 +183,18 @@ class ObserverActions(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertIn("VMGate-Observer.zip",meta["Content-Disposition"])
         self.assertTrue(zipfile.is_zipfile(io.BytesIO(body)))
+        marker = c.state()["observerIssued"]
+        self.assertTrue(marker)
+        rules["revision"] = c.revision
+        self.assertEqual(req("/api/save-rules",headers,{**rules,"upstream":{}})[0],400)
+        status,meta,body = req("/api/save-rules",headers,rules)
+        self.assertEqual((status,meta["Cache-Control"]),(200,"no-store"))
+        saved = json.loads(body)
+        self.assertEqual(saved["savedRevision"],c.revision)
+        self.assertEqual(saved["state"]["config"]["allowedRuleIds"],["claude.ai"])
+        self.assertEqual(saved["state"]["observerIssued"],marker)
+        self.assertEqual(req("/api/save-rules",headers,rules)[0],409)
+        self.assertEqual(req("/api/probe",headers,{"revision":rules["revision"]})[0],409)
 
 
 class ObserverProtocol(unittest.IsolatedAsyncioTestCase):
@@ -240,6 +256,22 @@ class ObserverProtocol(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.12)
         self.assertEqual(new.data["app"],"new.exe")
         self.assertEqual(new.data["pid"],25)
+
+    async def test_revoke_releases_short_connection_without_waiting_for_the_grace_timer(self):
+        self.feed(0,b"-")
+        flow = self.mon.begin(45222,"example.hk",443)
+        await self.frame(1,b"45222")
+        with mock.patch("traffic.OWNER_GRACE",30):
+            waiter = asyncio.create_task(self.mon.identify_denial(flow))
+            await asyncio.sleep(0)
+            self.assertIsNotNone(flow.owner_ready)
+            self.mon.authorize(None)
+            self.feed(1,b"45222:17:b2xkLmV4ZQ==")
+            await asyncio.wait_for(waiter,1)
+            await asyncio.wait_for(self.task,1)
+        self.assertIsNone(flow.owner_ready)
+        self.assertIsNone(flow.data["pid"])
+        self.assertEqual(flow.data["attribution"],"offline")
 
     async def test_revoke_discards_pending_answer(self):
         flow = self.mon.begin(41111,"sample.org",443)

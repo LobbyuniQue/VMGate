@@ -9,7 +9,7 @@ const trafficPanel = (() => {
   const millis = n => !Number.isFinite(n) ? '—' : (n < 1 ? '<1' : Math.round(n)) + ' ms';
   const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB';
   let data = null, scope = 'all', paused = false, visible = false, loading = false;
-  let processKey = '';
+  let processKey = '', profile;
   let selected = null, context = '', generation = 0, received = '', failure = false;
   let sortBy = '', direction = -1;
   const entries = new Map();
@@ -40,6 +40,14 @@ const trafficPanel = (() => {
     generation++;
   }
   function sync() {
+    const current = state?.profiles?.current;
+    if (profile !== current) {
+      profile = current;
+      scope = 'all';
+      $('watch-query').value = '';
+      sortBy = '';
+      direction = -1;
+    }
     const shown = location.hash === '#monitor' && !document.hidden;
     const key = JSON.stringify([state?.profiles?.current, state?.revision, state?.status?.connectionSession, isOnline(), connected]);
     if (shown !== visible || key !== context) {
@@ -119,15 +127,28 @@ const trafficPanel = (() => {
       list.append(pair);
     }
     const note = row.reason || (row.ip ? '目标 IP 为上游隧道确认连接的地址。' : '尚无确认连接的目标 IP。');
-    const focus = target.contains(document.activeElement);
+    const focus = target.contains(document.activeElement) ? document.activeElement : null;
     target.replaceChildren(list,elem('p','watch-reason',note));
+    if (!row.app) {
+      const hint = row.attribution === 'pending' ? '正在向来宾查询应用。' :
+        row.attribution === 'offline' ? '连接开始时应用识别组件未连接。' :
+        '连接结束前未确认进程，已保留为空。';
+      target.append(elem('p','watch-attribution',hint));
+    }
+    if (row.state === 'error' || row.state === 'blocked') {
+      const inspect = elem('button','watch-diagnose','查看诊断');
+      inspect.type = 'button';
+      inspect.addEventListener('click',() => diagnosticsPanel.inspect(row));
+      target.append(inspect);
+      if (focus?.classList.contains('watch-diagnose')) inspect.focus({preventScroll:true});
+    }
     if (row.canSuggest) {
       const review = elem('button','text-link watch-review','在白名单中核对');
       review.type = 'button';
       review.disabled = hasConflict() || !ruleDataReady() || Boolean(pending);
       review.addEventListener('click',() => reviewHost(row.host));
       target.append(review);
-      if (focus) review.focus({preventScroll:true});
+      if (focus?.classList.contains('watch-review')) review.focus({preventScroll:true});
     }
   }
   function entry(row) {
@@ -164,7 +185,7 @@ const trafficPanel = (() => {
     item.main.classList.toggle('expanded',open);
     item.detail.hidden = !open;
     const set = (node,value) => { if (node.textContent !== value) node.textContent = value; };
-    set(item.app.firstElementChild, row.app || '未识别');
+    set(item.app.firstElementChild, row.app || (row.attribution === 'pending' ? '识别中' : '未识别'));
     item.app.classList.toggle('unknown',!row.app);
     set(item.app.lastElementChild,row.pid ? 'PID ' + row.pid : '源端口 ' + (row.sourcePort || '—'));
     set(item.destination.firstElementChild,row.host);

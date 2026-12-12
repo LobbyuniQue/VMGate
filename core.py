@@ -50,6 +50,10 @@ class Denied(ValueError):
     """A public diagnostic safe to expose in the activity log."""
 
 
+class PolicyDenied(Denied):
+    """A target or address explicitly excluded by the gateway policy."""
+
+
 class ECHRequired(Denied):
     """An exact-host exception could help. Other denials are never actionable."""
 
@@ -112,7 +116,7 @@ def _hostname(value, region_filter=False):
     try:
         return domain_policy.hostname(value, region_filter)
     except domain_policy.DomainPolicyError as exc:
-        raise Denied(str(exc)) from None
+        raise PolicyDenied(str(exc)) from None
 
 
 class Countries:
@@ -156,13 +160,13 @@ def _public_ip(value, countries):
     if (not addr.is_global or addr.is_multicast or addr.is_reserved
             or (addr.version == 6 and (addr not in NATIVE_V6 or any(addr in net for net in SPECIAL_V6)))
             or (addr.version == 4 and addr in ipaddress.ip_network("192.0.0.0/24"))):
-        raise Denied("内网、保留或转换地址不可达")
+        raise PolicyDenied("内网、保留或转换地址不可达")
     if countries is not None:
         cc = countries.lookup(addr)
         if cc in BLOCKED_COUNTRIES:
-            raise Denied("目标 IP 属于已封锁地区 " + cc)
+            raise PolicyDenied("目标 IP 属于已封锁地区 " + cc)
         if cc in UNKNOWN_COUNTRIES:
-            raise Denied("目标 IP 地区未知，拒绝出网")
+            raise PolicyDenied("目标 IP 地区未知，拒绝出网")
     return str(addr)
 
 
@@ -373,6 +377,7 @@ async def _tunnel(session, addr, port):
     second = cfg.second
     timer = session.probe_timings
     writer = None
+    stage = "firstHop"
     try:
         with timer.stage("firstHop") if timer else contextlib.nullcontext():
             # This is the only call that opens a network socket. Its peer is always the upstream.
@@ -384,6 +389,7 @@ async def _tunnel(session, addr, port):
             first_target = (second.address, second.port) if second else (addr, port)
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
         if second:
+            stage = "secondHop"
             with timer.stage("secondHop") if timer else contextlib.nullcontext():
                 if second.scheme == "https":
                     await _upgrade_tls(writer, second.address)
@@ -395,9 +401,12 @@ async def _tunnel(session, addr, port):
                 else:
                     await _connect_request(reader, writer, addr, port, second.auth, "第二跳")
         return reader, writer
-    except BaseException:
+    except BaseException as exc:
         if writer is not None:
             session.drop(writer)
+        # Keep the original exception identity for the concurrent probe timer.
+        if isinstance(exc, (Exception, asyncio.CancelledError)):
+            exc.gateway_stage = stage
         raise
 
 
@@ -923,6 +932,24 @@ async def _secure_hello(reader, session, host, addr):
     return encoded, rule if has_ech else None
 
 
+def _failure(exc, phase):
+    """Use the operation and exception type, never a substring in a translated message."""
+    if isinstance(exc, ECHRequired):
+        return "blocked", "ech"
+    if isinstance(exc, PolicyDenied):
+        return "blocked", "policy"
+    hop = getattr(exc, "gateway_stage", None)
+    # asyncio.wait_for wraps the cancelled operation in TimeoutError. Only
+    # reuse the exact interrupted hop, never guess from a previous operation.
+    if not hop and isinstance(exc, TimeoutError) and isinstance(exc.__cause__, asyncio.CancelledError):
+        hop = getattr(exc.__cause__, "gateway_stage", None)
+    if hop in ("firstHop", "secondHop"):
+        return "error", hop
+    if phase == "request" and isinstance(exc, Denied):
+        return "blocked", "request"
+    return "error", phase
+
+
 def _message(exc):
     if isinstance(exc, Denied):
         return str(exc)
@@ -1149,6 +1176,7 @@ class Engine:
         host = None
         committed = False
         flow, outcome, reason, suggest = None, "closed", "", False
+        phase, failed_stage = "request", None
         try:
             head, headers = await asyncio.wait_for(_headers(reader), 8)
             if head == HELLO:
@@ -1175,7 +1203,7 @@ class Engine:
                 except ValueError:
                     pass
                 else:
-                    raise Denied("严格地区策略要求使用域名，已阻断 IP 字面量请求")
+                    raise PolicyDenied("严格地区策略要求使用域名，已阻断 IP 字面量请求")
 
             async def client_hello(address):
                 nonlocal committed
@@ -1186,25 +1214,29 @@ class Engine:
                 return await _secure_hello(reader, session, host, address)
 
             async def connect():
-                nonlocal upstream
+                nonlocal upstream, phase
                 rule = None
                 initial = request
                 if method == "CONNECT" and session.config.regional:
                     initial, rule = await client_hello(None)
+                phase = "dns"
                 addresses = await _resolve(session, host)
                 if rule and rule.ip_policy == "anthropic":
                     for address in addresses:
                         ip = ipaddress.ip_address(address)
                         if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
-                            raise Denied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
+                            raise PolicyDenied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
                 addr = addresses[0]
                 # The measured interval includes both proxy handshakes, not DNS,
                 # client think time or the destination's TLS response.
+                phase = "connect"
                 start = session.traffic.clock()
                 remote, upstream = await _tunnel(session, addr, port)
                 flow.connected(addr, elapsed(start, session.traffic.clock()), rule.id if rule else None)
                 if method == "CONNECT" and not session.config.regional:
+                    phase = "request"
                     initial, _ = await client_hello(addr)
+                phase = "transfer"
                 upstream.write(initial)
                 await upstream.drain()
                 flow.transferring(len(initial))
@@ -1232,17 +1264,19 @@ class Engine:
             reason = "会话已停止"
             raise
         except Exception as exc:
-            outcome = "blocked" if isinstance(exc, Denied) else "error"
+            outcome, failed_stage = _failure(exc, phase)
             suggest = isinstance(exc, ECHRequired)
             reason = _message(exc)
-            self._emit("deny", reason, host=host)
+            self._emit("deny" if outcome == "blocked" else "error", reason, host=host, stage=failed_stage)
+            if flow is not None and outcome == "blocked" and not session.closed and not reader.at_eof():
+                await session.traffic.identify_denial(flow)
             if not committed and not session.closed:
                 with contextlib.suppress(OSError, RuntimeError, asyncio.TimeoutError):
                     writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     await asyncio.wait_for(writer.drain(), 1)
         finally:
             if flow is not None:
-                session.traffic.finish(flow, outcome, reason, suggest)
+                session.traffic.finish(flow, outcome, reason, suggest, failed_stage)
             if upstream:
                 session.drop(upstream)
             # Gracefully flush already-authorized buffered response bytes. Emergency stop

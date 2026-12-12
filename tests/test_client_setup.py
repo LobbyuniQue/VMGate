@@ -45,7 +45,8 @@ class ClientSetupTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     task.result()
                     engine._emit.assert_called_once()
-                    self.assertEqual(engine._emit.call_args.args[0], "deny")
+                    self.assertEqual(engine._emit.call_args.args[0], "error")
+                    self.assertEqual(engine._emit.call_args.kwargs["stage"], "request" if ack else "transfer")
                     self.assertIn("超时", engine._emit.call_args.args[1])
                 if ack and regional:
                     tunnel.assert_not_awaited()
