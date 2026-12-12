@@ -15,10 +15,10 @@ import time
 import settings
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
-from claude_rules import catalog
+from claude_rules import catalog, MAX_CUSTOM_RULES
 from strict_upstream import load_sakuracat_hop
 from core import Engine
-from deploy import identity, kit
+from deploy import identity, kit, observer
 from deploy.history import DeploymentHistory
 
 
@@ -30,7 +30,8 @@ RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
 VERSIONED_ACTIONS = {"save", "import-hop", "region", "harden", "undo-host", "start",
-                     "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test"}
+                     "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test",
+                     "observer-kit", "revoke-observer"}
 PROFILE_ACTIONS = {"kit", "guest", "audit", "probe"}
 
 
@@ -451,10 +452,35 @@ class Controller:
         except Exception as exc:
             self.log("warning", "网卡枚举失败：" + str(exc)[:160])
 
+    def connections(self):
+        with self.mutex:
+            view = self.engine.connections() if self._admit() else None
+            return dict(revision=self.revision, online=bool(view), traffic=view)
+
+    def _observer_action(self, action, cfg):
+        path = self.directory / observer.FILE
+        if action == "observer-kit":
+            if not self.verification["guest"]["ok"] or self._hold_path.exists() or self._receipt_review_path.exists():
+                raise ValueError("请先完成来宾保护并核对当前档案的部署回执。")
+            data, key, marker = observer.issue(cfg, self.pairing)
+            settings.atomic_write(path, marker)
+        else:
+            path.unlink(missing_ok=True)
+            key = None
+        # Never wait for the relay loop while holding the controller mutex.
+        self.engine.set_observer_key(key)
+        with self.mutex:
+            self.revision = secrets.token_hex(16)
+        if key:
+            self.log("info", "已生成应用识别包，之前的识别包已失效。")
+            return data
+        return "已撤销应用识别，代理策略保持不变。"
+
     def state(self):
         with self.mutex:
             eng = self.engine.status()
             return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), interfaces=self.interfaces,
+                                 customLimit=MAX_CUSTOM_RULES, observerIssued=bool(observer.load(self.directory, self.pairing)),
                                  profiles=self.profiles.info(), identity=self._vm_info(), metrics=self.metrics.snapshot(),
                                  checkup=self._check_state(), guestTest=self.guest_test,
                                  diagnosticHold=self._hold_path.exists(), receiptReview=self._receipt_review_path.exists(),
@@ -626,6 +652,8 @@ class Controller:
             with self.mutex:
                 if self.epoch != epoch:
                     raise ValueError("启动已取消。")
+            if hasattr(self.engine, "set_observer_key"):
+                self.engine.set_observer_key(observer.load(self.directory, self.pairing))
             result = self.engine.start(cfg) or {}
         except Exception as exc:
             self._failed_check("upstream", exc, epoch)
@@ -750,6 +778,10 @@ class Controller:
                 raise ValueError(self.profiles.error or self.profile_error)
             if action in ("checkup","check-kit","guest-test"):
                 message = self._diagnose(action, cfg, payload, epoch)
+                if isinstance(message, bytes):
+                    return message
+            elif action in ("observer-kit", "revoke-observer"):
+                message = self._observer_action(action, cfg)
                 if isinstance(message, bytes):
                     return message
             elif action in ("identify", "bind"):

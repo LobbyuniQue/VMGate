@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from controller import Controller, ROOT, RevisionConflict
+from claude_rules import custom_domain
 from settings import atomic_write, local_directory
 
 
@@ -103,9 +104,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(303, headers={"Location":"/", "Set-Cookie":cookie})
         if not self.authenticated():
             return self.reply(403, "请通过本机 VMGate 启动器打开控制台。".encode(), "text/plain; charset=utf-8")
+        if path.path == "/api/connections":
+            return self.json_reply(200, self.server.ctrl.connections())
         if path.path == "/api/state":
             return self.json_reply(200, {**self.server.ctrl.state(), "token":self.server.token})
         static = {"/":("index.html","text/html; charset=utf-8"), "/index.html":("index.html","text/html; charset=utf-8"),
+                  "/traffic.js":("traffic.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
         if path.path not in static:
             return self.reply(404)
@@ -115,25 +119,43 @@ class Handler(BaseHTTPRequestHandler):
         except FileNotFoundError:
             self.reply(404)
 
+    def reject_post(self, status):
+        # HTTP/1.0 closes after this response. On Windows, closing a socket with
+        # an unread POST body can reset it before the browser sees the 403.
+        # Discard one small, bounded read only. Never parse rejected input.
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) == 1 and not self.headers.get("Transfer-Encoding"):
+            size = lengths[0]
+            if len(size) <= 5 and size.isascii() and size.isdigit() and 0 < int(size) <= 32768:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(.1)
+                    self.rfile.read1(int(size))
+                self.connection.settimeout(8)
+        return self.reply(status)
+
     def do_POST(self):
         supplied = self.headers.get("X-VMGate-Token", "")
         if not (self.trusted_host() and self.authenticated() and supplied.isascii()
                 and secrets.compare_digest(supplied, self.server.token)):
-            return self.reply(403)
+            return self.reject_post(403)
         action = self.path.removeprefix("/api/")
         if not self.path.startswith("/api/") or action not in {
                 "save","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","refresh","quit",
-                "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test"}:
-            return self.reply(404)
+                "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule"}:
+            return self.reject_post(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
-            return self.reply(415)
+            return self.reject_post(415)
         try:
             lengths = self.headers.get_all("Content-Length") or []
             if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or int(lengths[0]) > 32768:
-                return self.reply(413)
+                return self.reject_post(413)
             payload = json.loads(self.rfile.read(int(lengths[0])))
             if not isinstance(payload, dict):
                 raise ValueError("需要 JSON 对象。")
+            if action == "check-rule":
+                domain = custom_domain(payload.get("domain"))
+                return self.json_reply(200, {"domain":domain})
             if action == "quit":
                 self.server.ctrl.lock_gateway()
                 self.json_reply(200, {"ok":True, "message":"网关已断网，程序已退出。"})
@@ -141,7 +163,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             result = self.server.ctrl.perform(action, payload)
             if isinstance(result, bytes):
-                download = "VMGate-Check.zip" if action == "check-kit" else "VMGate-Guest.zip"
+                download = {"check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip"}.get(
+                    action, "VMGate-Guest.zip")
                 return self.reply(200, result, "application/zip",
                                   {"Content-Disposition":'attachment; filename="' + download + '"'})
             self.json_reply(200, dict(ok=True, message=result, state=self.server.ctrl.state()))

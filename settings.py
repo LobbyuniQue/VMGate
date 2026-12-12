@@ -12,13 +12,13 @@ import secrets
 import subprocess
 import tempfile
 
-from claude_rules import normalize_ids
+from claude_rules import normalize_ids, normalize_custom
 
 LEGACY_CLAUDE_RULES = frozenset(normalize_ids({"claudeEch": True}))
 DEFAULT = {
     "interfaceAlias": "VMware Network Adapter VMnet1", "listenIp": "192.168.163.1",
     "listenPort": 18443, "guestIp": "192.168.163.20", "prefixLength": 24, "blockRegions": True,
-    "allowedRuleIds": [], "claudeEch": False, "secondHop": None,
+    "allowedRuleIds": [], "customRules": [], "claudeEch": False, "secondHop": None,
     "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 12450,
                  "username": "", "password": ""},
 }
@@ -134,6 +134,7 @@ def validate(value, previous=None, *, second_hop=False):
     if type(value.get("blockRegions")) is not bool:
         raise ValueError("请选择地区封锁状态。")
     allowed_rule_ids = selected_rule_ids(value, previous)
+    custom = normalize_custom(value.get("customRules", (previous or {}).get("customRules", [])))
     up = value["upstream"]
     scheme = up.get("scheme")
     if scheme not in (("http", "https", "socks5") if second_hop else ("http", "https")):
@@ -196,7 +197,7 @@ def validate(value, previous=None, *, second_hop=False):
         if second["host"] == upstream["host"] and second["port"] == upstream["port"]:
             raise ValueError("两跳不能指向同一代理端口。")
     return dict(interfaceAlias=alias, listenIp=listen, listenPort=lport, guestIp=guest, prefixLength=prefix,
-                blockRegions=value["blockRegions"], allowedRuleIds=allowed_rule_ids,
+                blockRegions=value["blockRegions"], allowedRuleIds=allowed_rule_ids, customRules=custom,
                 claudeEch=LEGACY_CLAUDE_RULES.issubset(allowed_rule_ids), upstream=upstream, secondHop=second)
 
 

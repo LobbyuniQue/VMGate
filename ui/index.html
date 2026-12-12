@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light">
   <title>VMGate · 虚拟机网关</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/traffic.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -15,16 +16,18 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>VMGate</strong><small>虚拟机网关</small></div></div>
       <nav aria-label="主导航">
         <a href="#overview" data-page="overview" aria-current="page"><span data-icon="grid"></span><span>网关总览</span></a>
-        <a href="#profiles" data-page="profiles"><span data-icon="monitor"></span><span>虚拟机档案</span></a>
+        <a href="#monitor" data-page="monitor"><span data-icon="radio"></span><span>实时通信</span></a>
+        <a href="#activity" data-page="activity"><span data-icon="history"></span><span>运行记录</span></a>
+        <a href="#profiles" data-page="profiles" class="nav-break"><span data-icon="monitor"></span><span>虚拟机档案</span></a>
         <a href="#route" data-page="route"><span data-icon="route"></span><span>出网链路</span></a>
+        <a href="#domain-rules" data-page="domain-rules"><span data-icon="shield"></span><span>域名白名单</span></a>
         <a href="#deploy" data-page="deploy"><span data-icon="package"></span><span>部署与检查</span></a>
         <a href="#health" data-page="health"><span data-icon="pulse"></span><span>安全体检</span></a>
-        <a href="#activity" data-page="activity"><span data-icon="history"></span><span>运行记录</span></a>
       </nav>
       <div class="side-bottom"><span class="side-system" data-icon="server"></span><div><strong>本地控制台</strong><small>宿主机管理</small></div><button id="quit" class="exit-button" type="button" disabled aria-label="锁定网关并退出程序" title="锁定网关并退出程序"><span data-icon="exit"></span></button></div>
     </aside>
     <div class="content-wrap">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate 1.2 候选版 2">v1.2-rc.2</small></div><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></header>
+      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate 1.2 候选版 3">v1.2-rc.3</small></div><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></header>
       <main id="main" tabindex="-1">
         <div id="notice" role="status" aria-live="polite" hidden></div>
         <div id="lock-alert" role="alert" hidden>
@@ -45,7 +48,7 @@
               <div class="flow-node"><div class="flow-icon"><span data-icon="globe"></span></div><strong id="flow-up-name">上游出口</strong><code id="flow-upstream">—</code></div>
               <div id="hop-wire" class="wire" hidden><span id="flow-hop-protocol">第二跳</span><i></i></div><div id="hop-node" class="flow-node" hidden><div class="flow-icon"><span data-icon="globe"></span></div><strong>第二跳出口</strong><code id="flow-hop">—</code></div>
             </div>
-            <div class="topo-foot"><span><i data-icon="lock"></i>网关锁定时关闭来宾代理连接</span><div class="topo-actions"><a href="#domain-rules">域名放行表</a><a href="#route">配置链路 <i data-icon="arrow-right"></i></a></div></div>
+            <div class="topo-foot"><span><i data-icon="lock"></i>网关锁定时关闭来宾代理连接</span><div class="topo-actions"><a href="#monitor">实时通信</a><a href="#domain-rules">白名单</a><a href="#route">配置链路 <i data-icon="arrow-right"></i></a></div></div>
           </article>
           <div class="dashboard-grid">
             <article class="card policy-card"><div class="card-heading"><span class="card-icon mint" data-icon="shield"></span><h2>地区封锁</h2></div><div class="switch-row"><div><h3>阻断中国大陆、香港、澳门</h3><p>拦截地区域名，以及任一解析地址归属受限或未知的目标。</p></div><button id="region-toggle" class="toggle" type="button" role="switch" aria-label="阻断中国大陆、香港、澳门" aria-checked="false" disabled><i></i></button></div><div class="policy-bottom"><span class="region-codes"><span>CN</span><span>HK</span><span>MO</span></span><small id="database-status">正在读取地区库</small></div><p id="exit-check-summary" class="gate-note">尚无出口验证结果。</p><details class="policy-details"><summary>规则与数据来源</summary><p>严格模式要求本地 SakuraCat 配合固定境外第二跳。启用前及运行中会验证实际出口。地区不符合要求或复核失败时，网关会锁定。</p><p>域名按内置规则表匹配，全球 CDN 的目标地址按地区库判定。</p><p><a href="https://github.com/v2fly/domain-list-community" target="_blank" rel="noopener noreferrer">v2fly 域名数据</a> · <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a></p></details></article>
@@ -112,7 +115,7 @@
           <p class="lab-note">来宾报告由 Windows 检查包生成，只反映运行时的观察。IPv4、IPv6 和 DNS 检查核对路由与防火墙策略，不会向外部 DNS 发送直连请求。报告无法替代部署回执。</p>
         </section>
         <section class="page" id="route" aria-labelledby="route-title" hidden>
-          <header class="page-head"><div><h1 id="route-title">出网链路</h1><p>指定允许接入的来宾、宿主机入口和上游代理。</p><a class="text-link rule-shortcut" href="#domain-rules">域名放行表 <span data-icon="arrow-right"></span></a></div><button class="button primary" type="submit" form="config-form" id="save" disabled><span data-icon="save"></span>保存并锁定</button></header>
+          <header class="page-head"><div><h1 id="route-title">出网链路</h1><p id="route-copy">指定允许接入的来宾、宿主机入口和上游代理。</p><a class="text-link rule-shortcut" id="route-shortcut" href="#domain-rules"><span>域名白名单</span> <span data-icon="arrow-right"></span></a></div><button class="button primary" type="submit" form="config-form" id="save" disabled><span data-icon="save"></span>保存并锁定</button></header>
           <aside id="config-conflict" class="conflict" aria-labelledby="conflict-title" hidden>
             <div role="status" aria-live="polite">
               <h2 id="conflict-title">配置已在其他页面更新</h2>
@@ -143,12 +146,28 @@
             </article>
             <article class="card rules-card" id="domain-rules" aria-labelledby="rules-title" tabindex="-1">
               <div class="card-heading"><span class="card-icon mint" data-icon="shield"></span><h2 id="rules-title">域名放行表</h2><span class="rule-count" id="rule-count" aria-live="polite"></span></div>
-              <p class="rules-description">开启地区封锁后，勾选的目标可以使用加密客户端问候（ECH）。网关仍检查可见主机名和目标 IP，ECH 内层域名不可见。</p>
+              <p class="rules-description">勾选后允许相应域名在 443 端口使用加密握手（ECH）。地区封锁开启时仍检查外层域名、目标 IP 和出口。ECH 内层域名不可见。</p>
+              <div class="new-rule">
+                <label for="custom-domain">添加精确域名</label>
+                <div><input type="text" id="custom-domain" spellcheck="false" autocomplete="off" maxlength="255" placeholder="例如 api.example.com" aria-describedby="custom-hint"><button type="button" id="add-domain" class="button primary small" disabled><span data-icon="plus"></span>加入草稿</button></div>
+                <small id="custom-hint" role="status">只填写域名，不含协议、端口、路径和通配符。</small>
+              </div>
+              <div class="watch-toolbar rules-tools">
+                <div id="rule-filter" class="segments" role="group" aria-label="筛选白名单">
+                  <button type="button" data-scope="all" aria-pressed="true">全部</button>
+                  <button type="button" data-scope="custom" aria-pressed="false">自定义</button>
+                  <button type="button" data-scope="builtin" aria-pressed="false">内置</button>
+                  <button type="button" data-scope="enabled" aria-pressed="false">已勾选</button>
+                </div>
+                <label class="filter-search"><span data-icon="search"></span><input type="search" id="rule-query" aria-label="搜索域名或用途" placeholder="搜索域名或用途" spellcheck="false"></label>
+              </div>
               <p class="rules-status" id="rules-status" role="status">正在读取规则。</p>
               <table class="rules-table" id="rules-table" aria-labelledby="rules-title" hidden>
-                <thead><tr><th scope="col">放行域名</th><th scope="col">端口</th><th scope="col">用途</th><th scope="col">IP 检查</th></tr></thead>
+                <thead><tr><th scope="col">放行域名</th><th scope="col">端口</th><th scope="col">用途</th><th scope="col">IP 检查</th><th scope="col">操作</th></tr></thead>
+                <tbody id="custom-rows"></tbody>
                 <tbody id="rule-rows"></tbody>
               </table>
+              <p id="rule-empty" hidden>没有符合筛选条件的域名。</p>
             </article>
             <div class="form-footer"><span id="form-message" aria-live="polite">保存后需要重新检查链路。</span><div class="form-actions"><button type="button" id="undo" class="button secondary small" disabled>撤销未保存编辑</button><button type="submit" id="save-bottom" class="button primary small" disabled>保存并锁定</button></div></div>
           </form>
@@ -169,6 +188,51 @@
           </div>
           <a href="#profiles" class="lab-feedback binding-reminder" id="binding-reminder" hidden>先绑定运行中的 VMware 来宾 <span data-icon="arrow-right"></span></a>
           <div class="deploy-footer"><div><strong id="deploy-progress">正在读取检查结果</strong><p id="deploy-progress-note">完成各项检查后可以启用网关。</p></div><button id="deploy-power" class="button primary" type="button" disabled><span data-icon="power"></span><span>启用网关</span></button></div>
+        </section>
+        <section class="page" id="monitor" aria-labelledby="monitor-title" hidden>
+          <header class="page-head watch-heading">
+            <div><h1 id="monitor-title">实时通信</h1><p id="watch-scope">查看当前来宾经过网关的连接。</p></div>
+            <div class="watch-actions"><button id="pause-watch" type="button" class="button secondary" disabled><span data-icon="pause"></span>暂停刷新</button>
+              <button id="watch-lock" type="button" class="button danger" disabled><span data-icon="power"></span>立即锁定</button></div>
+          </header>
+          <div class="watch-summary" aria-label="本次网关会话">
+            <div><span>当前连接</span><strong id="watch-open">—</strong></div>
+            <div><span>建连中位数</span><strong id="watch-ms">—</strong></div>
+            <div><span>近期阻断</span><strong id="watch-blocked">—</strong></div>
+            <div class="watch-rate"><span>新连接 · 近 60 秒</span><div id="watch-chart" role="img" aria-label="暂无连接数据"></div></div>
+          </div>
+          <details id="observer-guide" class="observer-guide">
+            <summary><span data-icon="monitor"></span><strong>应用识别</strong><span id="observer-state">待读取</span><span class="observer-link">设置与下载</span></summary>
+            <div class="observer-instructions">
+              <div><p>在已配对的 Windows 来宾解压识别包，双击 <code>Start-Observer.cmd</code>，托盘图标会显示连接状态。退出组件后新连接将显示“未识别”。</p>
+              <p>组件仅回答当前来宾到此网关的 TCP 端口、进程名和 PID。无需管理员权限，不修改网络设置。通信经认证，内容未加密，请仅在受信任的隔离网络内使用并妥善保管识别包。</p>
+              <p id="observer-hint" role="status"></p></div>
+              <div class="observer-buttons"><button class="button primary small" id="get-observer" type="button" disabled><span data-icon="download"></span><span>下载识别包</span></button>
+                <button class="button secondary small" id="revoke-observer" type="button" hidden>撤销识别包</button></div>
+            </div>
+          </details>
+          <section class="watch-surface" aria-label="代理连接">
+            <div class="watch-toolbar">
+              <div class="segments" id="watch-filter" role="group" aria-label="按连接状态筛选">
+                <button type="button" data-scope="all" aria-pressed="true">全部</button>
+                <button type="button" data-scope="live" aria-pressed="false">活动</button>
+                <button type="button" data-scope="blocked" aria-pressed="false">阻断</button>
+                <button type="button" data-scope="closed" aria-pressed="false">结束</button>
+                <button type="button" data-scope="error" aria-pressed="false">异常</button>
+              </div>
+              <label class="watch-app-filter"><span class="sr-only">按应用筛选</span><select id="watch-process"><option value="">全部应用</option></select></label>
+              <label class="filter-search"><span data-icon="search"></span><input type="search" id="watch-query" autocomplete="off" spellcheck="false" aria-label="搜索应用、PID、域名或 IP" placeholder="应用、PID、域名或 IP"></label>
+            </div>
+            <div id="watch-summary-line"><span id="watch-status" role="status">正在读取网关状态</span><span id="watch-total"></span></div>
+            <table id="watch-table" aria-label="连接列表" hidden>
+              <thead><tr><th scope="col">应用 / PID</th><th scope="col">目标域名 / IP</th>
+                <th scope="col" class="watch-time" aria-sort="none"><button type="button" id="sort-ms">建连耗时 <span>↕</span></button></th>
+                <th scope="col">状态</th><th scope="col" aria-sort="none"><button type="button" id="sort-start">开始时间 <span>↕</span></button></th><th scope="col"><span class="sr-only">详情</span></th></tr></thead>
+              <tbody id="watch-rows"></tbody>
+            </table>
+            <div class="watch-empty" id="watch-empty"><span data-icon="pulse"></span><strong id="empty-title">正在读取会话</strong><p id="empty-body"></p><a href="#deploy" id="empty-deploy" class="text-link" hidden>前往部署与检查 <span data-icon="arrow-right"></span></a></div>
+          </section>
+          <p class="watch-note">建连耗时从网关开始连接上游算起，到代理链确认目标隧道为止，不含域名解析和网站响应。展开连接可看“首包等待”，即首批数据发出后等待读到上游响应的时间，HTTPS 包含 TLS 握手响应。统计基于当前会话的活动连接及近 5 分钟内最多 200 条已结束记录。短连接可能来不及识别进程。锁网后清空本页。</p>
         </section>
         <section class="page" id="activity" aria-labelledby="activity-title" hidden>
           <header class="page-head"><div><h1 id="activity-title">运行记录</h1><p>查看本地网关的配置、连接与阻断事件。</p></div></header>

@@ -8,6 +8,7 @@
 !/app.py
 !/controller.py
 !/core.py
+!/traffic.py
 !/claude_rules.py
 !/domain_policy.py
 !/settings.py
@@ -25,6 +26,8 @@
 !/deploy/*.sh
 !/deploy/*.ps1
 !/deploy/Windows-Setup.cmd
+!/deploy/Observer.cs
+!/deploy/Start-Observer.cmd
 !/deploy/README.txt
 !/ui/
 /ui/*

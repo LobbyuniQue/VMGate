@@ -73,7 +73,12 @@ def endurance(seconds, output=None):
                         if elapsed >= report + 60 or elapsed >= seconds:
                             state = gate.state()
                             assert state["status"]["active"] == 1 and state["status"]["online"]
-                            record(dict(elapsed=round(elapsed, 2), packets=i, online=True,
+                            rows = gate.connections()["traffic"]["rows"]
+                            assert len(rows) == 1 and rows[0]["state"] == "active"
+                            assert rows[0]["app"] is None and rows[0]["ip"] == "8.8.8.8"
+                            assert rows[0]["firstByteMs"] is not None and rows[0]["connectMs"] is not None
+                            assert rows[0]["downloaded"] >= (i-1)*4
+                            record(dict(elapsed=round(elapsed, 2), packets=i, online=True, measured=rows[0]["downloaded"],
                                         checks=state["metrics"]["passed"]))
                             report = elapsed
                         if elapsed >= seconds:
@@ -82,6 +87,7 @@ def endurance(seconds, output=None):
                     with contextlib.suppress(ConnectionAbortedError, ConnectionResetError):
                         assert not client.recv(1)
                     assert not gate.state()["status"]["running"]
+                    assert gate.connections()["traffic"] is None
                     record(dict(elapsed=round(elapsed, 2), packets=i, online=False, stopVerified=True))
         finally:
             finish.set()

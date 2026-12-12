@@ -34,9 +34,19 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
-            for path in ["/","/style.css","/app.js"]:
+            for path in ["/","/style.css","/app.js","/traffic.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
+            assert len(state["ruleCatalog"])==10 and state["config"]["customRules"]==[]
+            assert not state["observerIssued"]
+            assert req("GET","/api/connections")[0]==403
+            status, _, closed = req("GET","/api/connections",credentials)
+            assert status == 200 and json.loads(closed)["traffic"] is None
+            status, _, valid = req("POST","/api/check-rule",credentials,b'{"domain":"App.Example.COM."}')
+            assert status == 200 and json.loads(valid)["domain"]=="app.example.com"
+            assert req("POST","/api/check-rule",credentials,b'{"domain":"claude.ai"}')[0]==400
+            assert req("POST","/api/observer-kit",credentials,json.dumps({"revision":state["revision"]}).encode())[0]==400
+            print("Packaged whitelist, locked traffic and guest pairing checks OK.")
             status, _, data = req("POST","/api/kit", credentials, b"{}")
             if status == 400:
                 assert not json.loads(data)["state"]["verification"]["host"]["ok"]

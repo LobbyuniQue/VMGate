@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 import claude_rules
 import domain_policy
 import strict_upstream
+from traffic import Traffic, HELLO, elapsed
 
 
 HEADER_LIMIT = 24 * 1024
@@ -36,12 +37,6 @@ RESOLVER_NAME = "cloudflare-dns.com"
 TRACE_NAME = "one.one.one.one"
 BLOCKED_COUNTRIES = {"CN", "HK", "MO"}
 UNKNOWN_COUNTRIES = {"ZZ", "XX", "EU", "AP", "UN"}
-BLOCKED_TLDS = {"cn", "hk", "mo"} | {
-    name.encode("idna").decode("ascii") for name in ("中国", "中國", "香港", "澳门", "澳門")
-}
-RESERVED_TLDS = {"arpa", "local", "localhost", "localdomain", "lan", "home", "corp",
-                 "internal", "test", "example", "invalid", "onion", "alt"}
-LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 METHODS = {"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"}
 SPECIAL_V6 = tuple(ipaddress.ip_network(net) for net in ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"))
@@ -53,6 +48,10 @@ ANTHROPIC_INGRESS = tuple(ipaddress.ip_network(prefix) for prefix in (
 
 class Denied(ValueError):
     """A public diagnostic safe to expose in the activity log."""
+
+
+class ECHRequired(Denied):
+    """An exact-host exception could help. Other denials are never actionable."""
 
 
 class ProbeError(Denied):
@@ -110,29 +109,10 @@ def _port(value):
 
 
 def _hostname(value, region_filter=False):
-    if not isinstance(value, str) or not value or len(value) > 255 or "%" in value:
-        raise Denied("目标主机名无效")
     try:
-        return str(ipaddress.ip_address(value))
-    except ValueError:
-        pass
-    try:
-        name = value.encode("idna").decode("ascii").lower().removesuffix(".")
-    except UnicodeError:
-        raise Denied("目标域名无效") from None
-    labels = name.split(".")
-    if (len(name) > 253 or len(labels) < 2 or not all(LABEL.fullmatch(label) for label in labels)
-            or not re.search(r"[a-z]", labels[-1]) or re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)", labels[-1])
-            or labels[-1] in RESERVED_TLDS):
-        raise Denied("仅允许有效公网域名")
-    if region_filter and labels[-1] in BLOCKED_TLDS:
-        raise Denied("目标域名属于已封锁地区 CN/HK/MO")
-    if region_filter:
-        try:
-            domain_policy.check_domain(name)
-        except domain_policy.DomainPolicyError as exc:
-            raise Denied(str(exc)) from None
-    return name
+        return domain_policy.hostname(value, region_filter)
+    except domain_policy.DomainPolicyError as exc:
+        raise Denied(str(exc)) from None
 
 
 class Countries:
@@ -227,6 +207,7 @@ class Config:
     regional: bool = False
     second: Hop | None = None
     allowed_rule_ids: frozenset[str] = frozenset()
+    custom_domains: frozenset[str] = frozenset()
 
     @classmethod
     def read(cls, value):
@@ -246,6 +227,8 @@ class Config:
                 raise Denied("请选择明确的上游类型和地区策略")
             try:
                 allowed_rule_ids = frozenset(claude_rules.normalize_ids(value))
+                custom = claude_rules.normalize_custom(value.get("customRules", []))
+                enabled = frozenset(item["domain"] for item in custom if item["enabled"])
             except ValueError as exc:
                 raise Denied(str(exc)) from None
             port, up_port = _port(value["listenPort"]), _port(up["port"])
@@ -255,7 +238,7 @@ class Config:
             if second and second.address == host and second.port == up_port:
                 raise Denied("第一跳和第二跳不能是同一个代理")
             return cls(str(listen), port, str(guest), scheme, host, up_port, auth, regional,
-                       second, allowed_rule_ids)
+                       second, allowed_rule_ids, enabled)
         except Denied:
             raise
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -313,6 +296,8 @@ class Session:
         self.server = None
         self.closed = False
         self.active = 0
+        self.observers = 0
+        self.traffic = Traffic()
 
     def keep(self, writer):
         if self.closed:
@@ -334,6 +319,7 @@ class Session:
         for query in self.pending_dns.values():
             query.task.cancel()
         self.pending_dns.clear()
+        self.traffic.clear()
         for task in tuple(self.tasks):
             task.cancel()
 
@@ -773,7 +759,7 @@ class _TunnelActivity:
     writing: int = 0
 
 
-async def _copy(reader, writer, byte_count=None, *, activity=None):
+async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, direction="downloaded"):
     remaining = byte_count
     while remaining is None or remaining:
         size = 32768 if remaining is None else min(32768, remaining)
@@ -786,10 +772,14 @@ async def _copy(reader, writer, byte_count=None, *, activity=None):
             if remaining:
                 raise Denied("请求正文不完整")
             return
+        if flow is not None and direction == "downloaded" and flow.data["firstByteMs"] is None:
+            flow.first_byte()
         writer.write(chunk)
         if activity is not None:
             activity.writing += 1
         await asyncio.wait_for(writer.drain(), IDLE_TIMEOUT)
+        if flow is not None:
+            flow.count(direction, len(chunk))
         if activity is not None:
             activity.last = asyncio.get_running_loop().time()
             activity.writing -= 1
@@ -797,11 +787,11 @@ async def _copy(reader, writer, byte_count=None, *, activity=None):
             remaining -= len(chunk)
 
 
-async def _relay(client_in, client_out, remote_in, remote_out):
+async def _relay(client_in, client_out, remote_in, remote_out, flow=None):
     loop = asyncio.get_running_loop()
     activity = _TunnelActivity(loop.time())
-    upload = asyncio.create_task(_copy(client_in, remote_out, activity=activity))
-    download = asyncio.create_task(_copy(remote_in, client_out, activity=activity))
+    upload = asyncio.create_task(_copy(client_in, remote_out, activity=activity, flow=flow, direction="uploaded"))
+    download = asyncio.create_task(_copy(remote_in, client_out, activity=activity, flow=flow))
     pending = {upload, download}
     try:
         while pending:
@@ -882,7 +872,7 @@ def _server_name(body, region_filter=False, allow_ech=False):
         seen.add(kind)
         if region_filter and kind == 0xfe0d:
             if not allow_ech:
-                raise Denied("严格地区策略无法核对加密的 TLS 主机名（ECH），已阻断")
+                raise ECHRequired("严格地区策略无法核对加密的 TLS 主机名（ECH），已阻断")
             _check_ech_outer(payload)
         if kind != 0:
             continue
@@ -919,7 +909,8 @@ async def _secure_hello(reader, session, host, addr):
                 raise Denied("TLS 握手过大")
     if len(handshake) != length:
         raise Denied("TLS 握手包含未验证的附加消息")
-    rule = claude_rules.match_host(host, session.config.allowed_rule_ids) if session.config.regional else None
+    cfg = session.config
+    rule = claude_rules.match_host(host, cfg.allowed_rule_ids, cfg.custom_domains) if cfg.regional else None
     sni, has_ech = _server_name(handshake[4:], session.config.regional, rule is not None)
     if sni:
         sni = _hostname(sni, session.config.regional)
@@ -952,6 +943,7 @@ class Engine:
         self.admit_gate = None
         self.peer_gate = None
         self._probes = set()
+        self._observer_key = None
         self._epoch = 0
         self._view = dict(running=False, active=0, listenIp="", listenPort=0, exitCountry=None)
         self._loop = asyncio.new_event_loop()
@@ -981,9 +973,24 @@ class Engine:
     def _snapshot(self):
         s = self._session
         live = bool(s and not s.closed and s.server and s.server.is_serving())
-        self._view = dict(running=live, active=s.active if live else 0,
+        self._view = dict(running=live, active=max(0, s.active - s.observers) if live else 0,
+                          connectionSession=s.traffic.session if live else None,
                           listenIp=s.config.listen if live else "", listenPort=s.config.port if live else 0,
                           exitCountry=s.exit_country if live else None)
+
+    def connections(self):
+        session = self._session
+        if not session or session.closed or not self._view["running"]:
+            return None
+        view = session.traffic.snapshot()
+        return view if self._session is session and not session.closed else None
+
+    def set_observer_key(self, key):
+        async def update():
+            self._observer_key = key
+            if self._session:
+                self._session.traffic.authorize(key)
+        self._call(update())
 
     def status(self):
         return self._view.copy()
@@ -1069,6 +1076,7 @@ class Engine:
         epoch = self._epoch
         session = Session(Config.read(raw))
         self._session = session
+        session.traffic.authorize(self._observer_key)
         session.tasks.add(asyncio.current_task())
         try:
             result = await self._verify(session)
@@ -1120,7 +1128,7 @@ class Engine:
         peer = writer.get_extra_info("peername")
         if (session is not self._session or session.closed or (self.admit_gate and not self.admit_gate())
                 or not peer or peer[0] != session.config.guest
-                or session.active >= MAX_CLIENTS
+                or session.active - session.observers >= MAX_CLIENTS
                 or (getattr(self, "peer_gate", None) and not self.peer_gate())):
             _abort(writer)
             return
@@ -1140,9 +1148,26 @@ class Engine:
         upstream = None
         host = None
         committed = False
+        flow, outcome, reason, suggest = None, "closed", "", False
         try:
             head, headers = await asyncio.wait_for(_headers(reader), 8)
+            if head == HELLO:
+                if session.observers >= 2:
+                    return
+                session.observers += 1
+                self._snapshot()
+                try:
+                    # The observer is a local protocol. Its input never reaches
+                    # the proxy request parser, event log or upstream sockets.
+                    with contextlib.suppress(ValueError, OSError, asyncio.TimeoutError, EOFError):
+                        await session.traffic.observe(reader, writer, headers)
+                finally:
+                    session.observers -= 1
+                return
             method, host, port, request, count = _request(head, headers)
+            peer = writer.get_extra_info("peername")
+            source = peer[1] if isinstance(peer, tuple) and len(peer) >= 2 else None
+            flow = session.traffic.begin(source, host, port)
             if session.config.regional:
                 _hostname(host, True)
                 try:
@@ -1173,11 +1198,16 @@ class Engine:
                         if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
                             raise Denied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
                 addr = addresses[0]
+                # The measured interval includes both proxy handshakes, not DNS,
+                # client think time or the destination's TLS response.
+                start = session.traffic.clock()
                 remote, upstream = await _tunnel(session, addr, port)
+                flow.connected(addr, elapsed(start, session.traffic.clock()), rule.id if rule else None)
                 if method == "CONNECT" and not session.config.regional:
                     initial, _ = await client_hello(addr)
                 upstream.write(initial)
                 await upstream.drain()
+                flow.transferring(len(initial))
                 return addr, remote, rule
 
             # One setup budget includes CONNECT acknowledgement, ClientHello,
@@ -1186,25 +1216,33 @@ class Engine:
             message = "经上游代理连接"
             if rule:
                 check = "已核验地区和 Anthropic 入站 IP" if rule.ip_policy == "anthropic" else "已核验地区"
-                message = f"Claude ECH 规则 {rule.id}，{check}"
+                source = "自定义" if rule.id in session.config.custom_domains else "Claude"
+                message = f"{source} ECH 规则 {rule.id}，{check}"
             self._emit("allow", message, host=host, address=addr)
             if method == "CONNECT":
-                await _relay(reader, writer, remote, upstream)
+                await _relay(reader, writer, remote, upstream, flow=flow)
             else:
-                await _copy(reader, upstream, count)
+                await _copy(reader, upstream, count, flow=flow, direction="uploaded")
                 committed = True
-                await _copy(remote, writer)
+                await _copy(remote, writer, flow=flow)
         except _TunnelIdle:
-            self._emit("idle", f"HTTPS 隧道双向空闲 {IDLE_TIMEOUT} 秒，已关闭连接", host=host)
+            reason = f"HTTPS 隧道双向空闲 {IDLE_TIMEOUT} 秒，已关闭连接"
+            self._emit("idle", reason, host=host)
         except asyncio.CancelledError:
+            reason = "会话已停止"
             raise
         except Exception as exc:
-            self._emit("deny", _message(exc), host=host)
+            outcome = "blocked" if isinstance(exc, Denied) else "error"
+            suggest = isinstance(exc, ECHRequired)
+            reason = _message(exc)
+            self._emit("deny", reason, host=host)
             if not committed and not session.closed:
                 with contextlib.suppress(OSError, RuntimeError, asyncio.TimeoutError):
                     writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     await asyncio.wait_for(writer.drain(), 1)
         finally:
+            if flow is not None:
+                session.traffic.finish(flow, outcome, reason, suggest)
             if upstream:
                 session.drop(upstream)
             # Gracefully flush already-authorized buffered response bytes. Emergency stop

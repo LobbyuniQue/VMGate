@@ -30,15 +30,23 @@ test.after(async () => { await browser?.close(); });
 async function mock(t) {
   const ctx = await browser.newContext({offline:true, serviceWorkers:'block', timezoneId:'Asia/Singapore'});
   const errors = [], requests = [], bodies = [], state = fixture();
+  const traffic = {session:'sample',observer:true,rows:[],samples:Array(60).fill(0)};
+  state.customLimit = 64;
+  state.config.customRules = [];
   t.after(async () => { await ctx.close(); assert.deepEqual(errors, []); });
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
+    if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
     if (req.method() !== 'POST') return route.abort();
     const action = url.pathname.slice(5), body = req.postDataJSON();
+    if (action === 'check-rule') {
+      if (body.domain.includes('*')) return route.fulfill({status:400,json:{message:'只填写精确域名'}});
+      return route.fulfill({json:{domain:body.domain.toLowerCase().replace(/\.$/,'')}});
+    }
     requests.push({action, revision:body.revision});
     bodies.push(body);
     const writes = ['save','import-hop','region'];
@@ -47,7 +55,7 @@ async function mock(t) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
     }
     if (action === 'save') {
-      for (const key of ['listenPort','allowedRuleIds']) state.config[key] = body[key];
+      for (const key of ['listenPort','allowedRuleIds','customRules']) state.config[key] = body[key];
       state.config.upstream.username = body.upstream.username;
     } else if (action === 'region') state.config.blockRegions = body.enabled;
     if (writes.includes(action)) state.revision = 'rev-' + (requests.length + 1);
@@ -67,7 +75,7 @@ async function mock(t) {
     await page.waitForFunction(() => connected && !fetching);
     return page;
   }
-  return {open, requests, bodies, state};
+  return {open, requests, bodies, state, traffic};
 }
 const idle = page => page.waitForFunction(() => !pending && !fetching);
 
@@ -593,4 +601,150 @@ test('health is timestamped and clears when disconnected, guest receipt is a sna
   await page.evaluate(() => disconnected());
   assert.equal(await page.locator('[data-health]').count(), 0);
   assert.equal(await page.isVisible('#health-policy'), false);
+});
+
+function monitorFixture(state, traffic) {
+  labFixture(state);
+  state.status.running = state.status.online = state.observerIssued = true;
+  state.identity.name = '网络测试';
+  state.status.connectionSession = traffic.session;
+  state.config.customRules = [{domain:'docs.example.com',enabled:true},{domain:'app.example.net',enabled:false}];
+  state.ruleCatalog = [
+    ['claude.ai','Claude 登录和聊天界面'], ['api.anthropic.com','Claude API 请求'],
+    ['assets-proxy.anthropic.com','Claude 客户端资源'], ['s-cdn.anthropic.com','静态资源'],
+    ['js.hcaptcha.com','加载验证脚本'], ['api.hcaptcha.com','验证接口']
+  ].map(([domain,purpose],i) => ({id:domain,domain,purpose,match:'exact',port:443,ipPolicy:i<3?'anthropic':'regional'}));
+  state.config.allowedRuleIds = state.ruleCatalog.map(r=>r.id);
+  traffic.samples = Array.from({length:60},(_,i) => i%13<5?i%8:1+i%2);
+  const now = Date.parse('2026-12-12T15:42:00+08:00');
+  const hosts = ['docs.example.com','cdn.example.net','files.example.org','blocked.example.cn','assets.example.org','download.example.net'];
+  traffic.rows = hosts.map((host,i) => ({
+    id:10-i,sourcePort:49000+i,host,port:443,app:['msedge.exe','curl.exe','Code.exe',null,null,'msedge.exe'][i],
+    pid:[2236,6116,7824,null,null,2236][i],startedAt:now-i*2600,uploaded:9130,downloaded:4131313,durationMs:2000,
+    state:['active','active','connecting','blocked','blocked','closed'][i],rule:i===0?host:null,canSuggest:i===4,
+    reason:i===4?'严格地区策略无法核对加密的 TLS 主机名（ECH），已阻断':i===3?'目标域名属于已封锁地区 CN/HK/MO':'',
+    firstByteMs:i<2?23:null, ip:['192.0.2.2','2001:db8::8',null,null,null,'203.0.113.24'][i],connectMs:[183.7,371.2,null,null,null,98][i]
+  }));
+}
+
+test('unified whitelist validates without writing, filters, remembers disabled entries and requires explicit save', async t => {
+  const {open,state,requests,traffic} = await mock(t);
+  monitorFixture(state,traffic);
+  const p = await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.fill('#custom-domain','*.example.org');
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-hint.invalid');
+  await p.fill('#custom-domain','DOCS.EXAMPLE.COM.');
+  await p.press('#custom-domain','Enter');
+  await p.waitForFunction(() => document.querySelector('#custom-hint').textContent.includes('已在'));
+  await p.fill('#custom-domain','API.Example.COM.');
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-rows input[value="api.example.com"]');
+  await p.click('#rule-filter [data-scope="custom"]');
+  assert.equal(await p.locator('#rule-rows tr:visible').count(),0);
+  assert.equal(await p.locator('#custom-rows tr:visible').count(),3);
+  await p.uncheck('#custom-rows input[value="docs.example.com"]');
+  await p.click('#custom-rows [aria-label="移除 app.example.net"]');
+  await p.fill('#rule-query','api');
+  await p.evaluate(() => refresh());
+  assert.equal(requests.length,0);
+  assert.equal(await p.locator('#custom-rows tr:visible').count(),1);
+  await p.click('#save');
+  await idle(p);
+  assert.deepEqual(state.config.customRules,[{domain:'api.example.com',enabled:true},{domain:'docs.example.com',enabled:false}]);
+  assert.equal(state.config.allowedRuleIds.length,6);
+  await p.click('#custom-rows .remove-rule:visible');
+  await p.click('#undo');
+  assert.equal(await p.locator('#custom-rows tr').count(),2);
+});
+
+test('custom rule draft survives a second tab revision and cannot overwrite it', async t => {
+  const {open,state,traffic} = await mock(t);
+  monitorFixture(state,traffic);
+  const p = await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.uncheck('#custom-rows input[value="docs.example.com"]');
+  state.revision = 'different'; state.config.customRules = [];
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isDisabled('#save'));
+  assert.ok(await p.isVisible('#config-conflict'));
+  assert.ok(await p.isDisabled('#add-domain'));
+  assert.equal(await p.locator('#custom-rows tr').count(),2);
+  await p.click('#reload-config');
+  await p.click('#dialog-confirm');
+  await p.waitForSelector('#custom-rows tr',{state:'detached'});
+});
+
+test('traffic filtering, sorting, paused updates and an explicit handoff for ECH only', async t => {
+  const {open,state,requests,traffic} = await mock(t);
+  monitorFixture(state,traffic);
+  const p = await open();
+  await p.click('nav a[href="#monitor"]');
+  await p.waitForSelector('#watch-rows .watch-row');
+  assert.equal(await p.textContent('#watch-ms'),'184 ms');
+  assert.equal(await p.textContent('#watch-open'),'3');
+  assert.equal(await p.textContent('#watch-blocked'),'2');
+  await p.selectOption('#watch-process','msedge.exe');
+  assert.equal(await p.locator('.watch-row').count(),2);
+  await p.locator('.watch-row .row-toggle').first().click();
+  assert.match(await p.locator('.watch-detail:visible').textContent(),/23 ms/);
+  await p.selectOption('#watch-process','');
+  await p.click('#sort-ms');
+  assert.match(await p.locator('.watch-row').first().textContent(),/curl\.exe/);
+  for (const q of ['6116','2001:db8::8','cdn.example.net','curl.exe']) {
+    await p.fill('#watch-query',q);
+    assert.equal(await p.locator('.watch-row').count(),1);
+  }
+  await p.fill('#watch-query','');
+  await p.click('#pause-watch');
+  traffic.rows.shift();
+  await p.waitForTimeout(1100);
+  assert.equal(await p.locator('.watch-row').count(),6);
+  await p.click('#pause-watch');
+  await p.waitForFunction(() => document.querySelectorAll('.watch-row').length === 5);
+  await p.click('#watch-filter [data-scope="blocked"]');
+  await p.click('.row-toggle[aria-label*="blocked.example.cn"]');
+  assert.equal(await p.locator('.watch-review:visible').count(),0);
+  await p.click('.row-toggle[aria-label*="assets.example.org"]');
+  await p.click('.watch-review:visible');
+  await p.waitForSelector('#custom-domain:visible');
+  assert.equal(await p.inputValue('#custom-domain'),'assets.example.org');
+  assert.ok(await p.isDisabled('#save'));
+  assert.equal(requests.length,0);
+});
+
+test('lock or guest change purges a paused view, labels are untrusted text', async t => {
+  const {open,state,traffic} = await mock(t);
+  monitorFixture(state,traffic);
+  traffic.rows[0].app = '<img src=x onerror="bad()">.exe';
+  const p = await open();
+  await p.click('nav a[href="#monitor"]');
+  await p.waitForSelector('.watch-row');
+  assert.equal(await p.locator('.watch-row img').count(),0);
+  await p.click('#pause-watch');
+  await p.click('#watch-lock');
+  await idle(p);
+  assert.equal(await p.locator('.watch-row').count(),0);
+  assert.equal(await p.textContent('#watch-open'),'—');
+  assert.ok(await p.isDisabled('#pause-watch'));
+  assert.equal(await p.textContent('#empty-title'),'网关已锁定');
+});
+
+test('monitor and unified whitelist have usable compact and wide layouts', async t => {
+  const {open,state,traffic} = await mock(t);
+  monitorFixture(state,traffic);
+  const p = await open();
+  for (const tab of ['monitor','domain-rules']) {
+    await p.click('nav a[href="#'+tab+'"]');
+    await p.waitForSelector(tab === 'monitor'?'.watch-row':'#custom-rows tr');
+    for (const width of [1350,1024,821,768,650,390,320]) {
+      await p.setViewportSize({width,height:880});
+      const span = await p.evaluate(() => [document.body.scrollWidth,document.documentElement.clientWidth]);
+      assert.ok(span[0]<=span[1],tab+' width '+width+' '+span);
+      if (process.env.VMGATE_PREVIEW_DIR && [1350,821,390,320].includes(width)) {
+        await p.screenshot({path:path.join(process.env.VMGATE_PREVIEW_DIR,tab+'-'+width+'.png'),fullPage:true});
+      }
+    }
+  }
 });
