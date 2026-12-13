@@ -34,7 +34,7 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
-            for path in ["/","/style.css","/app.js","/traffic.js","/changes.js","/diagnose.js"]:
+            for path in ["/","/style.css","/setup.js","/app.js","/traffic.js","/changes.js","/diagnose.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
             assert len(state["ruleCatalog"])==10 and state["config"]["customRules"]==[]
@@ -67,7 +67,8 @@ def smoke(root, with_sakuracat_hop=False):
             status, _, data = req("POST","/api/rule-history",credentials,current)
             records=json.loads(data)
             assert status==200 and len(records["items"])==1 and records["items"][0]["customRules"]==[]
-            assert state["guestBuild"]>=2
+            assert state["guestBuild"]==4 and state["health"]["linkIntervalMs"] <= 200
+            assert not state["health"]["linkActive"] and not state["health"]["heartbeatActive"]
             status, _, data=req("POST","/api/removal-kit",credentials,current)
             assert status==200
             with zipfile.ZipFile(io.BytesIO(data)) as removal:

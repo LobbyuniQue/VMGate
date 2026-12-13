@@ -3,6 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyProduct("VMGate")]
+[assembly: System.Reflection.AssemblyTitle("VMGate")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+
 class VMGateLauncher {
     [STAThread]
     static int Main() {
@@ -11,14 +15,14 @@ class VMGateLauncher {
         string app = Path.Combine(root, "app", "app.py");
         try {
             if (!File.Exists(python) || !File.Exists(app))
-                throw new FileNotFoundException("请先完整解压 VMGate 便携包，再运行 VMGate.exe。");
-            var info = new ProcessStartInfo(python, "\"" + app + "\"");
+                throw new FileNotFoundException("程序文件不完整。请在安装程序中选择修复，或重新解压便携包。");
+            var info = new ProcessStartInfo(python, "-B \"" + app + "\"");
             info.WorkingDirectory = root;
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
             using (Process process = Process.Start(info)) {
                 if (process.WaitForExit(1300) && process.ExitCode != 0)
-                    throw new InvalidOperationException("控制台启动失败，请检查便携包是否完整。");
+                    throw new InvalidOperationException("控制台启动失败，请检查程序文件和当前用户的档案权限。");
             }
             return 0;
         } catch (Exception e) {

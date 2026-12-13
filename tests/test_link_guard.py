@@ -1,0 +1,235 @@
+"""Failure-first network monitor. These tests require no machine network changes."""
+from pathlib import Path
+import sys
+import tempfile
+import ipaddress
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import link_guard
+import core
+from settings import DEFAULT
+from controller import Controller
+from test_control import FakeDeploy, FakeEngine
+from test_expiry import enroll
+
+
+class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = 101.
+        self.c = Controller(tmp.name, FakeDeploy(), FakeEngine, False, clock=lambda: self.now)
+        self.addCleanup(self.c.close)
+        self.receipt = enroll(self.c)
+        self.link = Mock(return_value=("default", "pid"))
+        self.c.link_snapshot = self.link
+
+    def start(self):
+        self.c.perform("start", {"revision": self.c.revision})
+
+    def test_receipt_cannot_replace_a_newer_build_even_after_clock_change(self):
+        c = self.c
+        c.accept_receipt(dict(self.receipt, guestBuild=4, checkedAt="2026-02-02T00:00:00Z"))
+        before = c.receipt_path.read_bytes()
+        for build in (0, 1, 2, 3):
+            with self.assertRaisesRegex(ValueError, "旧版"):
+                c.accept_receipt(dict(self.receipt, guestBuild=build, checkedAt="2026-02-03T00:00:00Z"))
+            self.assertEqual(c.receipt_path.read_bytes(), before)
+
+    def test_review_marker_overrides_cached_positive_receipt(self):
+        self.c._receipt_review_path.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "回执"):
+            self.start()
+        self.assertFalse(self.c.engine.live)
+
+    def test_route_change_during_start_cannot_open(self):
+        self.link.side_effect = [("default", "pid"), ("changed", "pid")]
+        with self.assertRaisesRegex(ValueError, "变化"):
+            self.start()
+        self.assertFalse(self.c.engine.live)
+        self.assertFalse(self.c._admit())
+
+    def test_change_interrupts_even_while_control_is_busy_and_stays_locked(self):
+        self.start()
+        with self.c.operation:
+            self.link.return_value = ("new route", "pid")
+            self.c._renew_link()
+            self.assertFalse(self.c.engine.live)
+            self.assertFalse(self.c._admit())
+            self.assertFalse(self.c.verification["upstream"]["ok"])
+            self.assertIn("变化", self.c.last_lock["message"])
+            self.link.return_value = ("default", "pid")
+            self.c._renew_link()
+            self.assertFalse(self.c._admit())
+        self.start()
+        self.assertTrue(self.c._admit())
+
+    def test_unreadable_route_is_terminal_and_errors_do_not_expose_config(self):
+        self.start()
+        self.link.side_effect = OSError("private value")
+        self.c._renew_link()
+        self.assertFalse(self.c.engine.live)
+        self.assertNotIn("private value", str(self.c.state()))
+
+    def test_late_link_sample_cannot_rearm_an_expired_lease(self):
+        self.start()
+        def late(cfg):
+            self.now += 3
+            self.assertFalse(self.c._admit())
+            return ("default", "pid")
+        self.link.side_effect = late
+        self.c._renew_link()
+        self.assertFalse(self.c.engine.live)
+
+    def test_hung_sampler_does_not_block_expiry(self):
+        self.start()
+        with self.c.operation:
+            self.now += 3
+            self.assertFalse(self.c._admit())
+            self.assertTrue(self.c.expire_if_due())
+            self.assertFalse(self.c.engine.live)
+
+    def test_previous_session_cannot_lock_a_new_session(self):
+        self.start()
+        old = self.c.engine.link_failure
+        self.c.lock_gateway("test")
+        self.start()
+        old("firstHop")
+        self.assertTrue(self.c._admit())
+        self.c.engine.link_failure("firstHop")
+        self.assertFalse(self.c._admit())
+        self.assertEqual(self.c.verification["upstream"]["failedStage"], "firstHop")
+        self.assertFalse(self.c.engine.live)
+
+    def test_pending_receipt_review_keeps_the_build_floor_after_restart(self):
+        self.c.accept_receipt(dict(self.receipt, guestBuild=4))
+        self.c._receipt_review_path.write_bytes(b"{}")
+        self.c.close()
+        restored = Controller(self.c.directory, FakeDeploy(), FakeEngine, False)
+        self.addCleanup(restored.close)
+        self.assertFalse(restored.verification["guest"]["ok"])
+        with self.assertRaisesRegex(ValueError, "旧版"):
+            restored.accept_receipt(dict(self.receipt, guestBuild=3))
+        self.assertTrue(restored._receipt_review_path.is_file())
+        restored.accept_receipt(dict(self.receipt, guestBuild=4))
+        self.assertTrue(restored.verification["guest"]["ok"])
+        self.assertFalse(restored._receipt_review_path.exists())
+
+    def test_heartbeat_lease_cannot_be_extended_by_local_successes(self):
+        self.c.engine.heartbeat = Mock()
+        self.start()
+        for _ in range(link_guard.HEARTBEAT_LEASE):
+            self.now += 1
+            self.c._renew_link()
+        with self.c.operation:
+            self.assertFalse(self.c._admit())
+            self.assertTrue(self.c.expire_if_due())
+        self.assertEqual(self.c.verification["upstream"]["failedStage"], "exit")
+        self.assertFalse(self.c.engine.live)
+
+    def test_stale_sampler_cannot_close_the_replacement_session(self):
+        self.start()
+        def replace_while_sampling(_):
+            self.link.side_effect = None
+            self.c.lock_gateway("fixture")
+            self.start()
+            return ("other", "pid")
+        self.link.side_effect = replace_while_sampling
+        self.c._renew_link()
+        self.assertTrue(self.c.engine.live)
+        self.assertTrue(self.c._admit())
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_ipv4_ipv6_prefix_matching(self):
+        for network, inside, outside in (("10.0.0.0/9","10.64.0.1","10.140.0.1"),
+                                         ("2001:db8:8000::/33","2001:db8:ffff::1","2001:db8:7fff::1")):
+            net = ipaddress.ip_network(network)
+            self.assertTrue(link_guard._covers(net.network_address.packed, net.prefixlen, ipaddress.ip_address(inside)))
+            self.assertFalse(link_guard._covers(net.network_address.packed, net.prefixlen, ipaddress.ip_address(outside)))
+            self.assertFalse(link_guard._covers(net.network_address.packed, net.prefixlen, None))
+
+    def test_procfs_excludes_volatile_counters_and_checks_only_matching_ports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            proc = Path(folder)
+            (proc/"fib_trie").write_text("  |-- 192.168.10.1\n     /32 host LOCAL\n", "ascii")
+            (proc/"route").write_text("Header\neth0 00000000 0101000A 0003 0 0 10 00000000 0 0 0\n","ascii")
+            (proc/"ipv6_route").write_text("0"*32+" 00 "+"0"*32+" 00 "+"0"*32+" 00000040 01 02 03 eth0\n","ascii")
+            host = ipaddress.ip_address("127.0.0.1")
+            listen = ipaddress.ip_address("192.168.10.1")
+            a = link_guard._linux_network(host,listen,proc)
+            self.assertEqual(len(a[0]), 2)
+            self.assertTrue(a[1][listen])
+            (proc/"route").write_text("Header\neth0 00000000 0101000A 0003 42 43 10 00000000 0 0 0\n","ascii")
+            self.assertEqual(a, link_guard._linux_network(host,listen,proc))
+            (proc/"route").write_text("Header\neth0 00000000 0201000A 0003 0 0 10 00000000 0 0 0\n","ascii")
+            self.assertNotEqual(a, link_guard._linux_network(host,listen,proc))
+            ip = f"{int.from_bytes(host.packed, sys.byteorder):08X}"
+            (proc/"tcp").write_text("Header\n"+f"0: {ip}:30A2 x 0A x x x x x 401\n1: {ip}:30A2 x 01 x x x x x 402\n","ascii")
+            self.assertEqual(list(link_guard._linux_listeners(host,12450,proc)), [(host.packed,401)])
+            self.assertEqual(list(link_guard._linux_listeners(host,12451,proc)), [])
+
+    def test_first_hop_local_owner_and_dual_stack_are_pinned_without_name_lookups(self):
+        listen = ipaddress.ip_address("192.168.1.1")
+        cfg = {"listenIp":str(listen),"upstream":{"host":"127.0.0.1","port":12450}}
+        with patch.object(link_guard.sys, "platform", "win32"), \
+                patch.object(link_guard, "_windows_network", return_value=([("local",)],{listen:1})), \
+                patch.object(link_guard, "_windows_listeners") as listeners:
+            listeners.side_effect = lambda ip, port: [] if ip.version == 4 else [(bytes(16), 40)]
+            first = link_guard.sample(cfg)
+            listeners.side_effect = lambda ip, port: [(bytes(4), 41)]
+            self.assertNotEqual(first, link_guard.sample(cfg))
+            listeners.side_effect = lambda ip, port: []
+            with self.assertRaises(link_guard.Unavailable):
+                link_guard.sample(cfg)
+            listeners.reset_mock()
+            cfg["upstream"]["host"] = "remote.example"
+            self.assertFalse(link_guard.sample(cfg)[-1])
+            listeners.assert_not_called()
+
+
+class HeartbeatChecks(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.engine = core.Engine.__new__(core.Engine)
+        self.engine._probes = set()
+        self.live = self.engine._session = core.Session(core.Config.read(DEFAULT))
+        self.live.guard_token = object()
+        self.live.exit_marker = b"original"
+        self.live.exit_country = "US"
+
+    async def test_same_country_different_exit_revokes_immediately(self):
+        async def changed(session):
+            session.exit_marker = b"replacement"
+            return "US"
+        with patch.object(core, "_check_chain"), patch.object(core, "_verify_exit", changed):
+            with self.assertRaises(core.ProbeError):
+                await self.engine._heartbeat(self.live.guard_token)
+        self.assertTrue(self.live.closed)
+        self.assertFalse(self.engine._probes)
+
+    async def test_healthy_exit_and_stale_heartbeat_leave_current_session_intact(self):
+        async def unchanged(session):
+            session.exit_marker = b"original"
+            return "US"
+        with patch.object(core, "_check_chain"), patch.object(core, "_verify_exit", unchanged):
+            await self.engine._heartbeat(self.live.guard_token)
+            with self.assertRaises(core.Denied):
+                await self.engine._heartbeat(object())
+        self.assertFalse(self.live.closed)
+        self.assertFalse(self.engine._probes)
+
+    async def test_failure_of_one_target_is_not_a_proxy_failure(self):
+        live = core.Session(core.Config.read({**DEFAULT, "blockRegions":False}))
+        live.link_failure = Mock()
+        writer = Mock()
+        with patch.object(core.asyncio, "open_connection", return_value=(Mock(),writer)), \
+                patch.object(core, "_connect_request", side_effect=core.Denied("target refused")):
+            with self.assertRaises(core.Denied):
+                await core._tunnel(live,"8.8.8.8",443)
+        live.link_failure.assert_not_called()
+        with patch.object(core.asyncio, "open_connection", side_effect=ConnectionRefusedError()):
+            with self.assertRaises(ConnectionRefusedError):
+                await core._tunnel(live,"8.8.8.8",443)
+        live.link_failure.assert_called_once_with(live,"firstHop")

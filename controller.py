@@ -4,7 +4,6 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import math
 import os
-import hashlib
 import json
 from pathlib import Path
 import re
@@ -14,6 +13,8 @@ import time
 
 import changes
 import settings
+import geodb
+import link_guard
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
 from claude_rules import catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids
@@ -24,7 +25,6 @@ from deploy.history import DeploymentHistory
 
 
 ROOT = Path(__file__).resolve().parent
-COUNTRY_SHA = "e6737dffa9fa0b5586ae25ccfebfd8fcc3d81bcc85e842735d414495a1c50fa0"
 CHECK_INTERVAL = 20
 VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
@@ -98,6 +98,12 @@ class Controller:
         self.disposed = False
         self.done = threading.Event()
         self.clock = clock
+        self.link_snapshot = getattr(deployment, "link_snapshot", link_guard.sample)
+        self.link_mark = None
+        self.link_until = self.pulse_until = self.pulse_due = 0
+        self.link_wake = threading.Event()
+        self.pulse_wake = threading.Event()
+        self.link_thread = None
         self.metrics = Measurements(clock)
         self.checkup = None
         self.guest_test = None
@@ -121,7 +127,7 @@ class Controller:
         self.online = False
         self.interfaces = []
         self.verification = {k: check() for k in ("host", "upstream", "guest")}
-        db = ROOT / "data" / "country.csv"
+        db = geodb.path_for(ROOT)
         self.db_path = db
         self.db_stamp = None
         self.country = dict(ready=False, version="2026-12", records=711243)
@@ -149,12 +155,17 @@ class Controller:
             threading.Thread(target=self.watchdog, daemon=True).start()
             threading.Thread(target=self.expiry_guard, daemon=True, name="VMGate expiry").start()
             threading.Thread(target=self._vm_guard, daemon=True, name="VMGate identity").start()
+            self.link_thread = threading.Thread(target=self._link_guard, daemon=True, name="VMGate local link")
+            self.link_thread.start()
+            threading.Thread(target=self._heartbeat, daemon=True, name="VMGate exit heartbeat").start()
 
     def _admit(self):
         # The relay checks the deadline itself, even between expiry worker ticks.
         with self.mutex:
             now = self.clock()
-            return (self.online and (self.vm_sample is None or now < self.vm_until)
+            return (self.online and (self.link_mark is None or now < self.link_until)
+                    and (not self.pulse_until or now < self.pulse_until)
+                    and (self.vm_sample is None or now < self.vm_until)
                     and all(now < self.deadlines.get(k, 0) for k in HEALTH_NAMES))
 
     @property
@@ -337,6 +348,108 @@ class Controller:
         while not self.done.wait(identity.POLL_SECONDS):
             self._renew_vm()
 
+    def _sample_link(self, cfg):
+        if self.link_snapshot is None:
+            return None
+        try:
+            mark = self.link_snapshot(cfg)
+        except link_guard.Unavailable:
+            raise
+        except Exception:
+            raise link_guard.Unavailable("无法复核路由和本机代理，网关已锁定。") from None
+        if not mark:
+            raise link_guard.Unavailable("未取得有效的链路状态，网关已锁定。")
+        return mark
+
+    def _link_failed(self, epoch, message, stage="firstHop"):
+        with self.mutex:
+            if not self.online or epoch != self.epoch:
+                return
+            self.verification["upstream"] = check(False, message, failedStage=stage)
+            self.deadlines.pop("upstream", None)
+            self._revoke()
+            self.log("error", message, "lock", failedStage=stage)
+        self._stop_engine()
+
+    def _renew_link(self):
+        with self.mutex:
+            if not self.online or self.link_mark is None:
+                return
+            epoch, cfg, previous = self.epoch, self.config, self.link_mark
+            started = self.clock()
+        try:
+            current = self._sample_link(cfg)
+        except link_guard.Unavailable as exc:
+            self._link_failed(epoch, str(exc))
+            return
+        with self.mutex:
+            if epoch != self.epoch or not self.online:
+                return
+            now = self.clock()
+            if current != previous:
+                reason = "宿主路由、网卡或本机代理发生变化，已锁网。请核对后重新开启。"
+            elif now >= min(self.link_until, started + link_guard.LEASE):
+                reason = "本机链路复核超时，已锁网。"
+            else:
+                self.link_until = started + link_guard.LEASE
+                return
+        self._link_failed(epoch, reason)
+
+    def _link_guard(self):
+        # No control-plane operation lock, DNS, subprocess or external probe.
+        while not self.done.is_set():
+            self.link_wake.wait()
+            self.link_wake.clear()
+            with self.mutex:
+                if not self.online or self.link_mark is None:
+                    continue
+                epoch = self.epoch
+            try:
+                with link_guard.route_notifications(self.link_wake):
+                    while not self.done.is_set():
+                        self.link_wake.clear()
+                        with self.mutex:
+                            if epoch != self.epoch:
+                                # A new session may have started before the old worker woke up.
+                                if self.online:
+                                    self.link_wake.set()
+                                break
+                        self._renew_link()
+                        self.link_wake.wait(link_guard.INTERVAL)
+            except Exception:
+                self._link_failed(epoch, "链路监测异常，已锁网。")
+
+    def _heartbeat(self):
+        # A silent upstream outage may leave both the listener and the routes intact.
+        # Only a successful, fresh check through the configured chain extends this lease.
+        while not self.done.is_set():
+            self.pulse_wake.clear()
+            with self.mutex:
+                epoch = self.epoch
+                delay = max(0, self.pulse_due - self.clock()) if self.online and self.pulse_until else None
+            if self.done.is_set() or self.pulse_wake.wait(delay):
+                continue
+            with self.mutex:
+                if not self.online or epoch != self.epoch:
+                    continue
+                token = self.engine.link_failure
+            try:
+                self.engine.heartbeat(token)
+            except Exception as exc:
+                stage = getattr(exc, "failed_stage", "exit")
+                self._link_failed(epoch, "出口心跳失败或出口已变化，已锁网。请检查代理链路。",
+                                  stage if stage in PROBE_STAGES else "exit")
+                continue
+            with self.mutex:
+                if epoch != self.epoch or not self.online:
+                    continue
+                now = self.clock()
+                if now < self.pulse_until:
+                    self.pulse_until = now + link_guard.HEARTBEAT_LEASE
+                    self.pulse_due = now + link_guard.HEARTBEAT
+                    continue
+            self._link_failed(epoch, "出口心跳超时，已锁网。", "exit")
+
     def _record_check(self, key, result, epoch):
         with self.mutex:
             if epoch != self.epoch:
@@ -369,7 +482,9 @@ class Controller:
 
     def _health(self):
         now = self.clock()
-        return dict(interval=CHECK_INTERVAL, validFor=VALID_FOR, **{
+        return dict(interval=CHECK_INTERVAL, validFor=VALID_FOR,
+                    linkIntervalMs=round(link_guard.INTERVAL * 1000), linkActive=bool(self.link_mark),
+                    heartbeat=link_guard.HEARTBEAT, heartbeatActive=bool(self.pulse_until), **{
             key: dict(lastSuccessAt=self.last_check.get(key),
                       remaining=max(0, math.ceil(self.deadlines[key] - now))
                       if key in self.deadlines else None)
@@ -382,20 +497,30 @@ class Controller:
             now = self.clock()
             due = [k for k in HEALTH_NAMES if now >= self.deadlines.get(k, 0)]
             vm_expired = self.vm_sample is not None and now >= self.vm_until
-            if not due and not vm_expired:
+            link_expired = self.link_mark is not None and now >= self.link_until
+            pulse_expired = self.pulse_until and now >= self.pulse_until
+            if not (due or vm_expired or link_expired or pulse_expired):
                 return False
             for key in due:
                 self.verification[key] = check(False, HEALTH_NAMES[key] + "复核已过期，请重新检查。")
             self._revoke()
             if vm_expired:
                 self.vm_error = "虚拟机身份复核已过期。"
-            self.log("error", ("来宾身份" if vm_expired else "、".join(HEALTH_NAMES[k] for k in due)) + "复核过期，网关已锁定。", "lock")
+            if link_expired or pulse_expired:
+                reason = ("本机链路" if link_expired else "出口心跳") + "复核过期，网关已锁定。"
+                stage = "firstHop" if link_expired else "exit"
+                self.verification["upstream"] = check(False, reason, failedStage=stage)
+                self.deadlines.pop("upstream", None)
+                self.log("error", reason, "lock", failedStage=stage)
+            else:
+                label = "来宾身份" if vm_expired else "、".join(HEALTH_NAMES[k] for k in due)
+                self.log("error", label + "复核过期，网关已锁定。", "lock")
         self._stop_engine()
         return True
 
     def expiry_guard(self):
         # Independent of slow host inventory, control requests and network probes.
-        while not self.done.wait(0.25):
+        while not self.done.wait(link_guard.INTERVAL):
             self.expire_if_due()
 
     def _redact(self, message):
@@ -444,8 +569,7 @@ class Controller:
             info = self.db_path.stat()
             stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
             if self.db_stamp != stamp:
-                with self.db_path.open("rb") as stream:
-                    self.country["ready"] = hashlib.file_digest(stream, "sha256").hexdigest() == COUNTRY_SHA
+                self.country["ready"] = geodb.verified(self.db_path)
                 self.db_stamp = stamp
         except OSError:
             self.db_stamp = None
@@ -550,6 +674,10 @@ class Controller:
         # Caller holds mutex. Do not wait for the async engine under this lock.
         self.epoch += 1
         self.online = False
+        self.link_mark = None
+        self.link_until = self.pulse_until = self.pulse_due = 0
+        self.link_wake.set()
+        self.pulse_wake.set()
         self.vm_sample = None
         self.vm_peer = False
         self.vm_until = 0
@@ -594,6 +722,20 @@ class Controller:
             # Only the host can timestamp an import. On startup use its saved timestamp.
             imported = datetime.now(timezone.utc) if persist else _instant(receipt.get("importedAt"))
             guest = self.verification["guest"]
+            # A held check clears the in-memory success. The last receipt on
+            # disk still pins its build across restarts until a real re-pair.
+            floor = guest.get("guestBuild", 0)
+            if persist and not floor and self.receipt_path.is_file():
+                try:
+                    stored = json.loads(self.receipt_path.read_bytes())
+                except (ValueError, UnicodeError):
+                    stored = None
+                if (isinstance(stored, dict) and stored.get("installed") is True
+                        and stored.get("pairingId") == self.pairing and type(stored.get("guestBuild")) is int
+                        and 0 <= stored["guestBuild"] <= 2**31 - 1):
+                    floor = stored["guestBuild"]
+            if floor > build:
+                raise ValueError("旧版回执不能覆盖较新的来宾部署记录。请导入当前版本的回执。")
             previous = _instant(guest.get("checkedAt"))
             if previous and (not checked or checked < previous):
                 prior_import = _instant(guest.get("importedAt"))
@@ -658,6 +800,8 @@ class Controller:
             self.vm_candidate = None
         if not self.verification["guest"]["ok"]:
             raise ValueError("请先在来宾应用隔离，并导入匹配的回执。")
+        if self._receipt_review_path.exists():
+            raise ValueError("锁网体检后请先重新导入匹配的来宾回执。")
         if self._hold_path.exists():
             raise ValueError("上一次来宾保护检查异常，请保持锁网并重新体检，导入通过的报告。")
         if not self.audit(cfg).get("ok"):
@@ -671,7 +815,11 @@ class Controller:
                     raise ValueError("启动已取消。")
             if hasattr(self.engine, "set_observer_key"):
                 self.engine.set_observer_key(observer.load(self.directory, self.pairing))
+            first = self._sample_link(cfg)
+            self.engine.link_failure = lambda stage: self._link_failed(
+                epoch, "上游代理连接中断，已锁网。请确认代理服务及地址。", stage)
             result = self.engine.start(cfg) or {}
+            verified_at = self.clock()
         except Exception as exc:
             self._failed_check("upstream", exc, epoch)
             raise
@@ -682,6 +830,16 @@ class Controller:
         except Exception:
             self.lock_gateway("启动期间来宾身份未通过，网关已锁定。", level="error")
             raise
+        try:
+            sampled_at = self.clock()
+            if self._sample_link(cfg) != first:
+                raise link_guard.Unavailable("启动期间网卡、路由或本机代理发生变化，网关已锁定。")
+            if first is not None and (self.clock() >= sampled_at + link_guard.LEASE or
+                                      self.clock() >= verified_at + link_guard.HEARTBEAT_LEASE):
+                raise link_guard.Unavailable("启动期间链路复核超时，网关已锁定。")
+        except link_guard.Unavailable as exc:
+            self._failed_check("upstream", exc, epoch)
+            raise
         with self.mutex:
             cancelled = self.epoch != epoch or self.clock() >= self.deadlines["host"]
             if not cancelled:
@@ -689,7 +847,15 @@ class Controller:
                 self.metrics.record(True, result)
                 self.vm_sample = sample
                 self.vm_until = self.clock() + identity.LIVE_SECONDS if sample else 0
+                self.link_mark = first
+                if first is not None:
+                    self.link_until = sampled_at + link_guard.LEASE
+                    if hasattr(self.engine, "heartbeat"):
+                        self.pulse_until = verified_at + link_guard.HEARTBEAT_LEASE
+                        self.pulse_due = verified_at + link_guard.HEARTBEAT
                 self.online = True
+                self.link_wake.set()
+                self.pulse_wake.set()
         if cancelled:
             self.engine.stop()
             raise ValueError("启动已取消或宿主复核已过期。")
@@ -972,7 +1138,9 @@ class Controller:
             elif action == "start":
                 if self.expire_if_due():
                     raise ValueError("复核已过期，请重新检查后再开启。")
-                if self.online and self.engine.status().get("running"):
+                if self.online:
+                    if not self.engine.status().get("running"):
+                        raise ValueError("网关监听已关闭，请检查上游后重新开启。")
                     return "网关已在线。"
                 self.activate(cfg, epoch)
                 message = "网关已启用。"
@@ -1027,6 +1195,8 @@ class Controller:
                 return
             self.done.set()
         self.lock_gateway()
+        if self.link_thread is not None:
+            self.link_thread.join(timeout=2)
         # Cancel live traffic before waiting for in-flight maintenance. A late
         # HTTP request may still try to stop the relay after shutdown.
         with self.operation, self.engine_shutdown:

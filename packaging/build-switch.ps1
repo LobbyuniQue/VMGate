@@ -1,4 +1,4 @@
-﻿# Build only the offline v1.2 to v1.3 switch for an audited local pair.
+﻿# Build only the offline v1.2 to v1.3.1 switch for an audited local pair.
 param(
     [Parameter(Mandatory=$true)]
     [ValidatePattern('^[a-fA-F0-9]{64}$')]
@@ -6,8 +6,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$release = Join-Path $root '工作区\04-发布\v1.3'
-$stage = Join-Path $root '工作区\02-构建\v1.3\切换工具'
+$release = Join-Path $root '工作区\04-发布\v1.3.1'
+$stage = Join-Path $root '工作区\02-构建\v1.3.1\切换工具'
 $output = Join-Path $release 'VMGate-版本切换.exe'
 if (Test-Path -LiteralPath $output) { throw 'A switcher already exists. Keep the existing release pair intact.' }
 function Get-BundleSha256([string]$Path) {

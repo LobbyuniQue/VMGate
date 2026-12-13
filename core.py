@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 
 import claude_rules
 import domain_policy
+import geodb
+import link_guard
 import strict_upstream
 from traffic import Traffic, HELLO, elapsed
 
@@ -48,6 +50,10 @@ ANTHROPIC_INGRESS = tuple(ipaddress.ip_network(prefix) for prefix in (
 
 class Denied(ValueError):
     """A public diagnostic safe to expose in the activity log."""
+
+
+class ProxyAuthDenied(Denied):
+    pass
 
 
 class PolicyDenied(Denied):
@@ -121,6 +127,14 @@ def _hostname(value, region_filter=False):
 
 class Countries:
     def __init__(self, path):
+        self.index = None
+        if Path(path).suffix == ".vmg":
+            try:
+                self.index = geodb.Index(geodb.unpack(Path(path)))
+            except (OSError, ValueError):
+                raise Denied("地区数据库缺失或校验失败，拒绝出网") from None
+            self.country_codes = self.index.country_codes
+            return
         self.families = {}
         self.country_codes = set()
         rows = {4: [], 6: []}
@@ -146,6 +160,8 @@ class Countries:
             raise Denied("地区数据库缺失或格式错误，拒绝出网") from None
 
     def lookup(self, addr):
+        if self.index is not None:
+            return self.index.lookup(addr)
         starts, rows = self.families[addr.version]
         value = int(addr)
         index = bisect.bisect_right(starts, value) - 1
@@ -302,6 +318,7 @@ class Session:
         self.active = 0
         self.observers = 0
         self.traffic = Traffic()
+        self.link_failure = self.guard_token = None
 
     def keep(self, writer):
         if self.closed:
@@ -336,6 +353,8 @@ async def _connect_request(reader, writer, addr, port, auth, label):
     writer.write(req + b"\r\n")
     await writer.drain()
     status, _ = await _headers(reader)
+    if re.match(rb"HTTP/1\.[01] 407(?: |$)", status):
+        raise ProxyAuthDenied(label + "拒绝 CONNECT，请检查代理及凭据")
     if not re.fullmatch(rb"HTTP/1\.[01] 200(?: [^\r\n]*)?", status):
         raise Denied(label + "拒绝 CONNECT，请检查代理及凭据")
 
@@ -404,6 +423,12 @@ async def _tunnel(session, addr, port):
     except BaseException as exc:
         if writer is not None:
             session.drop(writer)
+        # A single target refusing a connection is not a failed proxy. An inability
+        # to reach the configured peer, fixed relay, or authenticate is terminal.
+        if (isinstance(exc, Exception) and not session.closed and session.link_failure and
+                ((stage == "firstHop" and (writer is None or second is not None)) or
+                 isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)))):
+            session.link_failure(session, stage)
         # Keep the original exception identity for the concurrent probe timer.
         if isinstance(exc, (Exception, asyncio.CancelledError)):
             exc.gateway_stage = stage
@@ -963,11 +988,12 @@ def _message(exc):
 class Engine:
     """Thread-safe coordinator for a dedicated asyncio transport loop."""
     def __init__(self, on_event=None, data_path=None):
-        self._path = Path(data_path) if data_path else Path(__file__).parent / "data" / "country.csv"
+        self._path = Path(data_path) if data_path else geodb.path_for(Path(__file__).parent)
         self._data = None
         self._stamp = None
         self._session = None
         self.admit_gate = None
+        self.link_failure = None
         self.peer_gate = None
         self._probes = set()
         self._observer_key = None
@@ -1057,7 +1083,7 @@ class Engine:
                 raise Denied(str(exc)) from None
             except OSError:
                 raise Denied("地区数据库缺失，拒绝出网") from None
-            stamp = (stat.st_mtime_ns, stat.st_size)
+            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if self._stamp != stamp:
                 data = await asyncio.to_thread(Countries, self._path)
                 self._data, self._stamp = data, stamp
@@ -1098,6 +1124,49 @@ class Engine:
     def probe(self, config):
         return self._call(self._probe_only(config))
 
+    async def _heartbeat(self, token):
+        live = self._session
+        if not live or live.closed or live.guard_token is not token or token is None:
+            raise Denied("网关会话已结束")
+        session = Session(live.config)
+        session.countries = live.countries
+        self._probes.add(session)
+        session.tasks.add(asyncio.current_task())
+        stage = "exit" if live.config.regional else "dns"
+        try:
+            _check_chain(session)
+            if live.config.regional:
+                country = await asyncio.wait_for(_verify_exit(session), link_guard.HEARTBEAT_TIMEOUT)
+                if not live.exit_marker or live.exit_marker != session.exit_marker or country != live.exit_country:
+                    raise Denied("实际出口发生变化")
+            elif not await asyncio.wait_for(_dns(session, "example.com", "A"), link_guard.HEARTBEAT_TIMEOUT):
+                raise Denied("出口心跳未返回有效地址")
+            if self._session is not live or live.closed:
+                raise Denied("网关会话已结束")
+        except Exception as exc:
+            if self._session is live:
+                # Revoke transport immediately, even if the controller thread is busy.
+                live.cancel()
+                self._snapshot()
+            stage = getattr(exc, "gateway_stage", stage)
+            raise ProbeError("出口心跳未通过，已锁网。", stage, {}) from None
+        finally:
+            session.tasks.discard(asyncio.current_task())
+            session.cancel()
+            self._probes.discard(session)
+
+    def heartbeat(self, token):
+        return self._call(self._heartbeat(token))
+
+    def _lost_proxy(self, session, stage):
+        if self._session is not session or session.closed or not session.guard_token:
+            return
+        session.cancel()
+        self._snapshot()
+        # The controller will call stop() on this event loop. Never wait on it here.
+        threading.Thread(target=session.guard_token, args=(stage,), daemon=True,
+                         name="VMGate upstream loss").start()
+
     async def _start(self, raw):
         self._lock()
         epoch = self._epoch
@@ -1132,6 +1201,8 @@ class Engine:
             if self._epoch != epoch or session.closed:
                 server.close()
                 raise Denied("启动已取消")
+            session.guard_token = self.link_failure
+            session.link_failure = self._lost_proxy
             await server.start_serving()
             if self._epoch != epoch or session.closed:
                 raise Denied("启动已取消")

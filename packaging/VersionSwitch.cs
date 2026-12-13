@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 sealed class ReleaseSwitch {
     const string Portable = "VMGate-Windows-x64";
-    internal const string Previous = "v1.2", CurrentRelease = "v1.3";
+    internal const string Previous = "v1.2", CurrentRelease = "v1.3.1";
     const string PreviousZip = "715F3901B8E56E3CE71B5474216F56336DF459E94C90BECFBD983A599FC2CB34";
     const string CurrentZip = ReleasePin.Candidate;
     readonly string root, folder, profile, backups, stages;

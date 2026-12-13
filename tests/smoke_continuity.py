@@ -12,6 +12,7 @@ import time
 from unittest.mock import AsyncMock, patch
 
 from test_expiry import Controller, FakeDeploy, LocalServer, core, enroll, hello, read_head
+import link_guard
 
 
 def endurance(seconds, output=None):
@@ -41,8 +42,19 @@ def endurance(seconds, output=None):
 
     with tempfile.TemporaryDirectory() as tmp, LocalServer(("127.0.0.1", 0), Counter) as proxy:
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
-        gate = Controller(tmp, FakeDeploy(), background=True)
+        deploy = FakeDeploy()
+        counts = {"samples":0, "pulses":0}
+        def check_listener(cfg):
+            counts["samples"] += 1
+            return link_guard.sample({**cfg, "listenIp":"127.0.0.1"})
+        async def simulated_dns(session, host, qtype):
+            assert host == "example.com" and qtype == "A"
+            counts["pulses"] += 1
+            return ["8.8.8.8"]
+        deploy.link_snapshot = check_listener
+        gate = Controller(tmp, deploy, background=True)
         try:
+            gate.config["upstream"].update(host="127.0.0.1", port=proxy.server_address[1])
             enroll(gate)
             with socket.socket() as candidate:
                 candidate.bind(("127.0.0.1", 0))
@@ -51,7 +63,8 @@ def endurance(seconds, output=None):
                           port=address[1], regional=False, upstream="127.0.0.1",
                           upstream_port=proxy.server_address[1])
             with patch.object(core.Config, "read", return_value=cfg), \
-                    patch.object(core, "_probe", AsyncMock(return_value={"ok":True})):
+                    patch.object(core, "_probe", AsyncMock(return_value={"ok":True})), \
+                    patch.object(core, "_dns", simulated_dns):
                 gate.perform("start", {"revision":gate.revision})
                 with socket.create_connection(address, 8) as client:
                     client.sendall(b"CONNECT 8.8.8.8:443 HTTP/1.1\r\n\r\n")
@@ -59,6 +72,7 @@ def endurance(seconds, output=None):
                     client.sendall(hello(None))
                     client.settimeout(15)
                     start = time.monotonic()
+                    cpu = time.process_time()
                     i, report = 0, -60
                     while True:
                         payload = b""
@@ -79,10 +93,13 @@ def endurance(seconds, output=None):
                             assert rows[0]["firstByteMs"] is not None and rows[0]["connectMs"] is not None
                             assert rows[0]["downloaded"] >= (i-1)*4
                             record(dict(elapsed=round(elapsed, 2), packets=i, online=True, measured=rows[0]["downloaded"],
-                                        checks=state["metrics"]["passed"]))
+                                        checks=state["metrics"]["passed"], **counts,
+                                        cpuSeconds=round(time.process_time() - cpu, 3)))
                             report = elapsed
                         if elapsed >= seconds:
                             break
+                    if seconds > 20:
+                        assert counts["pulses"] > seconds // (link_guard.HEARTBEAT * 2)
                     gate.perform("stop", {})
                     with contextlib.suppress(ConnectionAbortedError, ConnectionResetError):
                         assert not client.recv(1)

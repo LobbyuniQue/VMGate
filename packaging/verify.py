@@ -6,11 +6,13 @@ import stat
 import tarfile
 import zipfile
 
-from build import APP_FILES, DOCS, ROOT, RUNTIME_HASH, VERSION, check_guest_release
+from build import APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_guest_release
 
 PORTABLE = "VMGate-Windows-x64"
 WINDOWS = PORTABLE + ".zip"
 LINUX = "VMGate-Linux.tar.gz"
+INSTALLER = "VMGate-Setup-x64.msi"
+UNINSTALLER = "VMGate-Uninstall-x64.exe"
 
 
 def digest(path):
@@ -34,6 +36,10 @@ def verify(out, runtime):
     if digest(runtime) != RUNTIME_HASH:
         raise ValueError("Unexpected embedded Python archive.")
     shared = {"app/" + name:(ROOT / name).read_bytes() for name in APP_FILES}
+    packed = base / "app" / INDEX
+    if (not geodb.verified(packed) or geodb.unpack(packed) != geodb._compile(ROOT/"data/country.csv")):
+        raise ValueError("Packed region data differs from source.")
+    shared["app/" + INDEX] = packed.read_bytes()
     shared.update({name:(ROOT / name).read_bytes() for name in DOCS})
     linux = {"VMGate/" + name:data for name, data in shared.items()}
     linux["VMGate/start-linux.py"] = (ROOT/"packaging/start-linux.py").read_bytes().replace(b"\r\n", b"\n")
@@ -66,7 +72,16 @@ def verify(out, runtime):
             with archive.open(entry) as source:
                 require_data(source, entry.file_size, expected)
     print(f"Verified {len(windows)} Windows files, {len(linux)} Linux files, {len(shared)} shared files.")
-    return "".join(f"{digest(out/name)}  {name}\n" for name in [WINDOWS, LINUX])
+    artifacts = [WINDOWS, LINUX]
+    if (out/INSTALLER).exists() or (out/UNINSTALLER).exists():
+        for name, magic in [(INSTALLER, bytes.fromhex("d0cf11e0a1b11ae1")), (UNINSTALLER, b"MZ")]:
+            if not (out/name).is_file() or (out/name).is_symlink():
+                raise ValueError("Missing installer companion.")
+            with (out/name).open("rb") as stream:
+                if stream.read(len(magic)) != magic:
+                    raise ValueError("Unexpected installer type.")
+            artifacts.append(name)
+    return "".join(f"{digest(out/name)}  {name}\n" for name in artifacts)
 
 
 if __name__ == "__main__":

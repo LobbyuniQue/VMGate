@@ -107,6 +107,9 @@ internal sealed class Observer
         uint local = BitConverter.ToUInt32(guest.GetAddressBytes(), 0);
         uint remote = BitConverter.ToUInt32(gateway.GetAddressBytes(), 0);
         List<string> result = new List<string>();
+        // Windows may enumerate processes for every ProcessName read. Reuse only
+        // within this one TCP snapshot. A later request must recheck the PID.
+        var labels = new Dictionary<int, string>();
         for (int i = 0; i < count && wanted.Count != 0; ++i) {
             int at = 4 + i * 24;
             int source = NetPort(table, at + 8);
@@ -115,16 +118,21 @@ internal sealed class Observer
                 BitConverter.ToUInt32(table, at + 12) != remote || NetPort(table, at + 16) != port) continue;
             int pid = BitConverter.ToInt32(table, at + 20);
             if (pid <= 0) continue;
-            try {
-                using (var p = Process.GetProcessById(pid)) {
-                    string name = p.ProcessName.Trim();
-                    if (name.Length == 0) continue;
-                    if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name += ".exe";
-                    if (name.Length > 96 || Encoding.UTF8.GetByteCount(name) > 192) continue;
-                    result.Add(source + ":" + pid + ":" + Convert.ToBase64String(Encoding.UTF8.GetBytes(name)));
-                    wanted.Remove(source);
-                }
-            } catch (Exception) { /* A short-lived process may already have exited. */ }
+            string label;
+            if (!labels.TryGetValue(pid, out label)) {
+                try {
+                    using (var p = Process.GetProcessById(pid)) {
+                        string name = p.ProcessName.Trim();
+                        if (name.Length == 0) continue;
+                        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name += ".exe";
+                        if (name.Length > 96 || Encoding.UTF8.GetByteCount(name) > 192) continue;
+                        label = Convert.ToBase64String(Encoding.UTF8.GetBytes(name));
+                        labels.Add(pid, label);
+                    }
+                } catch (Exception) { continue; } // The owner may already have exited.
+            }
+            result.Add(source + ":" + pid + ":" + label);
+            wanted.Remove(source);
         }
         return result.Count == 0 ? "-" : String.Join(",", result);
     }

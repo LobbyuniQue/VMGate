@@ -107,7 +107,7 @@ const changePanel = (() => {
       await refresh();
     } else if (error instanceof SessionExpired || error instanceof TypeError || error.name === 'AbortError') {
       disconnected(fallback,error instanceof SessionExpired);
-    } else notice(error.message || fallback,'failure',true);
+    } else notice(error.message || fallback,'failure',true,location.hash === '#domain-rules' ? 'save-rules' : 'save');
   }
 
   function forgetRecords() {

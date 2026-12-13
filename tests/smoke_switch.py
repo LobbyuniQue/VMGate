@@ -8,7 +8,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "v1.3"
+VERSION = "v1.3.1"
 FOLDER = Path("工作区", "04-发布", VERSION)
 PORTABLE = "VMGate-Windows-x64"
 
@@ -121,7 +121,7 @@ def smoke():
                                         for s in rc.namelist()}
         assert run(VERSION) == [VERSION, "v1.2"]
         assert original == contents(target) and old_state == contents(profile)
-        # A clean rollback can also be interrupted with just a v1.3 backup present.
+        # A clean rollback can also be interrupted with just a v1.3.1 backup present.
         assert run("v1.2") == ["v1.2", VERSION]
         rollback_source = contents(target)
         for path in list(backups.glob("backup-*")):

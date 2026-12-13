@@ -109,6 +109,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == "/api/state":
             return self.json_reply(200, {**self.server.ctrl.state(), "token":self.server.token})
         static = {"/":("index.html","text/html; charset=utf-8"), "/index.html":("index.html","text/html; charset=utf-8"),
+                  "/setup.js":("setup.js","text/javascript; charset=utf-8"),
                   "/traffic.js":("traffic.js","text/javascript; charset=utf-8"),
                   "/changes.js":("changes.js","text/javascript; charset=utf-8"),
                   "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),

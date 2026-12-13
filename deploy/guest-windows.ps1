@@ -10,7 +10,7 @@ if(!$principal.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator))
  exit
 }
 # This counter is shared by preview and stable releases. Never infer it from SemVer.
-$guestBuild=3
+$guestBuild=4
 $kitRoot=$PSScriptRoot
 $removalOnly=$false
 $cfg=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'gateway.json') -Raw -Encoding UTF8|ConvertFrom-Json

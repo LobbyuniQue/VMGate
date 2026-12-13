@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.ProductCode)" Name="VMGate" Language="2052" Codepage="936"
+           Version="$(var.Version)" Manufacturer="VMGate" UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"
+             Platform="x64" SummaryCodepage="936" Description="VMGate 虚拟机网关" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="已安装更新的 VMGate。请先退出并卸载新版宿主程序。" />
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[AppFolder]" After="CostFinalize" Sequence="execute" />
+    <Icon Id="VMGate.exe" SourceFile="$(var.Root)\VMGate.exe" />
+    <Property Id="ARPPRODUCTICON" Value="VMGate.exe" />
+    <Condition Message="请在 Windows 10 或 11 的 x64 系统上安装。">Installed OR (VersionNT64 AND VersionNT64 &gt;= 603)</Condition>
+    <Property Id="PREVIOUSPORTABLE">
+      <DirectorySearch Id="PortableDir" Path="[ProgramFiles64Folder]VMGate" Depth="0">
+        <FileSearch Id="PortableLaunch" Name="VMGate.exe" />
+      </DirectorySearch>
+    </Property>
+    <Condition Message="安装目录已有独立副本。请先锁定网关并退出，将该副本移至其他文件夹。">Installed OR WIX_UPGRADE_DETECTED OR NOT PREVIOUSPORTABLE</Condition>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="AppFolder" Name="VMGate">
+          <Component Id="InstallRecord" Guid="9A50261F-7F10-45C7-89D9-DB961E8977E0" Win64="yes">
+            <RegistryKey Root="HKLM" Key="Software\VMGate\Desktop">
+              <RegistryValue Name="Version" Value="$(var.Version)" KeyPath="yes" Type="string" />
+              <RegistryValue Name="InstallDir" Value="[AppFolder]" Type="string" />
+            </RegistryKey>
+            <RemoveFolder Id="RemoveMenu" Directory="VMGateMenu" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="VMGateMenu" Name="VMGate" />
+      </Directory>
+    </Directory>
+    <Feature Id="Desktop" Title="VMGate 宿主机网关" Level="1" Absent="disallow">
+      <ComponentRef Id="InstallRecord" />
+      <ComponentGroupRef Id="Payload" />
+    </Feature>
+    <UI>
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft YaHei UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft YaHei UI" Size="11" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft YaHei UI" Size="10" Bold="yes" />
+      <TextStyle Id="VMGateTitle" FaceName="Microsoft YaHei UI" Size="17" Bold="yes" Red="13" Green="93" Blue="77" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="ExitDialog" />
+      <Dialog Id="GatewayWelcome" Width="370" Height="249" Title="VMGate 安装">
+        <Control Id="Title" Type="Text" X="22" Y="17" Width="330" Height="30" Transparent="yes" NoPrefix="yes" Text="{\VMGateTitle}VMGate   $(var.Version)" />
+        <Control Id="Intro" Type="Text" X="23" Y="52" Width="324" Height="18" Text="{\WixUI_Font_Title}安装宿主机网关和本地控制台" />
+        <Control Id="Description" Type="Text" X="23" Y="78" Width="324" Height="37" Text="请先锁定并退出正在运行的网关。安装完成后，从开始菜单打开 VMGate，在首页完成三步搭建。" />
+        <Control Id="Privacy" Type="Text" X="23" Y="118" Width="324" Height="37" Text="安装不会更改网络、防火墙或虚拟机设置。已有配置、白名单与来宾回执会保留。首次启动时网关保持锁定。" />
+        <Control Id="Target" Type="Text" X="23" Y="162" Width="324" Height="32" Text="安装位置  系统的 Program Files\VMGate 文件夹" />
+        <Control Id="Line" Type="Line" X="0" Y="199" Width="370" Height="1" />
+        <Control Id="Install" Type="PushButton" X="182" Y="212" Width="82" Height="24" Default="yes" ElevationShield="yes" Text="安装(&amp;I)">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="272" Y="212" Width="76" Height="24" Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
+      <Dialog Id="GatewayMaintenance" Width="370" Height="207" Title="VMGate 维护">
+        <Control Id="Title" Type="Text" X="22" Y="16" Width="328" Height="28" Text="{\VMGateTitle}VMGate   $(var.Version)" />
+        <Control Id="Copy" Type="Text" X="22" Y="52" Width="326" Height="88" Text="请先锁定并退出网关。修复会重装程序。卸载会移除宿主程序、快捷方式和安装注册项，保留配置、回执和网络保护。&#13;&#10;&#13;&#10;如需恢复原网络，请在卸载前按部署页指引操作。" />
+        <Control Id="Line" Type="Line" X="0" Y="151" Width="370" Height="1" />
+        <Control Id="Repair" Type="PushButton" X="67" Y="167" Width="93" Height="24" Text="修复" ElevationShield="yes">
+          <Publish Property="REINSTALL" Value="ALL" Order="1">1</Publish>
+          <Publish Property="REINSTALLMODE" Value="amus" Order="2">1</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="3">1</Publish>
+        </Control>
+        <Control Id="Remove" Type="PushButton" X="166" Y="167" Width="93" Height="24" Text="卸载宿主程序" ElevationShield="yes">
+          <Publish Event="Remove" Value="ALL" Order="1">1</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="2">1</Publish>
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="265" Y="167" Width="82" Height="24" Text="取消" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+      </Dialog>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="90">1</Publish>
+      <InstallUISequence>
+        <Show Dialog="GatewayWelcome" Before="ProgressDlg">NOT Installed AND NOT REMOVE</Show>
+        <Show Dialog="GatewayMaintenance" Before="ProgressDlg">Installed AND NOT (REMOVE OR REINSTALL OR RESUME)</Show>
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Product>
+</Wix>

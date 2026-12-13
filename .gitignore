@@ -12,6 +12,8 @@
 /docs/*
 !/docs/gateway-design.md
 !/core.py
+!/geodb.py
+!/link_guard.py
 !/traffic.py
 !/claude_rules.py
 !/domain_policy.py
@@ -43,6 +45,7 @@
 !/packaging/*.py
 !/packaging/*.cs
 !/packaging/*.manifest
+!/packaging/*.wxs
 !/packaging/build-switch.ps1
 !/tests/
 /tests/*

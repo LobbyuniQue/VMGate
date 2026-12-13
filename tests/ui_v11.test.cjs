@@ -39,7 +39,7 @@ async function mock(t) {
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/setup.js','setup.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
@@ -93,7 +93,7 @@ async function mock(t) {
     // Trigger state polling manually to reproduce changes before or after a save.
     await page.addInitScript(() => {
       const interval = window.setInterval.bind(window);
-      window.setInterval = (fn, ms) => ms === 5000 ? 0 : interval(fn, ms);
+      window.setInterval = (fn, ms) => ms === 2000 ? 0 : interval(fn, ms);
     });
     await page.goto(origin + '/#route');
     await page.waitForFunction(() => connected && !fetching);
@@ -543,7 +543,8 @@ test('filters separate actions and severity, last lock survives and stage timing
 test('polling preserves an old draft and never re-enables a revoked rule', async t => {
   const {open, requests, state} = await mock(t);
   const a = await open(), b = await open();
-  await a.fill('#listen-port', '18777');
+  await a.click('#network-advanced > summary');
+  await a.fill('#listen-port','18777');
   await a.click('details.auth:first-of-type summary');
   await a.fill('#up-pass', 'mock-private-password');
   await b.uncheck('#rule-rows input');
@@ -584,7 +585,8 @@ test('polling preserves an old draft and never re-enables a revoked rule', async
 test('a 409 just before refresh keeps the draft and locks further saves', async t => {
   const {open, requests, state} = await mock(t);
   const page = await open();
-  await page.fill('#listen-port', '18777');
+  await page.click('#network-advanced > summary');
+  await page.fill('#listen-port','18777');
   await page.click('#save');
   await page.waitForSelector('#confirm-dialog[open]');
   state.config.upstream.port = 12345;
@@ -619,6 +621,8 @@ test('health is timestamped and clears when disconnected, guest receipt is a sna
   const {open, state} = await mock(t);
   const page = await open();
   await page.click('nav a[href="#overview"]');
+  assert.ok(await page.isHidden('#health-policy'));
+  await page.click('#relay-detail > summary');
   assert.match(await page.innerText('#health-policy'), /20 秒.*75 秒/);
   assert.match(await page.innerText('#overview-checks'), /09:12:10.*剩余/);
   assert.match(await page.innerText('#overview-checks'), /部署时的状态/);
@@ -795,6 +799,7 @@ test('RC4 rules-only save excludes hidden network edits and leaves the route dra
   const {open,state,traffic,requests,bodies}=await mock(t);
   monitorFixture(state,traffic);
   const p=await open();
+  await p.click('#network-advanced > summary');
   await p.fill('#listen-port','18555');
   await p.click('details.auth:first-of-type summary');
   await p.fill('#up-pass','fake-private-draft');
@@ -833,6 +838,7 @@ test('RC4 invalid hidden port does not stop a rules-only save and a stale revisi
   const {open,state,traffic,requests}=await mock(t);
   monitorFixture(state,traffic);
   const p=await open();
+  await p.click('#network-advanced > summary');
   await p.fill('#listen-port','');
   await p.click('nav a[href="#domain-rules"]');
   await p.uncheck('#rule-rows input[value="claude.ai"]');
@@ -975,6 +981,7 @@ test('RC4 a concurrent revision returned with a rules save cannot rebase a draft
   const {open,state,traffic,requests}=await mock(t);
   monitorFixture(state,traffic);
   const p=await open();
+  await p.click('#network-advanced > summary');
   await p.fill('#listen-port','18555');
   await p.click('nav a[href="#domain-rules"]');
   await p.uncheck('#custom-rows input[value="docs.example.com"]');
@@ -1088,6 +1095,7 @@ test('RC5 matches separate removal kits, rejects downgrade and hides unavailable
 test('RC5 config comparison cancels stale reviews, never puts a password into displayed changes', async t=>{
   const {open,state,requests,previews,proofs}=await mock(t);
   const p=await open();
+  await p.click('#network-advanced > summary');
   await p.fill('#listen-port','18922');
   await p.click('details.auth:first-of-type summary');
   await p.fill('#up-pass','fixture-pass-never-shown');
@@ -1193,4 +1201,170 @@ test('RC5 app and host groups preserve port identity, unknown apps and latency s
   await p.waitForSelector('#group-rows .group-row',{state:'detached'});
   assert.equal(await p.innerText('#group-origin'),'');
   assert.equal(requests.length,0);
+});
+
+test('v1.3.1 the three setup steps can be operated on the overview without a settings detour', async t => {
+  const {open,state,requests}=await mock(t);
+  state.verification={host:{ok:false,message:'尚未检查'},guest:{ok:false,message:'尚未检查'},upstream:{ok:false,message:'尚未检查'}};
+  const p=await open();
+  await p.setViewportSize({width:1280,height:720});
+  await p.click('nav [href="#overview"]');
+  await p.waitForSelector('#overview');
+  assert.equal(await p.locator('#overview [data-step]').count(),3);
+  for (const id of ['quick-audit','quick-harden','quick-kit','quick-attest','quick-probe','quick-route']) {
+    const action=p.locator('#overview #'+id);
+    assert.ok(await action.isVisible(),id);
+    const box=await action.boundingBox();
+    assert.ok(box.y+box.height<=720, id+' must be above the fold');
+  }
+  assert.ok(await p.isDisabled('#quick-kit'));
+  assert.ok(await p.isDisabled('#power'));
+  await p.click('#quick-audit'); await idle(p);
+  assert.deepEqual(requests.map(x=>x.action),['audit']);
+  await p.click('#quick-harden');await p.waitForSelector('#confirm-dialog[open]');
+  await p.click('#confirm-dialog button[value=cancel]');await idle(p);
+  assert.deepEqual(requests.map(x=>x.action),['audit']);
+  state.verification.host={ok:true};await p.evaluate(()=>refresh());
+  assert.ok(await p.isEnabled('#quick-kit'));
+  const [chooser]=await Promise.all([p.waitForEvent('filechooser'), p.click('#quick-attest')]);
+  await chooser.setFiles({name:'VMGate-Receipt.json',mimeType:'application/json',buffer:Buffer.from('{"schema":1}')});
+  await p.waitForFunction(()=>!pending && !fetching && !document.getElementById('notice').hidden);
+  await p.click('#quick-probe');await idle(p);
+  assert.deepEqual(requests.map(x=>x.action),['audit','guest','probe']);
+  assert.ok(await p.isVisible('#overview'));
+});
+
+test('v1.3.1 a failed check takes the user to its control without writing anything', async t => {
+  const {open,state,requests}=await mock(t);
+  state.verification.host={ok:false,message:'宿主隔离未通过',checks:[{id:'adapter',ok:false,label:'隔离网卡与地址'}]};
+  state.verification.upstream={ok:false,failedStage:'firstHop',message:'第一跳未连接'};
+  const p=await open();
+  await p.click('nav [href="#overview"]');
+  await p.waitForSelector('#overview');
+  assert.equal(await p.locator('#overview [data-step="host"] [data-help]').count()>=1,true);
+  await p.locator('#overview [data-step="host"] [data-help]').first().click();
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='interface');
+  await p.click('nav [href="#overview"]');
+  await p.locator('#overview [data-step="upstream"] [data-help]').first().click();
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='up-host');
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.3.1 repeated unchanged polling leaves the active setup button and hidden histories intact', async t=>{
+  const {open,state}=await mock(t);
+  labFixture(state);
+  state.events=Array.from({length:100},(_,i)=>({action:'system',level:'info',message:'sample '+i,time:'2026-12-12T09:12:10+08:00'}));
+  const p=await open();
+  await p.click('nav [href="#overview"]'); await p.waitForSelector('#overview');
+  const metrics=await p.evaluate(async()=>{
+    const observer=new MutationObserver(()=>{});
+    let modifications=0, hidden=0;
+    observer.observe(document.querySelector('main'), {childList:true,subtree:true});
+    let start=performance.now();
+    for(let i=0;i<15;i++){
+      accept(structuredClone(state));
+      for(const m of observer.takeRecords()){
+        modifications+=m.addedNodes.length;
+        if(m.target.closest?.('#all-events, #metric-chart, #rules-table')) hidden+=m.addedNodes.length;
+      }
+    }
+    const elapsed=performance.now()-start;
+    observer.disconnect();
+    return {hidden,modifications,elapsed:Math.round(elapsed*100)/100};
+  });
+  console.log('Repaint budget before/after '+JSON.stringify(metrics));
+  assert.equal(metrics.hidden,0);
+  assert.ok(metrics.modifications<500);
+});
+
+test('v1.3.1 notice maps an MSI path change to isolation and a port conflict expands advanced settings', async t => {
+  const {open,state,requests}=await mock(t);
+  const p=await open();
+  await p.click('nav a[href="#overview"]');
+  let count=0;
+  await p.route('**/api/audit',async route=>{
+    count++;
+    state.verification.host={ok:false,message:'隔离检查未通过',checks:[{id:'ruleGateway',ok:false}]};
+    await route.fulfill({status:400,json:{message:'宿主检查失败',state}});
+  });
+  await p.click('#quick-audit');await p.waitForSelector('#notice.failure .repair-link');
+  await idle(p);
+  assert.match(await p.innerText('#quick-host-hint'),/程序.*端口/);
+  await p.click('#notice.failure .repair-link');
+  await p.waitForFunction(()=>location.hash==='#deploy' && document.activeElement.id==='harden');
+  assert.ok(!await p.isVisible('dialog[open]'));
+  assert.equal(count,1);
+  state.verification.host.checks[0].id='listener';
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#overview"]');await p.click('#quick-host-hint');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='listen-port');
+  assert.ok(await p.isVisible('#listen-port'));
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.3.1 protection holds and loss of connection always supersede the overview shortcuts', async t => {
+  const {open,state,requests}=await mock(t);
+  labFixture(state); state.diagnosticHold=true;
+  const p=await open();
+  await p.click('nav [href="#overview"]');
+  assert.ok(await p.isDisabled('#power'));
+  assert.ok(await p.isDisabled('#quick-attest'));
+  await p.click('#setup-issue');
+  await p.waitForFunction(()=>location.hash==='#health' && document.activeElement.id==='run-checkup');
+  state.diagnosticHold=false;state.receiptReview=true;
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#overview"]');await p.click('#setup-issue');
+  await p.waitForFunction(()=>location.hash==='#deploy' && document.activeElement.id==='attest');
+  await p.click('nav [href="#overview"]');await p.evaluate(()=>disconnected());
+  for (const id of ['quick-kit','quick-attest','quick-audit','quick-probe','quick-harden','power']) assert.ok(await p.isDisabled('#'+id),id);
+  assert.doesNotMatch(await p.innerText('#overview-checks'),/已通过|已匹配|剩余/);
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.3.1 global lock is reachable from settings and does not submit an edited draft',async t=>{
+  const {open,state,requests}=await mock(t);
+  state.status.running=state.status.online=true;
+  const p=await open();
+  await p.setViewportSize({width:390,height:720});
+  await p.fill('#up-host','127.0.0.2');
+  await p.evaluate(()=>window.scrollTo(0,document.body.scrollHeight));
+  const lock=p.locator('#global-lock');
+  await lock.waitFor({state:'visible'});
+  assert.ok((await lock.boundingBox()).y<80);
+  await lock.click();await idle(p);
+  assert.deepEqual(requests.map(x=>x.action),['stop']);
+  assert.equal(await p.inputValue('#up-host'),'127.0.0.2');
+  assert.ok(await lock.isHidden());
+});
+
+test('v1.3.1 recent error and diagnostics focus the intended hop and never enable it themselves', async t => {
+  const {open,state,requests}=await mock(t);
+  state.events=[{action:'error',level:'error',stage:'secondHop',message:'验证失败',time:'2026-12-12T09:12:10+08:00'}];
+  const p=await open();
+  await p.click('nav [href="#overview"]');
+  await p.click('#recent-events .repair-link');
+  await p.waitForFunction(()=>document.activeElement.id==='hop-toggle');
+  assert.equal(await p.getAttribute('#hop-toggle','aria-checked'),'false');
+  state.config.secondHop={scheme:'socks5',host:'203.0.113.9',port:1050};
+  state.revision='rev-2';
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#diagnose"]');
+  await p.click('#fault-selection .repair-link');
+  await p.waitForFunction(()=>document.activeElement.id==='hop-host');
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.3.1 a local listener problem leads to its exact field even under the upstream gate', async t => {
+  const {open,state,requests}=await mock(t);
+  state.verification.upstream={ok:false,failedStage:'firstHop',message:'宿主监听地址已失效，请检查隔离网卡。'};
+  const p=await open();
+  await p.click('nav [href="#overview"]');
+  await p.click('#quick-upstream-hint');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='listen-ip');
+  state.verification.upstream.message='本机上游代理已停止监听，请先启动代理并核对端口。';
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#overview"]');
+  await p.click('#quick-upstream-hint');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='up-port');
+  assert.deepEqual(requests,[]);
 });

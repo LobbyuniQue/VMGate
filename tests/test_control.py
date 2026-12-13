@@ -24,6 +24,7 @@ class FakeEngine:
 
 
 class FakeDeploy:
+    link_snapshot = None  # Uses synthetic interfaces. Real monitor integration has its own loopback test.
     healthy = True
     def audit_host(self, cfg): return {"ok":self.healthy,"checks":[]}
     def build_kit(self, cfg):

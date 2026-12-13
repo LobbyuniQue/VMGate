@@ -131,13 +131,17 @@ function showPage(moveFocus = false) {
     });
   }
 }
-function notice(message, kind = '', lasting = false) {
+function notice(message, kind = '', lasting = false, related = '') {
   connectionNotice = false;
   clearTimeout(noticeTimer);
   const node = $('notice');
   node.textContent = message;
   node.className = kind;
   node.hidden = !message;
+  if (message && (kind === 'failure' || related)) {
+    const target = setupPanel.forAction(related, message);
+    if (!sessionExpired && !closed) node.append(setupPanel.link(target, message, related));
+  }
   if (message && !lasting) noticeTimer = setTimeout(() => { node.hidden = true; }, 11000);
 }
 function savedConfig() {
@@ -655,6 +659,7 @@ function controls() {
   renderLabControls(writable, busy, active);
   changePanel.sync();
   diagnosticsPanel.sync(writable, busy);
+  setupPanel.sync();
   trafficPanel.controls(writable, busy);
   trafficPanel.sync();
 }
@@ -693,6 +698,7 @@ function examRow(root, label, status, yes='已通过', no='未通过', idle='待
   const row = elem('div','exam-line');
   row.append(elem('span','',label), elem('b','check-pill' + (status === true ? ' good' : status === false ? ' bad' : ''),
     status === true ? yes : status === false ? no : idle));
+  if (status === false) row.append(setupPanel.link(setupPanel.forExam(label, root)));
   root.append(row);
 }
 function seconds(ms) { return Number.isFinite(ms) ? (ms / 1000).toFixed(2) + ' 秒' : '—'; }
@@ -833,6 +839,7 @@ function renderCheckResults(key) {
   if (!value || typeof value !== 'object') return;
   const message = value.message || value.error;
   if (message && message !== '尚未检查') result.append(elem('p', failed(value) ? 'failed' : '', message));
+  if (failed(value)) result.append(setupPanel.link(setupPanel.forCheck(key)));
   if (key === 'upstream') {
     const timings = value.timingsMs || value.result?.timingsMs || {};
     const stage = value.failedStage;
@@ -857,7 +864,11 @@ function renderCheckResults(key) {
     else if (entry && typeof entry === 'object') {
       const names = {adapter:'隔离网卡与地址',ics:'Internet 连接共享',bridge:'网络桥接',nat:'重叠 NAT 网段',hns:'Hyper-V 管理网络',firewall:'防火墙配置',forwarding:'IPv4 / IPv6 转发',ready:'维护锁定状态'};
       const text = [entry.ok === true ? '通过' : entry.ok === false ? '未通过' : '', names[entry.id] || entry.label || entry.name || entry.title || entry.key, entry.message || entry.detail].filter(Boolean).join(' · ');
-      if (text) list.append(elem('li', entry.ok === false ? 'failed' : '', text));
+      if (text) {
+        const li = elem('li', entry.ok === false ? 'failed' : '', text);
+        if (entry.ok === false) li.append(setupPanel.link(setupPanel.forCheck(key, entry)));
+        list.append(li);
+      }
     }
   }
   if (list.childElementCount) result.append(list);
@@ -888,8 +899,9 @@ function updateHealth() {
     const remaining = Number.isFinite(result?.remaining) ? Math.max(0, result.remaining - elapsed) : null;
     const details = timestamp ? '上次通过 ' + eventTime(timestamp) : '暂无通过记录';
     const expiry = remaining === null ? '' : remaining === 0 ? ' · 已到期' : ' · 剩余 ' + remaining + ' 秒';
-    for (const node of document.querySelectorAll('[data-health="' + key + '"]')) {
-      node.textContent = details + expiry;
+    for (const node of document.querySelectorAll('[data-health="' + key + '"], [data-quick-health="' + key + '"]')) {
+      const value = timestamp || remaining !== null || node.dataset.health ? details + expiry : '';
+      if (node.textContent !== value) node.textContent = value;
       node.classList.toggle('due', remaining !== null && remaining <= health.interval);
     }
   }
@@ -905,20 +917,27 @@ function paintLog(container, entries, emptyMessage) {
     const text = elem('span','log-text');
     if (action) text.append(elem('b','log-action', action));
     text.append(document.createTextNode(entry.message || ''));
+    if (type === 'error' || entry.action === 'deny') text.append(setupPanel.link(setupPanel.logTarget(entry)));
     row.append(icon, text, elem('time','log-time',eventTime(entry.time)));
     rows.append(row);
   }
   if (!entries.length) rows.append(elem('p','empty',emptyMessage));
   container.replaceChildren(rows);
 }
+let logKey = '';
 function renderLogs() {
   const lock = state?.lastLock;
+  const fingerprint = JSON.stringify([connected,state?.revision,lock,state?.events,
+    $('log-query').value,$('log-level').value,$('log-action').value]);
+  if (fingerprint === logKey) return;
+  logKey = fingerprint;
   const summary = $('last-lock');
   summary.hidden = !lock;
   if (lock) {
     const where = stageNames[lock.failedStage];
     summary.replaceChildren(elem('strong','','最近一次锁网'), elem('time','log-time',eventTime(lock.time)),
       elem('p','',(where ? where + ' · ' : '') + lock.message));
+    if (lock.level === 'error') summary.append(setupPanel.link(setupPanel.logTarget(lock)));
   }
   const all = Array.isArray(state?.events) ? [...state.events] : [];
   const sorted = all.map((event, index) => ({event, index, stamp: Date.parse(event.time) || (typeof event.time === 'number' ? event.time : 0)}))
@@ -959,41 +978,37 @@ function render() {
   $('exit-check-summary').textContent = probe?.message && probe.message !== '尚未检查'
     ? probe.message : connected ? '尚无出口验证结果。' : '当前出口待确认。';
   let count = 0;
-  const list = $('overview-checks');
-  list.replaceChildren();
   for (const check of checks) {
     const value = statusOf(check.key), pass = valid(value), bad = failed(value);
     if (pass) count++;
-    const css = 'check-pill' + (pass ? ' good' : bad ? ' bad' : '');
-    const label = !connected ? '待确认' : pass ? check.done : bad ? '未通过' : check.waiting;
-    const row = elem('div','mini-row'), name = elem('span');
-    name.append(glyph(check.icon), document.createTextNode(check.name));
-    row.append(name, elem('span',css,label));
-    list.append(row);
-    $(check.key + '-status').className = css;
-    $(check.key + '-status').textContent = label;
+    const status = $(check.key + '-status');
+    status.className = 'check-pill' + (pass ? ' good' : bad ? ' bad' : '');
+    status.textContent = !connected ? '待确认' : pass ? check.done : bad ? '未通过' : check.waiting;
     renderCheckResults(check.key);
-    if (check.key === 'guest') {
-      const time = value?.checkedAt ? ' · 自检 ' + eventTime(value.checkedAt) : '';
-      const detail = connected && value?.clockSkew
-        ? '来宾时钟可能偏快，请校时后重新自检'
-        : '仅反映部署时的状态' + time;
-      row.append(elem('small','check-detail', detail));
-    } else if (connected && state.health) {
+    if (connected && state.health && check.key !== 'guest') {
       const detail = elem('small','check-detail');
       detail.dataset.health = check.key;
-      row.append(detail);
-      $(check.key + '-result').append(detail.cloneNode());
+      $(check.key + '-result').append(detail);
     }
   }
-  decorate(list);
   if (connected && state.health) {
-    $('health-policy').textContent = '在线时每 ' + state.health.interval + ' 秒复核宿主和上游。任一结果超过 ' + state.health.validFor + ' 秒未更新，网关自动锁定。';
+    const h = state.health;
+    const fast = h.linkIntervalMs && h.heartbeat
+      ? '在线时每 ' + h.linkIntervalMs + ' 毫秒复核本机链路，每轮成功后约 ' + h.heartbeat +
+        ' 秒再次沿配置的代理发送出口心跳，会使用代理流量。' : '';
+    $('health-policy').textContent = fast + '每 ' + h.interval + ' 秒启动宿主与上游完整复核。任一结果超过 ' + h.validFor + ' 秒未更新，网关自动锁定。';
   }
   updateHealth();
   $('checks-count').textContent = (connected ? count : '—') + ' / 3';
   if (connected) fillForm();
   renderLab(); renderMigration(); renderLogs(); controls();
+}
+function renderKey(data) {
+  // Countdown nodes have their own timer. Keep diagnostics, fingerprints,
+  // revision checks, token changes and the emergency lock fully live.
+  const h = data?.health;
+  return JSON.stringify({...data, health:h && {...h, host:{...h.host, remaining:null},
+    upstream:{...h.upstream, remaining:null}}});
 }
 function accept(data) {
   if (!data || !data.config || !data.status) throw new Error('本地服务返回了无效状态。');
@@ -1002,6 +1017,8 @@ function accept(data) {
     focusReview = false;
     $('log-query').value = $('log-action').value = $('log-level').value = '';
   }
+  const stable = connected && !pending && !lockOutstanding && !connectionNotice && !sessionExpired &&
+    state && renderKey(data) === renderKey(state);
   state = data;
   healthReceivedAt = performance.now();
   token = data.token || token;
@@ -1017,7 +1034,8 @@ function accept(data) {
     notice(quitting ? '已确认网关锁定，控制服务仍在运行。请重新退出。' : '已确认网关处于锁定状态。',
       quitting ? 'warning' : '', quitting);
   }
-  render();
+  if (stable) updateHealth();
+  else render();
 }
 async function request(path, options, ms = 45000) {
   const controller = new AbortController();
@@ -1027,9 +1045,13 @@ async function request(path, options, ms = 45000) {
     if (response.status === 403) throw new SessionExpired();
     if (response.status === 409) throw new RevisionConflict();
     if (!response.ok) {
-      let message = '请求失败（' + response.status + '）';
-      try { const error = await response.json(); message = error.message || error.error || message; } catch { /* no JSON response */ }
-      throw new Error(message);
+      const failure = new Error('请求失败（' + response.status + '）');
+      try {
+        const error = await response.json();
+        failure.message = error.message || error.error || failure.message;
+        failure.snapshot = error.state;
+      } catch { /* no JSON response */ }
+      throw failure;
     }
     return response;
   } finally { clearTimeout(timer); }
@@ -1122,7 +1144,7 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
       if (name === 'select-profile') resetDraft();
       if (data.state && token && !sessionExpired) accept(data.state);
       if (name === 'guest-test' && data.state?.guestTest?.passed === false) {
-        notice(data.message || '体检未通过，网关已锁定。请核对来宾保护。','failure',true);
+        notice(data.message || '体检未通过，网关已锁定。请核对来宾保护。','failure',true,'checkup');
         return false;
       }
       if (name === 'guest-test' && data.state?.guestTest?.clockSkew) {
@@ -1146,7 +1168,8 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
       } else if (error instanceof TypeError || error instanceof SessionExpired || error.name === 'AbortError') {
         disconnected(locking ? '锁定结果未确认。' : '操作结果未确认。', error instanceof SessionExpired);
       } else {
-        notice(error.message || '操作失败。', 'failure', true);
+        if (error.snapshot?.status && error.snapshot?.config && token && !sessionExpired) accept(error.snapshot);
+        notice(error.message || '操作失败。', 'failure', true, name);
       }
     }
     return false;
@@ -1209,12 +1232,13 @@ function power() {
   if (canStop()) action('stop', {}, '网关已锁定。');
   else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
 }
+setupPanel.bind();
 changePanel.bind();
 trafficPanel.bind();
 diagnosticsPanel.bind();
 decorate();
 showPage();
-window.addEventListener('hashchange', () => showPage(true));
+window.addEventListener('hashchange', () => { showPage(true); setupPanel.afterNavigation(); });
 for (const id of ['profile-lock','exam-stop']) $(id).addEventListener('click',() => action('stop'));
 $('profile-select').addEventListener('change', controls);
 $('profile-switch').addEventListener('click', () => {
@@ -1365,7 +1389,7 @@ $('receipt').addEventListener('change',async () => {
     const receipt = JSON.parse((await file.text()).replace(/^\uFEFF/,''));
     if (!receipt || Array.isArray(receipt) || typeof receipt !== 'object') throw new Error();
     await action('guest',{receipt,revision},'来宾回执已匹配。');
-  } catch (error) { notice(error instanceof SyntaxError || !error.message ? '请选择来宾生成的有效 JSON 回执。' : error.message, 'failure', true); }
+  } catch (error) { notice(error instanceof SyntaxError || !error.message ? '请选择来宾生成的有效 JSON 回执。' : error.message, 'failure', true,'guest'); }
 });
 $('log-query').addEventListener('input',renderLogs);
 $('log-level').addEventListener('change',renderLogs);
@@ -1373,5 +1397,5 @@ $('log-action').addEventListener('change',renderLogs);
 document.addEventListener('visibilitychange',() => { if (!document.hidden) refresh(); });
 controls();
 refresh();
-setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
 setInterval(() => { if (!document.hidden && connected) updateHealth(); }, 1000);

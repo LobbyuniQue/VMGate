@@ -67,7 +67,7 @@ const diagnosticsPanel = (() => {
     if (issue || ok) {
       const note = elem('div','fault-result' + (issue ? ' failed' : ''));
       note.append(elem('b','',value.message || summary));
-      if (issue) note.append(elem('span','',hint(stage)));
+      if (issue) note.append(elem('span','',hint(stage)), setupPanel.link(setupPanel.forCheck('upstream')));
       target.append(note);
     }
   }
@@ -91,6 +91,8 @@ const diagnosticsPanel = (() => {
     if (entry.app) body.append(elem('p','fault-muted',entry.app));
     const help = elem('div','fault-next');
     help.append(elem('h3','',entry.action === 'deny' ? '核对策略' : '下一步'),elem('p','',hint(stage)));
+    const target = setupPanel.logTarget(entry);
+    if (target !== 'events') help.append(setupPanel.link(target));
     node.replaceChildren(tag,elem('h2','',title(stage)),body,help);
   }
   function recent() {
