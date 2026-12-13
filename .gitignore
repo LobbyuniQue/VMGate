@@ -51,6 +51,7 @@
 /tests/*
 !/tests/test_*.py
 !/tests/smoke_*.py
+!/tests/smoke_rules.cjs
 !/tests/*.test.cjs
 **/__pycache__/
 **/*.pyc

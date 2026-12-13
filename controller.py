@@ -12,14 +12,17 @@ import threading
 import time
 
 import changes
+import claude_rules
+import domain_policy
 import settings
 import geodb
 import link_guard
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
-from claude_rules import catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids
+from claude_rules import (catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids,
+                          permanent, TEMPORARY_MINUTES)
 from strict_upstream import load_sakuracat_hop
-from core import Engine
+from core import ANTHROPIC_INGRESS, Engine, HeartbeatError
 from deploy import identity, kit, observer
 from deploy.history import DeploymentHistory
 
@@ -94,6 +97,7 @@ class Controller:
         self.deploy = deployment
         self.mutex = threading.RLock()
         self.operation = threading.Lock()
+        self.reviewing_link = False
         self.engine_shutdown = threading.Lock()
         self.disposed = False
         self.done = threading.Event()
@@ -130,7 +134,7 @@ class Controller:
         db = geodb.path_for(ROOT)
         self.db_path = db
         self.db_stamp = None
-        self.country = dict(ready=False, version="2026-12", records=711243)
+        self.country = dict(ready=False, version="2026-12", records=geodb.V4_COUNT + geodb.V6_COUNT)
         self.verify_country()
         self.engine = engine_type(on_event=self.engine_event, data_path=db)
         self.engine.admit_gate = self._admit
@@ -259,6 +263,7 @@ class Controller:
                 pairing = secrets.token_urlsafe(24)
                 sample = identity.replace_pairing(sample, adapter, cfg, pairing)
                 settings.save(self.config_path, cfg, pairing)
+                self.config["customRules"] = permanent(self.config["customRules"])
                 self.rule_history, self.history_invalid = [], False
                 self.pairing = pairing
                 self.verification["guest"] = check(False, "已更换来宾身份，请使用新部署包并重新导入回执。")
@@ -361,14 +366,14 @@ class Controller:
             raise link_guard.Unavailable("未取得有效的链路状态，网关已锁定。")
         return mark
 
-    def _link_failed(self, epoch, message, stage="firstHop"):
+    def _link_failed(self, epoch, message, stage="firstHop", **details):
         with self.mutex:
             if not self.online or epoch != self.epoch:
                 return
-            self.verification["upstream"] = check(False, message, failedStage=stage)
+            self.verification["upstream"] = check(False, message, failedStage=stage, **details)
             self.deadlines.pop("upstream", None)
             self._revoke()
-            self.log("error", message, "lock", failedStage=stage)
+            self.log("error", message, "lock", failedStage=stage, **details)
         self._stop_engine()
 
     def _renew_link(self):
@@ -437,8 +442,9 @@ class Controller:
                 self.engine.heartbeat(token)
             except Exception as exc:
                 stage = getattr(exc, "failed_stage", "exit")
-                self._link_failed(epoch, "出口心跳失败或出口已变化，已锁网。请检查代理链路。",
-                                  stage if stage in PROBE_STAGES else "exit")
+                code = exc.code if isinstance(exc, HeartbeatError) else "unverified"
+                self._link_failed(epoch, HeartbeatError.REASONS[code],
+                                  stage if stage in PROBE_STAGES else "exit", heartbeatFailure=code)
                 continue
             with self.mutex:
                 if epoch != self.epoch or not self.online:
@@ -448,7 +454,7 @@ class Controller:
                     self.pulse_until = now + link_guard.HEARTBEAT_LEASE
                     self.pulse_due = now + link_guard.HEARTBEAT
                     continue
-            self._link_failed(epoch, "出口心跳超时，已锁网。", "exit")
+            self._link_failed(epoch, HeartbeatError.REASONS["timeout"], "exit", heartbeatFailure="timeout")
 
     def _record_check(self, key, result, epoch):
         with self.mutex:
@@ -509,9 +515,12 @@ class Controller:
             if link_expired or pulse_expired:
                 reason = ("本机链路" if link_expired else "出口心跳") + "复核过期，网关已锁定。"
                 stage = "firstHop" if link_expired else "exit"
-                self.verification["upstream"] = check(False, reason, failedStage=stage)
+                details = dict(failedStage=stage)
+                if not link_expired:
+                    details["heartbeatFailure"] = "timeout"
+                self.verification["upstream"] = check(False, reason, **details)
                 self.deadlines.pop("upstream", None)
-                self.log("error", reason, "lock", failedStage=stage)
+                self.log("error", reason, "lock", **details)
             else:
                 label = "来宾身份" if vm_expired else "、".join(HEALTH_NAMES[k] for k in due)
                 self.log("error", label + "复核过期，网关已锁定。", "lock")
@@ -566,6 +575,10 @@ class Controller:
 
     def verify_country(self):
         try:
+            self.domain_info = domain_policy.verify_policy()
+        except domain_policy.DomainPolicyError:
+            self.domain_info = dict(ready=False, version=domain_policy.VERSION, ruleCount=0)
+        try:
             info = self.db_path.stat()
             stamp = (info.st_ino, info.st_size, info.st_mtime_ns)
             if self.db_stamp != stamp:
@@ -574,7 +587,7 @@ class Controller:
         except OSError:
             self.db_stamp = None
             self.country["ready"] = False
-        return self.country["ready"]
+        return self.country["ready"] and self.domain_info["ready"]
 
     def refresh_interfaces(self):
         try:
@@ -613,7 +626,14 @@ class Controller:
     def state(self):
         with self.mutex:
             eng = self.engine.status()
+            online = self._admit() and eng.get("running", False)
+            activity = self.engine.rule_activity() if online and hasattr(self.engine, "rule_activity") else None
+            expired = [r["domain"] for r in self.config["customRules"]
+                       if "expiresAt" in r and r["expiresAt"] <= claude_rules.grant_now()]
             return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
+                                 ruleActivity=activity, expiredRules=expired, temporaryMinutes=list(TEMPORARY_MINUTES),
+                                 ruleSources=dict(domains=self.domain_info, ingressCount=len(ANTHROPIC_INGRESS),
+                                                  domainSha256=domain_policy.SHA256, countryCsvSha256=geodb.CSV_SHA),
                                  ruleHistory=dict(count=len(self.rule_history), limit=changes.HISTORY_LIMIT,
                                                   invalid=self.history_invalid),
                                  customLimit=MAX_CUSTOM_RULES, observerIssued=bool(observer.load(self.directory, self.pairing)),
@@ -621,8 +641,8 @@ class Controller:
                                  checkup=self._check_state(), guestTest=self.guest_test,
                                  diagnosticHold=self._hold_path.exists(), receiptReview=self._receipt_review_path.exists(),
                                  revision=self.revision, health=self._health(),
-                                 status={**eng, "online":self._admit() and eng.get("running", False),
-                                         "busy":self.operation.locked()},
+                                 status={**eng, "online":online, "busy":self.operation.locked(),
+                                         "reviewingLink":self.reviewing_link},
                                  verification=self.verification, country=self.country, events=list(self.events),
                                  lastLock=self.last_lock, migration=self.history.plan(self.config, self.interfaces),
                                  historyError=self.history_error))
@@ -947,16 +967,25 @@ class Controller:
             if set(payload) != {"revision", "allowedRuleIds", "customRules"} or not isinstance(payload["allowedRuleIds"], list):
                 raise ValueError("单独保存白名单时只接受完整的两张规则表和配置版本。")
             ids = normalize_ids(payload)
-            return dict(cfg, allowedRuleIds=ids, customRules=normalize_custom(payload["customRules"]),
-                        claudeEch=settings.LEGACY_CLAUDE_RULES.issubset(ids))
-        if target != "save":
+            new = dict(cfg, allowedRuleIds=ids, customRules=normalize_custom(payload["customRules"]),
+                       claudeEch=settings.LEGACY_CLAUDE_RULES.issubset(ids))
+        elif target == "save":
+            for nic in self.interfaces:
+                if nic.get("alias") == payload.get("interfaceAlias") and nic.get("ip") == payload.get("listenIp"):
+                    payload = {**payload, "prefixLength": nic["prefixLength"]}
+                    break
+            new = settings.validate(payload, cfg)
+            self.profiles.ensure_available(new)
+            if changes.rebind(cfg, new):
+                # A once-only exception cannot follow a change in guest identity.
+                if any("expiresAt" in row and row not in cfg["customRules"] for row in new["customRules"]):
+                    raise ValueError("改绑时不能新增临时规则。请先完成改绑，再为新来宾添加。")
+                new["customRules"] = permanent(new["customRules"])
+        else:
             raise ValueError("请选择出网链路或白名单。")
-        for nic in self.interfaces:
-            if nic.get("alias") == payload.get("interfaceAlias") and nic.get("ip") == payload.get("listenIp"):
-                payload = {**payload, "prefixLength": nic["prefixLength"]}
-                break
-        new = settings.validate(payload, cfg)
-        self.profiles.ensure_available(new)
+        for row in new["customRules"]:
+            if "expiresAt" in row and row["expiresAt"] <= claude_rules.grant_now() and row not in cfg["customRules"]:
+                raise ValueError("临时白名单已到期，请移除该条草稿后重新添加。")
         return new
 
     def _preview(self, cfg, payload):
@@ -1053,6 +1082,12 @@ class Controller:
                     payload = {**cfg, "secondHop": load_sakuracat_hop()}
                 target = "save" if action == "import-hop" else action
                 new = self._candidate(target, cfg, payload)
+                if review is None and action != "import-hop":
+                    # An older console can drop the deadline field on round trip.
+                    # Never silently promote an expiring grant into a permanent one.
+                    before = {r["domain"]: r.get("expiresAt") for r in cfg["customRules"]}
+                    if any(r.get("expiresAt") != before.get(r["domain"]) for r in new["customRules"]):
+                        raise ValueError("临时规则或有效期已变化，请在新版控制台核对并确认。")
                 if review is not None and not changes.matches(review, self._review_key, target, self.revision, payload, new):
                     raise ValueError("草稿或实际网卡参数已变化，请重新核对后保存。")
                 if action == "save-rules":
@@ -1173,6 +1208,7 @@ class Controller:
                 with self.mutex:
                     if not self.online:
                         continue
+                    self.reviewing_link = True
                     generation = self.epoch
                     cfg = deepcopy(self.config)
                 if not self.audit(cfg).get("ok"):
@@ -1187,6 +1223,7 @@ class Controller:
                     self.lock_gateway("在线复核未完成，已锁定。" + str(exc), level="error")
                 self.log("error", "在线复核未完成，网关已锁定。" + str(exc)[:200])
             finally:
+                self.reviewing_link = False
                 self.operation.release()
 
     def close(self):

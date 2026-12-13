@@ -5,7 +5,8 @@ import json
 import re
 import secrets
 
-from claude_rules import catalog, normalize_custom, normalize_ids
+import claude_rules
+from claude_rules import catalog, normalize_custom, normalize_ids, permanent
 
 HISTORY_LIMIT = 10
 NETWORK_FIELDS = {"interfaceAlias": "隔离网卡", "listenIp": "监听地址", "listenPort": "监听端口",
@@ -13,7 +14,8 @@ NETWORK_FIELDS = {"interfaceAlias": "隔离网卡", "listenIp": "监听地址", 
 
 
 def rule_set(config):
-    return dict(allowedRuleIds=normalize_ids(config), customRules=normalize_custom(config.get("customRules", [])))
+    return dict(allowedRuleIds=normalize_ids(config),
+                customRules=permanent(normalize_custom(config.get("customRules", []))))
 
 
 def load_history(items):
@@ -46,7 +48,7 @@ def rules_changed(old, new):
 
 
 def remember(history, old, new):
-    if not rules_changed(old, new):
+    if not rules_changed(rule_set(old), rule_set(new)):
         return history
     item = dict(replacedAt=datetime.now(timezone.utc).isoformat(timespec="seconds"), **rule_set(old))
     return [item, *history[:HISTORY_LIMIT - 1]]
@@ -60,16 +62,30 @@ def _flag(value):
     return "未添加" if value is None else "启用" if value else "停用"
 
 
+def _rule_label(item, now):
+    if not item or "expiresAt" not in item:
+        return _flag(item and item["enabled"])
+    end = item["expiresAt"]
+    stamp = datetime.fromtimestamp(end).astimezone().strftime("%m-%d %H:%M:%S")
+    if end <= now:
+        return "已到期 · " + stamp
+    return ("临时启用" if item["enabled"] else "临时停用") + " · 至 " + stamp
+
+
 def rule_diff(old, new):
     before, after = set(normalize_ids(old)), set(normalize_ids(new))
     for item in catalog():
         key = item["id"]
         if (key in before) != (key in after):
             yield dict(kind="builtin", label=item["domain"], before=_flag(key in before), after=_flag(key in after))
-    a, b = custom_map(old), custom_map(new)
+    a, b = ({item["domain"]: item for item in cfg.get("customRules", [])} for cfg in (old, new))
+    now = claude_rules.grant_now()
     for host in sorted(a.keys() | b.keys()):
         if a.get(host) != b.get(host):
-            yield dict(kind="custom", label=host, before=_flag(a.get(host)), after=_flag(b.get(host)))
+            after = _rule_label(b.get(host), now)
+            if a.get(host, {}).get("expiresAt") and host in b and "expiresAt" not in b[host]:
+                after = "长期" + after
+            yield dict(kind="custom", label=host, before=_rule_label(a.get(host), now), after=after)
 
 
 def _endpoint(hop):
@@ -109,9 +125,13 @@ def describe(target, old, new, submitted):
                     value += "（重新写入）"
                 rows.append(dict(kind="auth", label=title + "凭据", before=_credentials(before), after=value))
     rows.extend(rule_diff(old, new))
+    now = claude_rules.grant_now()
+    active = [item for item in new.get("customRules", [])
+              if item["enabled"] and ("expiresAt" not in item or item["expiresAt"] > now)]
     return dict(target=target, rows=rows, rebind=rebind(old, new), blockRegions=new["blockRegions"],
                 adjustedPrefix=new["prefixLength"] if target == "save" and submitted.get("prefixLength") != new["prefixLength"] else None,
-                activeRules=len(normalize_ids(new)) + sum(custom_map(new).values()))
+                temporaryRules=sum("expiresAt" in row for row in active),
+                activeRules=len(normalize_ids(new)) + len(active))
 
 
 def _seal(key, nonce, action, revision, payload, cfg):

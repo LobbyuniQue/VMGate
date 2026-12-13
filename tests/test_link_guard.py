@@ -11,6 +11,7 @@ import link_guard
 import core
 from settings import DEFAULT
 from controller import Controller
+from deploy.kit import GUEST_BUILD
 from test_control import FakeDeploy, FakeEngine
 from test_expiry import enroll
 
@@ -31,9 +32,9 @@ class SafetyTests(unittest.TestCase):
 
     def test_receipt_cannot_replace_a_newer_build_even_after_clock_change(self):
         c = self.c
-        c.accept_receipt(dict(self.receipt, guestBuild=4, checkedAt="2026-02-02T00:00:00Z"))
+        c.accept_receipt(dict(self.receipt, guestBuild=GUEST_BUILD, checkedAt="2026-02-02T00:00:00Z"))
         before = c.receipt_path.read_bytes()
-        for build in (0, 1, 2, 3):
+        for build in range(GUEST_BUILD):
             with self.assertRaisesRegex(ValueError, "旧版"):
                 c.accept_receipt(dict(self.receipt, guestBuild=build, checkedAt="2026-02-03T00:00:00Z"))
             self.assertEqual(c.receipt_path.read_bytes(), before)
@@ -104,16 +105,16 @@ class SafetyTests(unittest.TestCase):
         self.assertFalse(self.c.engine.live)
 
     def test_pending_receipt_review_keeps_the_build_floor_after_restart(self):
-        self.c.accept_receipt(dict(self.receipt, guestBuild=4))
+        self.c.accept_receipt(dict(self.receipt, guestBuild=GUEST_BUILD))
         self.c._receipt_review_path.write_bytes(b"{}")
         self.c.close()
         restored = Controller(self.c.directory, FakeDeploy(), FakeEngine, False)
         self.addCleanup(restored.close)
         self.assertFalse(restored.verification["guest"]["ok"])
         with self.assertRaisesRegex(ValueError, "旧版"):
-            restored.accept_receipt(dict(self.receipt, guestBuild=3))
+            restored.accept_receipt(dict(self.receipt, guestBuild=GUEST_BUILD-1))
         self.assertTrue(restored._receipt_review_path.is_file())
-        restored.accept_receipt(dict(self.receipt, guestBuild=4))
+        restored.accept_receipt(dict(self.receipt, guestBuild=GUEST_BUILD))
         self.assertTrue(restored.verification["guest"]["ok"])
         self.assertFalse(restored._receipt_review_path.exists())
 
@@ -127,7 +128,27 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(self.c._admit())
             self.assertTrue(self.c.expire_if_due())
         self.assertEqual(self.c.verification["upstream"]["failedStage"], "exit")
+        self.assertEqual(self.c.verification["upstream"]["heartbeatFailure"], "timeout")
+        self.assertEqual(self.c.last_lock["heartbeatFailure"], "timeout")
         self.assertFalse(self.c.engine.live)
+
+    def test_heartbeat_thread_locks_with_same_safe_reason_in_status_and_event(self):
+        c = self.c
+        def reject(token):
+            c.done.set()  # Exit after the controller handles this one response.
+            raise core.HeartbeatError("auth", "secondHop")
+        c.engine.heartbeat = Mock(side_effect=reject)
+        self.start()
+        c.pulse_due = self.now
+        with c.operation:
+            c._heartbeat()
+        self.assertFalse(c.engine.live)
+        self.assertFalse(c._admit())
+        self.assertNotIn("upstream", c.deadlines)
+        for status in (c.last_lock, c.verification["upstream"]):
+            self.assertEqual(status["failedStage"], "secondHop")
+            self.assertEqual(status["heartbeatFailure"], "auth")
+            self.assertEqual(status["message"], core.HeartbeatError.REASONS["auth"])
 
     def test_stale_sampler_cannot_close_the_replacement_session(self):
         self.start()

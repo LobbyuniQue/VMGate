@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 import geodb
 from win_icon import icon
 
-VERSION = "v1.3.1"
+VERSION = "v1.4-rc.1"
 INDEX = "data/country.vmg"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
@@ -26,7 +26,7 @@ APP_FILES = (
     "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
     "diagnostics.py", "profiles.py", "deploy/identity.py", "traffic.py",
     "deploy/observer.py", "deploy/Observer.cs", "deploy/Start-Observer.cmd",
-    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/setup.js", "ui/traffic.js", "ui/changes.js", "ui/diagnose.js",
+    "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/setup.js", "ui/traffic.js", "ui/changes.js", "ui/diagnose.js", "ui/rules.js",
     "geodb.py", "link_guard.py", "deploy/__init__.py", "deploy/kit.py", "deploy/history.py", "deploy/host.ps1",
     "deploy/guest-windows.ps1", "deploy/guest-check.ps1", "deploy/Windows-Setup.cmd", "deploy/linux-setup.sh",
     "deploy/linux_host.py", "deploy/README.txt",
@@ -41,7 +41,7 @@ def check_guest_release(root, version):
             if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GUEST_RELEASES"
                                                    for t in node.targets)]
     ledger = rows[0] if len(rows) == 1 else None
-    if (not isinstance(ledger, tuple) or ledger[:4] != ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1")
+    if (not isinstance(ledger, tuple) or ledger[:5] != ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.4-rc.1")
             or any(not isinstance(item, str) or not item.strip() for item in ledger)
             or len(set(ledger)) != len(ledger) or ledger[-1] != version):
         raise ValueError("Append this host version to the existing Guest release history.")

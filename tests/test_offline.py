@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from deploy.kit import HERE
+from deploy.kit import HERE, GUEST_BUILD
 
 
 class OfflineGuestTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class OfflineGuestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
             root=Path(directory)
             kit=root/"kit";kit.mkdir()
-            (kit/"gateway.json").write_text(json.dumps(dict(gateway="192.168.163.1",guest="192.168.163.20",prefix=24,port=18443,pairingId="test",guestFormat=2,guestBuild=4,removalOnly=False)))
+            (kit/"gateway.json").write_text(json.dumps(dict(gateway="192.168.163.1",guest="192.168.163.20",prefix=24,port=18443,pairingId="test",guestFormat=2,guestBuild=GUEST_BUILD,removalOnly=False)))
             ns={"__name__":"isolated"}
             with patch.object(sys,"argv",["test",str(kit),"freeze"]):
                 exec(compile(code,"linux-setup.sh","exec"),ns)
@@ -105,7 +105,7 @@ class OfflineGuestTests(unittest.TestCase):
             # A legacy record and G1 can be adopted on the verified link,
             # never by replacing the original network baseline.
             current=json.loads(ns["state"].read_text())
-            self.assertEqual(current["guestBuild"],4)
+            self.assertEqual(current["guestBuild"],GUEST_BUILD)
             legacy=dict(current,pairing="old")
             for field in ("guestBuild","guestFormat","bindingId","prefix"):legacy.pop(field)
             ns["state"].write_text(json.dumps(legacy))
@@ -119,14 +119,14 @@ class OfflineGuestTests(unittest.TestCase):
             saved=json.loads(ns["state"].read_text())
             self.assertEqual(saved,current)
             self.assertNotIn("pairing",saved)
-            self.assertEqual(json.loads(ns["receipt"].read_text())["guestBuild"],4)
-            for version in (1,2,3):
+            self.assertEqual(json.loads(ns["receipt"].read_text())["guestBuild"],GUEST_BUILD)
+            for version in range(1,GUEST_BUILD):
                 ns["state"].write_text(json.dumps(dict(current,guestBuild=version,bindingId="other")))
                 run("update")
                 self.assertEqual(json.loads(ns["state"].read_text()),current)
             with self.assertRaisesRegex(ValueError,"卸载"):
                 run("undo")
-            future=dict(current,guestBuild=5)
+            future=dict(current,guestBuild=GUEST_BUILD+1)
             ns["state"].write_text(json.dumps(future))
             for action in ("freeze","check","install","update"):
                 with self.assertRaisesRegex(ValueError,"旧版"):

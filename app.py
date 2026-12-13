@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from controller import Controller, ROOT, RevisionConflict
-from claude_rules import custom_domain
+from claude_rules import check_custom
 from settings import atomic_write, local_directory
 
 
@@ -112,6 +112,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/setup.js":("setup.js","text/javascript; charset=utf-8"),
                   "/traffic.js":("traffic.js","text/javascript; charset=utf-8"),
                   "/changes.js":("changes.js","text/javascript; charset=utf-8"),
+                  "/rules.js":("rules.js","text/javascript; charset=utf-8"),
                   "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
         if path.path not in static:
@@ -158,8 +159,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("需要 JSON 对象。")
             if action == "check-rule":
-                domain = custom_domain(payload.get("domain"))
-                return self.json_reply(200, {"domain":domain})
+                return self.json_reply(200, check_custom(payload))
             if action == "quit":
                 self.server.ctrl.lock_gateway()
                 self.json_reply(200, {"ok":True, "message":"网关已断网，程序已退出。"})

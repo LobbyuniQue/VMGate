@@ -9,6 +9,7 @@
   <script src="/traffic.js" defer></script>
   <script src="/diagnose.js" defer></script>
   <script src="/changes.js" defer></script>
+  <script src="/rules.js" defer></script>
   <script src="/setup.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -31,7 +32,7 @@
       <div class="side-bottom"><span class="side-system" data-icon="server"></span><div><strong>本地控制台</strong><small>宿主机管理</small></div><button id="quit" class="exit-button" type="button" disabled aria-label="锁定网关并退出程序" title="锁定网关并退出程序"><span data-icon="exit"></span></button></div>
     </aside>
     <div class="content-wrap">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate 1.3.1 正式版">v1.3.1</small></div><div class="topbar-actions"><button id="global-lock" type="button" class="button danger small" hidden><span data-icon="lock"></span>立即锁定</button><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></div></header>
+      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate 1.4 预览版 1">v1.4-rc.1</small></div><div class="topbar-actions"><button id="global-lock" type="button" class="button danger small" hidden><span data-icon="lock"></span>立即锁定</button><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></div></header>
       <main id="main" tabindex="-1">
         <div id="notice" role="status" aria-live="polite" hidden></div>
         <div id="lock-alert" role="alert" hidden>
@@ -220,11 +221,49 @@
             </article>
             <article class="card rules-card" id="domain-rules" aria-labelledby="rules-title" tabindex="-1">
               <div class="card-heading"><span class="card-icon mint" data-icon="shield"></span><h2 id="rules-title">域名放行表</h2><span class="rule-count" id="rule-count" aria-live="polite"></span></div>
-              <p class="rules-description">勾选后允许相应域名在 443 端口使用加密握手（ECH）。地区封锁开启时仍检查外层域名、目标 IP 和出口。ECH 内层域名不可见。</p>
+              <p class="rules-description">这些例外仅适用于当前来宾的 443 端口。允许加密握手（ECH）后，内层域名不可见。开启地区封锁时仍核对外层域名、目标 IP 和出口。</p>
+              <div id="rule-feedback" hidden>
+                <span data-icon="info"></span><span id="rule-feedback-text" role="status"></span>
+                <button type="button" class="inline-button" id="rule-refresh">同步状态</button>
+                <a id="rule-return" href="#overview" hidden>前往复核<span data-icon="arrow-right"></span></a>
+              </div>
+              <div class="new-rule">
+                <div class="rule-caption"><label for="custom-domain">添加精确域名</label><button type="button" class="inline-button" id="clear-expired" hidden>移除到期项</button><span id="rule-capacity"></span></div>
+                <div class="rule-entry">
+                  <input type="text" id="custom-domain" spellcheck="false" autocomplete="off" maxlength="255" placeholder="例如 api.example.com" aria-describedby="custom-hint">
+                  <select id="rule-duration" aria-label="放行时长" aria-describedby="rule-timing"><option value="0">长期有效</option><option value="15">临时 15 分钟</option><option value="60">临时 1 小时</option></select>
+                  <button type="button" id="add-domain" class="button primary small" disabled><span data-icon="plus"></span>加入草稿</button>
+                </div>
+                <small id="custom-hint" role="status">只填写域名，不含协议、端口、路径和通配符。</small>
+                <small id="rule-timing" hidden>从加入草稿时开始计时。保存并启用网关后才可使用，到期会关闭相关 ECH 连接。退出程序、改绑或切换档案后失效。</small>
+              </div>
+              <details id="recent-ech" hidden>
+                <summary><span data-icon="pulse"></span>最近因 ECH 被拦<span id="denied-count"></span><span data-icon="expand"></span></summary>
+                <p>保留本次联网最近 12 个域名。可带入添加框或定位已有规则，请确认用途后再放行。</p>
+                <div id="denied-list"></div>
+              </details>
+              <div class="watch-toolbar rules-tools">
+                <div id="rule-filter" class="segments" role="group" aria-label="筛选白名单">
+                  <button type="button" data-scope="all" aria-pressed="true">全部</button>
+                  <button type="button" data-scope="custom" aria-pressed="false">自定义</button>
+                  <button type="button" data-scope="temporary" aria-pressed="false">临时</button>
+                  <button type="button" data-scope="builtin" aria-pressed="false">内置</button>
+                  <button type="button" data-scope="enabled" aria-pressed="false">已勾选</button>
+                </div>
+                <label class="filter-search"><span data-icon="search"></span><input type="search" id="rule-query" aria-label="搜索域名或用途" placeholder="搜索域名或用途" spellcheck="false"></label>
+              </div>
+              <p class="rules-status" id="rules-status" role="status">正在读取规则。</p>
+              <table class="rules-table" id="rules-table" aria-labelledby="rules-title" hidden>
+                <thead><tr><th scope="col">放行域名</th><th scope="col">端口</th><th scope="col">用途</th><th scope="col">IP 检查</th><th scope="col">本次命中</th><th scope="col">操作</th></tr></thead>
+                <tbody id="custom-rows"></tbody>
+                <tbody id="rule-rows"></tbody>
+              </table>
+              <p id="rule-empty" hidden>没有符合筛选条件的域名。<button type="button" class="inline-button" id="rule-from-search" hidden>带入添加框</button></p>
+              <p id="rule-stats-hint" class="rules-description"></p>
               <details id="rule-history">
                 <summary><span data-icon="history"></span>白名单历史<span id="history-count"></span><span data-icon="expand"></span></summary>
                 <div class="history-body">
-                  <p>本档案仅保留最近 10 次规则变更前的名单。更换配对会清空历史。</p>
+                  <p>仅保留最近 10 次变更前的长期配置。载入历史会替换草稿中的临时项，保存后生效。更换配对会清空历史。</p>
                   <label id="history-select-label" hidden>对比版本<select id="history-select" aria-label="白名单历史版本"></select></label>
                   <p id="history-message" role="status"></p><div id="history-diff"></div>
                   <div id="history-actions" hidden>
@@ -233,27 +272,11 @@
                   </div>
                 </div>
               </details>
-              <div class="new-rule">
-                <label for="custom-domain">添加精确域名</label>
-                <div><input type="text" id="custom-domain" spellcheck="false" autocomplete="off" maxlength="255" placeholder="例如 api.example.com" aria-describedby="custom-hint"><button type="button" id="add-domain" class="button primary small" disabled><span data-icon="plus"></span>加入草稿</button></div>
-                <small id="custom-hint" role="status">只填写域名，不含协议、端口、路径和通配符。</small>
-              </div>
-              <div class="watch-toolbar rules-tools">
-                <div id="rule-filter" class="segments" role="group" aria-label="筛选白名单">
-                  <button type="button" data-scope="all" aria-pressed="true">全部</button>
-                  <button type="button" data-scope="custom" aria-pressed="false">自定义</button>
-                  <button type="button" data-scope="builtin" aria-pressed="false">内置</button>
-                  <button type="button" data-scope="enabled" aria-pressed="false">已勾选</button>
-                </div>
-                <label class="filter-search"><span data-icon="search"></span><input type="search" id="rule-query" aria-label="搜索域名或用途" placeholder="搜索域名或用途" spellcheck="false"></label>
-              </div>
-              <p class="rules-status" id="rules-status" role="status">正在读取规则。</p>
-              <table class="rules-table" id="rules-table" aria-labelledby="rules-title" hidden>
-                <thead><tr><th scope="col">放行域名</th><th scope="col">端口</th><th scope="col">用途</th><th scope="col">IP 检查</th><th scope="col">操作</th></tr></thead>
-                <tbody id="custom-rows"></tbody>
-                <tbody id="rule-rows"></tbody>
-              </table>
-              <p id="rule-empty" hidden>没有符合筛选条件的域名。</p>
+              <details id="rule-sources">
+                <summary><span data-icon="shield"></span>规则资料与校验<span id="sources-brief"></span><span data-icon="expand"></span></summary>
+                <dl id="source-list"></dl>
+                <p>校验信息来自宿主启动或最近一次严格检查。资料随程序提供，查看此处不会联网更新。IP 归属按实际连接端点判断。</p>
+              </details>
             </article>
             <div class="form-footer"><span id="form-message" aria-live="polite">保存后需要重新检查链路。</span><div class="form-actions"><button type="button" id="undo" class="button secondary small" disabled>撤销未保存编辑</button><button type="submit" id="save-bottom" class="button primary small" disabled>保存并锁定</button></div></div>
           </form>

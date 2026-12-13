@@ -2,10 +2,31 @@
 from dataclasses import dataclass
 import ipaddress
 import re
+import threading
+import time
 
 import domain_policy
 
 MAX_CUSTOM_RULES = 64
+TEMPORARY_MINUTES = (15, 60)
+
+
+class GrantClock:
+    """Process-local UNIX time that never grants extra time on a clock rollback."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._offset = time.time() - time.monotonic()
+
+    def __call__(self):
+        with self._lock:
+            tick = time.monotonic()
+            # Include forward wall-clock jumps (including suspended time). Never
+            # wind back an existing deadline, even across a new listener session.
+            self._offset = max(self._offset, time.time() - tick)
+            return tick + self._offset
+
+
+grant_now = GrantClock()
 
 
 @dataclass(frozen=True)
@@ -14,6 +35,7 @@ class Rule:
     purpose: str
     ip_policy: str
     match: str = "exact"
+    expires_at: int | None = None
 
 
 _ROTATING = re.compile(r"[0-9a-f]{12}\.w\.hcaptcha\.com")
@@ -84,26 +106,57 @@ def custom_domain(value):
     return name
 
 
+def check_custom(payload):
+    """A draft receives one fixed host deadline. Preview and save never renew it."""
+    if set(payload) - {"domain", "minutes"}:
+        raise ValueError("域名校验只接受精确域名和可选时长。")
+    result = {"domain": custom_domain(payload.get("domain"))}
+    minutes = payload.get("minutes", 0)
+    if type(minutes) is not int or minutes not in (0, *TEMPORARY_MINUTES):
+        raise ValueError("请选择长期、15 分钟或 1 小时。")
+    if minutes:
+        now = grant_now()
+        if abs(now - time.time()) > 2:
+            raise ValueError("宿主时钟已回拨，请核对时间并重启网关后再添加临时规则。")
+        result["expiresAt"] = int(now) + minutes * 60
+    return result
+
+
+def permanent(items):
+    """Never persist a temporary grant, even as an ordinary disabled rule."""
+    return [row for row in items if "expiresAt" not in row]
+
+
 def normalize_custom(items):
     if not isinstance(items, list) or len(items) > MAX_CUSTOM_RULES:
         raise ValueError(f"自定义白名单必须是列表，最多 {MAX_CUSTOM_RULES} 条。")
     result, seen = [], set()
     for row in items:
-        if not isinstance(row, dict) or set(row) != {"domain", "enabled"} or type(row["enabled"]) is not bool:
+        if (not isinstance(row, dict) or set(row) - {"expiresAt"} != {"domain", "enabled"}
+                or type(row["enabled"]) is not bool):
             raise ValueError("每条自定义规则需要一个完整域名和启用状态。")
         name = custom_domain(row["domain"])
         if name in seen:
             raise ValueError("此域名已在自定义白名单中，请勿重复添加。")
         seen.add(name)
-        result.append({"domain": name, "enabled": row["enabled"]})
+        clean = {"domain": name, "enabled": row["enabled"]}
+        if "expiresAt" in row:
+            end = row["expiresAt"]
+            if type(end) is not int or not 0 < end <= int(grant_now()) + max(TEMPORARY_MINUTES) * 60:
+                raise ValueError("临时白名单的截止时间无效。请移除后重新添加。")
+            clean["expiresAt"] = end
+        result.append(clean)
     return result
 
 
-def match_host(host, enabled, custom=frozenset()):
+def match_host(host, enabled, custom=frozenset(), deadlines=None):
     """Match the canonical CONNECT hostname, never the rotating rule's synthetic ID."""
     identifier = _ROTATING_ID if _ROTATING.fullmatch(host) else host
     if identifier in _BY_ID:
         return _BY_ID[identifier] if identifier in enabled and host != _ROTATING_ID else None
     if host in custom:
-        return Rule(host, "自定义白名单", "regional")
+        end = deadlines.get(host) if deadlines else None
+        if end is not None and grant_now() >= end:
+            return None
+        return Rule(host, "自定义白名单", "regional", expires_at=end)
     return None

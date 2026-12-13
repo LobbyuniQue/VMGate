@@ -39,7 +39,7 @@ async function mock(t) {
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/setup.js','setup.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/setup.js','setup.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js'],['/rules.js','rules.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
@@ -47,7 +47,9 @@ async function mock(t) {
     const action = url.pathname.slice(5), body = req.postDataJSON();
     if (action === 'check-rule') {
       if (body.domain.includes('*')) return route.fulfill({status:400,json:{message:'只填写精确域名'}});
-      return route.fulfill({json:{domain:body.domain.toLowerCase().replace(/\.$/,'')}});
+      const checked = {domain:body.domain.toLowerCase().replace(/\.$/,'')};
+      if ([15,60].includes(body.minutes)) checked.expiresAt = Math.floor(Date.now()/1000) + body.minutes*60;
+      return route.fulfill({json:checked});
     }
     if (action === 'preview' || action === 'rule-history') {
       if (body.revision !== state.revision) return route.fulfill({status:409,json:{message:'版本冲突'}});
@@ -58,6 +60,7 @@ async function mock(t) {
       const rows = rebind ? [{kind:'network',label:'监听端口',before:String(state.config.listenPort),after:String(cfg.listenPort)}]
         : [{kind:'custom',label:'docs.example.org',before:'启用',after:'停用'}];
       return route.fulfill({json:{target:body.target,rows,rebind,activeRules:cfg.allowedRuleIds.length,revision:state.revision,
+        temporaryRules:cfg.customRules.filter(r => r.expiresAt && r.enabled).length,
         blockRegions:true,adjustedPrefix:null,proof:'a'.repeat(88)}});
     }
     if (action === 'save' || action === 'save-rules') {
@@ -1366,5 +1369,196 @@ test('v1.3.1 a local listener problem leads to its exact field even under the up
   await p.click('nav [href="#overview"]');
   await p.click('#quick-upstream-hint');
   await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='up-port');
+  assert.deepEqual(requests,[]);
+});
+
+function ruleFixture(state, traffic) {
+  monitorFixture(state, traffic);
+  state.guestBuild = 5;
+  state.temporaryMinutes = [15,60];
+  state.country = {ready:true,version:'2026-12',records:711243};
+  state.ruleSources = {domains:{ready:true,ruleCount:6857,version:'测试资料'},ingressCount:2,
+    domainSha256:'1'.repeat(64),countryCsvSha256:'2'.repeat(64)};
+  const lastAt = Date.now() - 10000;
+  state.ruleActivity = {
+    hits:{'docs.example.com':{count:9,lastAt},'claude.ai':{count:4,lastAt}},
+    denied:[{domain:'one.google.com',count:12,lastAt},{domain:'cdn.example.net',count:3,lastAt}]
+  };
+}
+
+test('v1.4 keeps draft edits during automatic review, resyncs safely, then requires confirmation', async t => {
+  const {open,state,traffic,requests,previews}=await mock(t);
+  ruleFixture(state,traffic);
+  state.status.busy=state.status.reviewingLink=true;
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  assert.match(await p.innerText('#rule-feedback-text'),/可以编辑草稿/);
+  assert.equal(await p.isEnabled('#global-lock'),true);
+  await p.fill('#custom-domain','one.google.com');
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-rows input[value="one.google.com"]');
+  assert.ok(await p.isDisabled('#save'));
+  await p.uncheck('#rule-rows input[value="claude.ai"]');
+  await p.click('#custom-rows [aria-label="移除 app.example.net"]');
+  await p.evaluate(()=>submitForm());
+  assert.deepEqual([previews,requests],[[],[]]);
+  if (process.env.VMGATE_PREVIEW_DIR) await p.screenshot({path:path.join(process.env.VMGATE_PREVIEW_DIR,'review.png'),fullPage:true});
+  state.status.busy=state.status.reviewingLink=false;
+  await p.click('#rule-refresh');
+  await p.waitForSelector('#save:enabled');
+  assert.equal(await p.isChecked('#rule-rows input[value="claude.ai"]'),false);
+  assert.equal(await p.locator('#custom-rows tr').count(),2);
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  assert.equal(previews[0].target,'save-rules');
+  assert.deepEqual(previews[0].draft.customRules[0],{domain:'one.google.com',enabled:true});
+  assert.deepEqual(requests,[]);
+  await p.keyboard.press('Escape');
+  await idle(p);
+  assert.equal(await p.isEnabled('#save'),true);
+  state.status.busy=true;
+  await p.evaluate(()=>refresh());
+  state.status.busy=false;
+  await p.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await p.waitForSelector('#save:enabled');
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.4 recent ECH denial can be reviewed without granting and temporary deadlines survive a rules-only save', async t=>{
+  const {open,state,traffic,requests,bodies,previews}=await mock(t);
+  ruleFixture(state,traffic);
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.click('#recent-ech summary');
+  await p.click('#denied-list [aria-label="带入核对 one.google.com"]');
+  assert.equal(await p.inputValue('#custom-domain'),'one.google.com');
+  assert.equal(await p.isEnabled('#save'),false);
+  await p.selectOption('#rule-duration','15');
+  assert.ok(await p.isVisible('#rule-timing'));
+  await p.press('#custom-domain','Enter');
+  await p.waitForSelector('#custom-rows input[data-until]');
+  await p.click('#rule-filter [data-scope="temporary"]');
+  assert.equal(await p.locator('#custom-rows tr:visible').count(),1);
+  assert.match(await p.innerText('#custom-rows tr:visible'),/临时至/);
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  const grant=previews[0].draft.customRules[0];
+  assert.ok(Math.abs(grant.expiresAt - Date.now()/1000 - 900)<15);
+  assert.match(await p.innerText('#dialog-body'),/临时规则/);
+  assert.deepEqual(requests,[]);
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.equal(bodies[0].customRules[0].expiresAt,grant.expiresAt);
+  assert.equal(state.config.blockRegions,true);
+  assert.equal(state.status.online,false);
+  assert.ok(await p.isVisible('#rule-return'));
+  assert.equal(await p.locator('#denied-list button').count(),0);
+  state.expiredRules=['one.google.com'];
+  await p.evaluate(()=>refresh());
+  const field=p.locator('#custom-rows input[value="one.google.com"]');
+  assert.ok(await field.isDisabled());
+  assert.equal(await field.isChecked(),false);
+  assert.match(await p.innerText('#custom-rows'),/已到期/);
+  assert.equal(await p.evaluate(()=>dirty),false);
+  await p.click('#custom-rows [aria-label="移除 one.google.com"]');
+  assert.equal(await p.isEnabled('#save'),true);
+});
+
+test('v1.4 search is separate from add and unconfirmed deadlines never become permanent',async t=>{
+  const {open,state,traffic,requests,previews}=await mock(t);
+  ruleFixture(state,traffic);
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.fill('#rule-query','one.google.com');
+  assert.equal(await p.inputValue('#custom-domain'),'');
+  await p.click('#rule-from-search');
+  await p.selectOption('#rule-duration','60');
+  await p.route('**/api/check-rule',r=>r.fulfill({json:{domain:'one.google.com'}}));
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-hint.invalid');
+  assert.match(await p.innerText('#custom-hint'),/未确认所选时长/);
+  assert.equal(await p.inputValue('#custom-domain'),'one.google.com');
+  assert.equal(await p.locator('#custom-rows tr').count(),2);
+  assert.deepEqual([requests,previews],[[],[]]);
+});
+
+test('v1.4 shows actual rule hits, no sensitive data after loss, and supports narrow screens',async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  ruleFixture(state,traffic);
+  const p=await open();
+  await p.click('nav a[href="#domain-rules"]');
+  await p.click('#recent-ech summary');
+  await p.click('#rule-sources summary');
+  assert.match(await p.innerText('#source-list'),/6,857/);
+  assert.match(await p.innerText('#rule-rows tr:first-child .rule-hits'),/4 次/);
+  assert.match(await p.innerText('#custom-rows tr:first-child .rule-hits'),/9 次/);
+  await p.locator('#denied-list button').first().click();
+  await p.selectOption('#rule-duration','60');
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-rows input[data-until]');
+  for (const width of [1350,1024,821,768,701,650,600,390,320]) {
+    await p.setViewportSize({width,height:880});
+    const sizes=await p.evaluate(()=>[document.documentElement.scrollWidth,document.documentElement.clientWidth]);
+    assert.equal(sizes[0],sizes[1],'width '+width+' '+sizes);
+    if (process.env.VMGATE_PREVIEW_DIR && [1350,821,390,320].includes(width)) {
+      await p.evaluate(()=>window.scrollTo(0,0));
+      await p.screenshot({path:path.join(process.env.VMGATE_PREVIEW_DIR,'whitelist-'+width+'.png')});
+    }
+  }
+  await p.evaluate(()=>disconnected());
+  assert.equal(await p.locator('#denied-list button').count(),0);
+  assert.equal(await p.locator('.has-hit').count(),0);
+  assert.equal(await p.locator('#custom-rows input[data-until]').count(),1);
+  assert.ok(await p.isDisabled('#add-domain'));
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.4 expiry invalidates an open review and cleanup edits the draft only', async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  ruleFixture(state,traffic);
+  const p=await open();
+  await p.click('nav [href="#domain-rules"]');
+  await p.selectOption('#rule-duration','15');
+  await p.fill('#custom-domain','one.google.com');
+  await p.click('#add-domain');
+  await p.waitForSelector('#custom-rows input[data-until]');
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  await p.evaluate(()=>{
+    const now=Date.now();
+    Date.now=()=>now+901000;
+    rulePanel.tick();
+  });
+  await idle(p);
+  assert.equal(await p.isVisible('#confirm-dialog'),false);
+  assert.equal(await p.isDisabled('#save'),true);
+  assert.match(await p.innerText('#rule-feedback-text'),/已到期/);
+  await p.click('#clear-expired');
+  assert.equal(await p.locator('#custom-rows tr').count(),2);
+  assert.equal(await p.evaluate(()=>dirty),false);
+  assert.deepEqual(requests,[]);
+});
+
+test('v1.4 heartbeat timeouts navigate to the probe and second-hop auth navigates to its own credentials',async t=>{
+  const {open,state,requests}=await mock(t);
+  state.config.secondHop={scheme:'socks5',host:'192.0.2.15',port:1080,usernameSet:true,passwordSet:true};
+  state.verification.upstream={ok:false,heartbeatFailure:'timeout',failedStage:'exit',message:'出口心跳超时，已锁网。'};
+  state.events=[{...state.verification.upstream,action:'lock',level:'error',time:'2026-12-12T09:12:10+08:00'}];
+  const p=await open();
+  await p.click('nav [href="#overview"]');
+  await p.click('#quick-upstream-hint');
+  await p.waitForFunction(()=>location.hash==='#deploy' && document.activeElement.id==='probe');
+  await p.click('nav [href="#overview"]');
+  await p.click('#recent-events .repair-link');
+  await p.waitForFunction(()=>location.hash==='#deploy' && document.activeElement.id==='probe');
+  state.verification.upstream={ok:false,heartbeatFailure:'auth',failedStage:'secondHop',message:'代理拒绝认证，已锁网。'};
+  state.events=[{...state.verification.upstream,action:'lock',level:'error',time:'2026-12-12T09:12:11+08:00'}];
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#overview"]');
+  await p.click('#quick-upstream-hint');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='hop-user');
+  await p.click('nav [href="#overview"]');
+  await p.click('#recent-events .repair-link');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='hop-user');
   assert.deepEqual(requests,[]);
 });

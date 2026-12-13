@@ -62,6 +62,12 @@ const changePanel = (() => {
     if (plan.adjustedPrefix != null) {
       content.append(elem('p','kept-draft','已按宿主机网卡信息采用 /' + plan.adjustedPrefix + ' 子网前缀。'));
     }
+    if (plan.temporaryRules) {
+      content.append(elem('p','kept-draft','其中 ' + plan.temporaryRules + ' 条为临时规则。计时已开始，保存不会延长时限。过期将关闭相关 ECH 连接，退出程序或切换档案后不保留。'));
+    }
+    if (plan.rebind && readCustom().some(item => item.expiresAt)) {
+      content.append(elem('p','kept-draft','改绑会取消临时规则。请在新来宾上重新核对后添加。'));
+    }
     if (!only && plan.rows.some(row=>['builtin','custom'].includes(row.kind))) {
       content.append(elem('p','kept-draft','本次一并保存白名单。若只需修改规则，请取消后转到“域名白名单”。'));
     }

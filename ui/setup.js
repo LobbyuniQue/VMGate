@@ -108,7 +108,12 @@ const setupPanel = (() => {
       default: return '';
     }
   }
-  function faultTarget(stage, message) {
+  function faultTarget(stage, message, heartbeatFailure) {
+    if (heartbeatFailure === 'auth') {
+      if (stage === 'secondHop') return 'secondLogin';
+      if (stage === 'firstHop') return 'upLogin';
+    }
+    if (heartbeatFailure === 'timeout' && stage === 'exit') return 'upstream';
     // Local checks report through the upstream gate. A specific address or
     // port problem is more actionable than the generic first-hop stage.
     const detail = fromMessage(message);
@@ -128,7 +133,7 @@ const setupPanel = (() => {
       if (state?.identity?.required && !state.identity.name) return state.identity.preview ? 'bind' : 'identify';
       return valid(v) ? 'guide' : 'guest';
     }
-    return faultTarget(v?.failedStage, v?.message) || (failed(v) ? 'firstHop' : 'upstream');
+    return faultTarget(v?.failedStage, v?.message, v?.heartbeatFailure) || (failed(v) ? 'firstHop' : 'upstream');
   }
   function fromMessage(message = '') {
     if (/地区库|地区数据库/.test(message)) return 'region';
@@ -166,7 +171,7 @@ const setupPanel = (() => {
     return button;
   }
   function logTarget(entry) {
-    return faultTarget(entry.stage || entry.failedStage, entry.message) || 'events';
+    return faultTarget(entry.stage || entry.failedStage, entry.message, entry.heartbeatFailure) || 'events';
   }
   function forExam(label, root) {
     if (label === '运行身份' || label === '运行身份复核') return 'identify';

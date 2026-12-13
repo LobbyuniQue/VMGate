@@ -94,6 +94,8 @@ class Traffic:
         self.lock = threading.Lock()
         self.live = {}
         self.history = deque(maxlen=HISTORY_LIMIT)
+        self.rule_hits = {}
+        self.denied_ech = {}
         self.samples = deque(maxlen=60)
         self.serial = 0
         self.key = None
@@ -165,6 +167,25 @@ class Traffic:
             self._prune(self.clock())
         self._schedule_prune()
 
+    def rule_hit(self, rule_id):
+        # One entry per enabled rule, never per rotating hostname or request.
+        with self.lock:
+            count = self.rule_hits.get(rule_id, {}).get("count", 0)
+            self.rule_hits[rule_id] = dict(count=count + 1, lastAt=int(time.time() * 1000))
+
+    def ech_denied(self, host):
+        # Keep only recent eligible CONNECT hosts. No URLs, PIDs or payloads.
+        with self.lock:
+            count = self.denied_ech.pop(host, {}).get("count", 0)
+            self.denied_ech[host] = dict(count=count + 1, lastAt=int(time.time() * 1000))
+            if len(self.denied_ech) > 12:
+                self.denied_ech.pop(next(iter(self.denied_ech)))
+
+    def rule_snapshot(self):
+        with self.lock:
+            return dict(hits={key: dict(entry) for key, entry in self.rule_hits.items()},
+                        denied=[dict(domain=host, **entry) for host, entry in reversed(self.denied_ech.items())])
+
     def clear(self):
         # A call_later handle must not retain a locked session or its labels.
         if self._expiry is not None:
@@ -172,6 +193,8 @@ class Traffic:
             self._expiry = None
         with self.lock:
             self.history.clear()
+            self.rule_hits.clear()
+            self.denied_ech.clear()
             self._detach()
             self.live.clear()
             self.samples.clear()

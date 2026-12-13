@@ -109,7 +109,7 @@ function showPage(moveFocus = false) {
   }
   $('route').classList.toggle('rules-only',rulesOnly);
   $('route-title').textContent = rulesOnly ? '域名白名单' : '出网链路';
-  $('route-copy').textContent = rulesOnly ? '这里只保存域名规则。对出网链路的编辑会保留在草稿中。'
+  $('route-copy').textContent = rulesOnly ? '添加到草稿，核对后单独保存。保存会锁网，其他链路草稿会保留。'
     : '指定允许接入的来宾、宿主机入口和上游代理。';
   $('route-shortcut').href = rulesOnly ? '#route' : '#domain-rules';
   $('route-shortcut').firstElementChild.textContent = rulesOnly ? '查看完整出网链路' : '域名白名单';
@@ -162,6 +162,7 @@ function resetDraft() {
   formFingerprint = '';
   customRevision = '';
   $('custom-domain').value = '';
+  $('rule-duration').value = '0';
   ruleHint();
 }
 // Compare field names only. Never insert values from credentials into a notice or log.
@@ -213,7 +214,13 @@ function resetRuleFilter() {
 }
 let customRevision = '';
 function readCustom() {
-  return [...$('custom-rows').querySelectorAll('input')].map(row => ({domain:row.value, enabled:row.checked}));
+  return [...$('custom-rows').querySelectorAll('input')].map(row => {
+    const item = {domain:row.value, enabled:row.checked};
+    if (row.dataset.until) item.expiresAt = Number(row.dataset.until);
+    // Expiry is enforced in the relay, not an implicit change to the saved draft.
+    if (row.dataset.expiredChoice) item.enabled = row.dataset.expiredChoice === 'true';
+    return item;
+  });
 }
 function ruleHint(text = '只填写域名，不含协议、端口、路径和通配符。', error = false) {
   $('custom-hint').textContent = text;
@@ -229,8 +236,9 @@ function drawCustom(items) {
     field.type = 'checkbox';
     field.value = item.domain;
     field.checked = item.enabled;
+    if (item.expiresAt) field.dataset.until = String(item.expiresAt);
     const name = elem('span');
-    name.append(elem('code','',item.domain),elem('small','','精确匹配'));
+    name.append(elem('code','',item.domain),elem('small','rule-life',item.expiresAt ? '临时' : '精确匹配'));
     label.append(field, name); th.append(label);
     const td = elem('td','rule-action');
     const remove = elem('button','remove-rule','移除');
@@ -243,7 +251,8 @@ function drawCustom(items) {
       $('custom-domain').focus();
     });
     td.append(remove);
-    tr.append(th,elem('td','rule-port','443'),elem('td','rule-purpose','自定义'),elem('td','rule-ip','地区检查'),td);
+    tr.append(th,elem('td','rule-port','443'),elem('td','rule-purpose','自定义'),elem('td','rule-ip','地区检查'),
+      elem('td','rule-hits'),td);
     fragment.append(tr);
   }
   $('custom-rows').replaceChildren(fragment);
@@ -252,6 +261,7 @@ function syncCustom() {
   if (dirty || customRevision === state.revision) return;
   if (customRevision) {
     $('custom-domain').value = '';
+    $('rule-duration').value = '0';
     ruleHint();
   }
   customRevision = state.revision;
@@ -263,13 +273,17 @@ function filterRules() {
   for (const btn of $('rule-filter').children) btn.setAttribute('aria-pressed', String(btn.dataset.scope === ruleScope));
   for (const [id, scope] of [['custom-rows','custom'],['rule-rows','builtin']]) {
     for (const tr of $(id).rows) {
-      const show = (ruleScope === 'all' || ruleScope === scope || (ruleScope === 'enabled' && tr.querySelector('input').checked))
-        && (reviewedId ? tr.querySelector('input').value === reviewedId : tr.textContent.toLowerCase().includes(q));
+      const input = tr.querySelector('input');
+      const show = (ruleScope === 'all' || ruleScope === scope || (ruleScope === 'temporary' && input.dataset.until)
+        || (ruleScope === 'enabled' && input.checked))
+        && (reviewedId ? input.value === reviewedId : !q || tr.querySelector('code').textContent.toLowerCase().includes(q)
+          || tr.querySelector('.rule-purpose').textContent.toLowerCase().includes(q));
       tr.hidden = !show;
       if (show) seen++;
     }
   }
   $('rule-empty').hidden = seen > 0 || !ruleDataReady();
+  $('rule-from-search').hidden = seen > 0 || !q.includes('.') || q.length > 255 || $('add-domain').disabled;
 }
 async function addCustom() {
   const input = $('custom-domain');
@@ -277,13 +291,17 @@ async function addCustom() {
   if (!connected || pending || checkingDomain || hasConflict() || !ruleDataReady()) return;
   if (!raw) { ruleHint('请先输入一个完整的公网域名。',true); input.focus(); return; }
   const revision = state.revision;
+  const minutes = Number($('rule-duration').value);
   checkingDomain = true;
   controls();
   try {
-    const reply = await request('check-rule',postOptions({domain:raw}),5000);
-    const {domain} = await reply.json();
-    if (!connected || pending || revision !== state.revision || hasConflict() || raw !== input.value.trim()) return;
+    const reply = await request('check-rule',postOptions(minutes ? {domain:raw, minutes} : {domain:raw}),5000);
+    const {domain,expiresAt} = await reply.json();
+    if (!connected || pending || revision !== state.revision || hasConflict() || raw !== input.value.trim()
+        || minutes !== Number($('rule-duration').value)) return;
     if (!domain || typeof domain !== 'string') throw new Error('未收到有效的域名检查结果。');
+    if ((minutes && !rulePanel.validDeadline(expiresAt)) || (!minutes && expiresAt !== undefined))
+      throw new Error('网关未确认所选时长，未添加。请同步状态后重试。');
     const existing = readCustom();
     const match = existing.find(row => row.domain === domain);
     if (match) {
@@ -293,15 +311,16 @@ async function addCustom() {
       reviewedId = domain;
       $('rule-query').value = domain;
       filterRules();
-      ruleHint(domain + ' 已在白名单中，当前' + (match.enabled ? '已勾选' : '未勾选') + '。已定位原条目，未更改选择。');
+      ruleHint(rulePanel.expired(match) ? '此临时规则已到期。如需重新放行，请先移除原条目再添加。'
+        : domain + ' 已在白名单中，当前' + (match.enabled ? '已勾选' : '未勾选') + '。已定位原条目，未更改选择或时长。');
       input.focus();
       return;
     }
     if (existing.length >= state.customLimit) throw new Error('已达自定义域名数量上限。');
-    drawCustom([{domain,enabled:true}, ...existing]);
+    drawCustom([{domain,enabled:true,...(minutes ? {expiresAt} : {})}, ...existing]);
     input.value = '';
     resetRuleFilter();
-    ruleHint('已加入草稿。点击“核对白名单”，确认保存后生效。');
+    ruleHint('已加入草稿。' + (minutes ? '有效至 ' + eventTime(expiresAt) + '。' : '') + '点击“核对白名单”，确认保存后生效。');
     markDirty();
     input.focus();
   } catch (err) {
@@ -316,19 +335,29 @@ async function addCustom() {
   }
 }
 function reviewHost(host) {
-  if (!connected || hasConflict() || !ruleDataReady()) return;
+  if (!connected || pending || checkingDomain || hasConflict() || !ruleDataReady()) return;
+  const staged = $('custom-domain').value.trim();
+  if (staged && staged.toLowerCase() !== host.toLowerCase()) {
+    location.hash = 'domain-rules';
+    ruleHint('添加框内还有未处理的域名，请先加入草稿或清空。',true);
+    requestAnimationFrame(() => $('custom-domain').focus());
+    return;
+  }
   const builtin = state.ruleCatalog.find(r => r.id === host ||
     (r.match === 'rotating12' && /^[0-9a-f]{12}\.w\.hcaptcha\.com$/.test(host)));
   const existing = readCustom().find(item => item.domain === host);
   reviewedId = builtin?.id || existing?.domain || '';
-  focusReview = true;
+  focusReview = location.hash !== '#domain-rules';
   location.hash = 'domain-rules';
   ruleScope = 'all';
   $('rule-query').value = builtin?.domain || existing?.domain || '';
   $('custom-domain').value = builtin || existing ? '' : host;
   ruleHint(builtin || existing ? '此域名已有规则，请核对勾选状态。' : '已带入被阻断的目标。核对后再加入草稿。');
   filterRules();
-
+  if (!focusReview) {
+    const entry = reviewedId && $('rules-table').querySelector('tr:not([hidden]) input:not(:disabled)');
+    (entry || $('custom-domain')).focus();
+  }
 }
 function checkedRuleIds() {
   return Array.from($('rule-rows').querySelectorAll('input:checked'), input => input.value);
@@ -337,7 +366,8 @@ function ruleDataReady() {
   const catalog = state?.ruleCatalog;
   const saved = savedConfig().allowedRuleIds;
   const custom = savedConfig().customRules ?? [];
-  return Array.isArray(custom) && custom.every(item => typeof item?.domain === 'string' && typeof item.enabled === 'boolean')
+  return Array.isArray(custom) && custom.every(item => typeof item?.domain === 'string' && typeof item.enabled === 'boolean'
+      && (item.expiresAt === undefined || rulePanel.validDeadline(item.expiresAt)))
     && Array.isArray(catalog) && Array.isArray(saved) && catalog.every(rule => rule &&
     typeof rule.id === 'string' && typeof rule.domain === 'string' && typeof rule.purpose === 'string' &&
     ['exact', 'rotating12'].includes(rule.match) && ['anthropic', 'regional'].includes(rule.ipPolicy) && rule.port === 443
@@ -373,7 +403,7 @@ function fillRules() {
     const port = elem('td', 'rule-port', String(rule.port));
     const purpose = elem('td', 'rule-purpose', rule.purpose);
     const ip = elem('td', 'rule-ip', rule.ipPolicy === 'anthropic' ? '地区检查 + Anthropic 官方 IP 段' : '地区检查');
-    row.append(host, port, purpose, ip, elem('td','rule-action builtin','内置'));
+    row.append(host, port, purpose, ip, elem('td','rule-hits'), elem('td','rule-action builtin','内置'));
     fragment.append(row);
   }
   rows.replaceChildren(fragment);
@@ -403,7 +433,7 @@ function editableFingerprint(config) {
   const upstream = config.upstream || {};
   const hop = config.secondHop;
   return JSON.stringify([config.interfaceAlias || '', config.listenIp || '', Number(config.listenPort), config.guestIp || '', config.prefixLength ?? 24, Array.isArray(config.allowedRuleIds) ? [...config.allowedRuleIds].sort() : [],
-    (config.customRules || []).map(item => [item.domain, item.enabled]),
+    (config.customRules || []).map(item => [item.domain, item.enabled, item.expiresAt]),
     upstream.scheme || 'http', upstream.host || '', Number(upstream.port), upstream.username || '', upstream.password || '', Boolean(upstream.clearPassword),
     hop ? [hop.scheme, hop.host, Number(hop.port), hop.username || '', Boolean(hop.usernameSet),
       hop.password || '', Boolean(hop.clearPassword)] : null]);
@@ -507,7 +537,8 @@ function canStop() {
 function renderOperation() {
   const active = isOnline();
   const transition = changesGateway.has(pending);
-  const description = operations[pending] || (serverBusy() ? '本地服务正在执行其他检查或操作' : '');
+  const description = operations[pending] || (serverBusy()
+    ? state.status.reviewingLink ? '正在自动复核宿主隔离和出口' : '本地服务正在执行其他检查或操作' : '');
   const progress = $('operation-status');
   progress.hidden = !connected || !description;
   if (!progress.hidden) progress.textContent = description + (deferPolling.has(pending) ? '，请等待服务确认。' : '，页面会继续更新状态。');
@@ -533,7 +564,8 @@ function renderOperation() {
 }
 function readiness() {
   return !state?.diagnosticHold && !state?.receiptReview && !state?.profiles?.error && (!state?.identity?.required || Boolean(state.identity.name))
-    && checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions || state?.country?.ready === true);
+    && checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions ||
+      (state?.country?.ready === true && state?.ruleSources?.domains?.ready !== false));
 }
 let guestMode = '', guestModeKey = '';
 function guestGuide() {
@@ -604,7 +636,7 @@ function controls() {
   const total = $('rule-rows').childElementCount + custom.length;
   const showRules = total > 0 && rulesReady;
   $('rules-table').hidden = !showRules;
-  const count = showRules ? '已选 ' + (checkedRuleIds().length + custom.filter(row => row.enabled).length) + ' / ' + total : '';
+  const count = showRules ? '已选 ' + (checkedRuleIds().length + custom.filter(row => row.enabled && !rulePanel.expired(row)).length) + ' / ' + total : '';
   if ($('rule-count').textContent !== count) $('rule-count').textContent = count;
   const ruleStatus = !connected ? (total ? '连接已断开，表中保留上次读取的规则和当前选择。' : '连接宿主机服务后可读取规则。')
     : !rulesReady ? '规则数据不完整，请确认控制台与宿主机服务版本一致。'
@@ -649,12 +681,15 @@ function controls() {
   $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。';
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
   for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
-  const canEdit = !busy && writable && !conflict && rulesReady;
+  // A background audit owns the write lock, but check-rule is stateless.
+  // Keep the draft independent while preview and save still require an idle service.
+  const canEdit = !pending && writable && !conflict && rulesReady;
   $('add-domain').disabled = !canEdit || checkingDomain || !state?.customLimit;
   $('add-domain').lastChild.textContent = checkingDomain ? '正在校验' : '加入草稿';
   $('custom-domain').readOnly = checkingDomain;
   if (checkingDomain) $('save').disabled = $('save-bottom').disabled = true;
   for (const button of $('custom-rows').querySelectorAll('button')) button.disabled = !canEdit;
+  rulePanel.sync(canEdit,custom,diffs);
   filterRules();
   renderLabControls(writable, busy, active);
   changePanel.sync();
@@ -1201,7 +1236,7 @@ function confirmAction(title, text, steps, label, callback) {
 }
 function submitForm() {
   if (!connected || pending || !dirty || !hasRevision() || hasConflict() || !ruleDataReady()) return;
-  if (checkingDomain) return;
+  if (checkingDomain || serverBusy() || $('save').disabled) return;
   if ($('custom-domain').value.trim()) {
     ruleHint('输入框中的域名还未加入草稿。请先加入草稿或清空输入框。',true);
     $('custom-domain').focus();
@@ -1233,6 +1268,7 @@ function power() {
   else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
 }
 setupPanel.bind();
+rulePanel.bind();
 changePanel.bind();
 trafficPanel.bind();
 diagnosticsPanel.bind();
@@ -1294,8 +1330,11 @@ $('rule-filter').addEventListener('click',e => {
   const btn = e.target.closest('button');
   if (btn) { reviewedId = ''; ruleScope = btn.dataset.scope; filterRules(); }
 });
-$('config-form').addEventListener('input',markDirty);
-$('config-form').addEventListener('change',markDirty);
+function draftChanged(event) {
+  if (!['custom-domain','rule-query','rule-duration'].includes(event.target.id)) markDirty();
+}
+$('config-form').addEventListener('input',draftChanged);
+$('config-form').addEventListener('change',draftChanged);
 $('config-form').addEventListener('submit',event => { event.preventDefault(); submitForm(); });
 $('refresh-ifaces').addEventListener('click',() => action('refresh',{},'网卡列表已更新。'));
 $('hop-toggle').addEventListener('click',() => { showHopFields($('hop-toggle').getAttribute('aria-checked') !== 'true'); markDirty(); });
@@ -1333,6 +1372,7 @@ function undoDraft() {
     drawCustom(base.customRules || []);
     for (const field of $('rule-rows').querySelectorAll('input')) field.checked = base.allowedRuleIds.includes(field.value);
     $('custom-domain').value = '';
+    $('rule-duration').value = '0';
     ruleHint();
     resetRuleFilter();
     markDirty();
@@ -1394,8 +1434,15 @@ $('receipt').addEventListener('change',async () => {
 $('log-query').addEventListener('input',renderLogs);
 $('log-level').addEventListener('change',renderLogs);
 $('log-action').addEventListener('change',renderLogs);
-document.addEventListener('visibilitychange',() => { if (!document.hidden) refresh(); });
+function syncVisible() {
+  if (document.hidden || closed || sessionExpired || deferPolling.has(pending)) return;
+  if (fetching) refreshQueued = true;
+  else refresh();
+}
+document.addEventListener('visibilitychange', syncVisible);
+window.addEventListener('focus', syncVisible);
+window.addEventListener('pageshow', event => { if (event.persisted) syncVisible(); });
 controls();
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 2000);
-setInterval(() => { if (!document.hidden && connected) updateHealth(); }, 1000);
+setInterval(() => { if (!document.hidden && connected) { updateHealth(); rulePanel.tick(); } }, 1000);

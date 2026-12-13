@@ -64,12 +64,40 @@ class ECHRequired(Denied):
     """An exact-host exception could help. Other denials are never actionable."""
 
 
+class GrantExpired(PolicyDenied):
+    def __init__(self):
+        super().__init__("临时白名单已到期，相关 ECH 连接已关闭")
+
+
+def _grant_remaining(end):
+    remaining = end - claude_rules.grant_now()
+    if remaining <= 0:
+        raise GrantExpired()
+    return remaining
+
+
 class ProbeError(Denied):
     """A public reason with fixed stage identifiers and elapsed milliseconds only."""
     def __init__(self, message, failed_stage, timings_ms):
         super().__init__(message)
         self.failed_stage = failed_stage
         self.timings_ms = timings_ms
+
+
+class HeartbeatError(ProbeError):
+    """Only fixed public labels cross from the heartbeat into the control panel."""
+    REASONS = {
+        "changed": "出口 IP 或地区与启用时不同，已锁网。请核对代理节点，再测试链路。",
+        "timeout": "出口心跳超时，已锁网。请检查代理连通性，再测试链路。",
+        "auth": "出口心跳时代理拒绝认证，已锁网。请核对相应代理的凭据。",
+        "tls": "出口心跳的 TLS 验证失败，已锁网。请核对证书和宿主时间。",
+        "network": "出口心跳连接中断，已锁网。请检查代理链路。",
+        "unverified": "出口心跳未取得可信的核验结果，已锁网。请检查代理链路。",
+    }
+
+    def __init__(self, code, stage):
+        self.code = code
+        super().__init__(self.REASONS[code], stage, {})
 
 
 class _ProbeTimings:
@@ -228,6 +256,7 @@ class Config:
     second: Hop | None = None
     allowed_rule_ids: frozenset[str] = frozenset()
     custom_domains: frozenset[str] = frozenset()
+    custom_deadlines: tuple[tuple[str, int], ...] = ()
 
     @classmethod
     def read(cls, value):
@@ -249,6 +278,8 @@ class Config:
                 allowed_rule_ids = frozenset(claude_rules.normalize_ids(value))
                 custom = claude_rules.normalize_custom(value.get("customRules", []))
                 enabled = frozenset(item["domain"] for item in custom if item["enabled"])
+                deadlines = tuple((row["domain"], row["expiresAt"]) for row in custom
+                                  if row["enabled"] and "expiresAt" in row)
             except ValueError as exc:
                 raise Denied(str(exc)) from None
             port, up_port = _port(value["listenPort"]), _port(up["port"])
@@ -258,7 +289,7 @@ class Config:
             if second and second.address == host and second.port == up_port:
                 raise Denied("第一跳和第二跳不能是同一个代理")
             return cls(str(listen), port, str(guest), scheme, host, up_port, auth, regional,
-                       second, allowed_rule_ids, enabled)
+                       second, allowed_rule_ids, enabled, deadlines)
         except Denied:
             raise
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -791,6 +822,7 @@ class _TunnelIdle(Exception):
 class _TunnelActivity:
     last: float
     writing: int = 0
+    expires_at: int | None = None
 
 
 async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, direction="downloaded"):
@@ -806,6 +838,8 @@ async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, di
             if remaining:
                 raise Denied("请求正文不完整")
             return
+        if activity is not None and activity.expires_at is not None:
+            _grant_remaining(activity.expires_at)
         if flow is not None and direction == "downloaded" and flow.data["firstByteMs"] is None:
             flow.first_byte()
         writer.write(chunk)
@@ -821,9 +855,9 @@ async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, di
             remaining -= len(chunk)
 
 
-async def _relay(client_in, client_out, remote_in, remote_out, flow=None):
+async def _relay(client_in, client_out, remote_in, remote_out, flow=None, *, expires_at=None):
     loop = asyncio.get_running_loop()
-    activity = _TunnelActivity(loop.time())
+    activity = _TunnelActivity(loop.time(), expires_at=expires_at)
     upload = asyncio.create_task(_copy(client_in, remote_out, activity=activity, flow=flow, direction="uploaded"))
     download = asyncio.create_task(_copy(remote_in, client_out, activity=activity, flow=flow))
     pending = {upload, download}
@@ -832,6 +866,9 @@ async def _relay(client_in, client_out, remote_in, remote_out, flow=None):
             # A blocked drain has its own hard timeout even while the other
             # direction is busy. Let it report a write failure, not idle.
             timeout = IDLE_TIMEOUT if activity.writing else activity.last + IDLE_TIMEOUT - loop.time()
+            if expires_at is not None:
+                # Recheck real time after sleep or a system clock correction, even if idle.
+                timeout = min(timeout, _grant_remaining(expires_at), 1.0)
             if timeout <= 0:
                 raise _TunnelIdle
             done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
@@ -944,7 +981,8 @@ async def _secure_hello(reader, session, host, addr):
     if len(handshake) != length:
         raise Denied("TLS 握手包含未验证的附加消息")
     cfg = session.config
-    rule = claude_rules.match_host(host, cfg.allowed_rule_ids, cfg.custom_domains) if cfg.regional else None
+    rule = claude_rules.match_host(host, cfg.allowed_rule_ids, cfg.custom_domains,
+                                   dict(cfg.custom_deadlines) if cfg.custom_deadlines else None) if cfg.regional else None
     sni, has_ech = _server_name(handshake[4:], session.config.regional, rule is not None)
     if sni:
         sni = _hostname(sni, session.config.regional)
@@ -960,6 +998,8 @@ async def _secure_hello(reader, session, host, addr):
 def _failure(exc, phase):
     """Use the operation and exception type, never a substring in a translated message."""
     if isinstance(exc, ECHRequired):
+        return "blocked", "ech"
+    if isinstance(exc, GrantExpired):
         return "blocked", "ech"
     if isinstance(exc, PolicyDenied):
         return "blocked", "policy"
@@ -1036,6 +1076,13 @@ class Engine:
         if not session or session.closed or not self._view["running"]:
             return None
         view = session.traffic.snapshot()
+        return view if self._session is session and not session.closed else None
+
+    def rule_activity(self):
+        session = self._session
+        if not session or session.closed or not self._view["running"]:
+            return None
+        view = session.traffic.rule_snapshot()
         return view if self._session is session and not session.closed else None
 
     def set_observer_key(self, key):
@@ -1137,8 +1184,10 @@ class Engine:
             _check_chain(session)
             if live.config.regional:
                 country = await asyncio.wait_for(_verify_exit(session), link_guard.HEARTBEAT_TIMEOUT)
-                if not live.exit_marker or live.exit_marker != session.exit_marker or country != live.exit_country:
-                    raise Denied("实际出口发生变化")
+                if not (live.exit_marker and session.exit_marker and country and live.exit_country):
+                    raise HeartbeatError("unverified", stage)
+                if live.exit_marker != session.exit_marker or country != live.exit_country:
+                    raise HeartbeatError("changed", stage)
             elif not await asyncio.wait_for(_dns(session, "example.com", "A"), link_guard.HEARTBEAT_TIMEOUT):
                 raise Denied("出口心跳未返回有效地址")
             if self._session is not live or live.closed:
@@ -1148,8 +1197,14 @@ class Engine:
                 # Revoke transport immediately, even if the controller thread is busy.
                 live.cancel()
                 self._snapshot()
-            stage = getattr(exc, "gateway_stage", stage)
-            raise ProbeError("出口心跳未通过，已锁网。", stage, {}) from None
+            if isinstance(exc, HeartbeatError):
+                raise
+            stage = getattr(exc, "gateway_stage", getattr(exc.__cause__, "gateway_stage", stage))
+            code = ("timeout" if isinstance(exc, TimeoutError) else
+                    "auth" if isinstance(exc, ProxyAuthDenied) else
+                    "tls" if isinstance(exc, ssl.SSLError) else
+                    "network" if isinstance(exc, (OSError, EOFError)) else "unverified")
+            raise HeartbeatError(code, stage) from None
         finally:
             session.tasks.discard(asyncio.current_task())
             session.cancel()
@@ -1290,8 +1345,15 @@ class Engine:
                 initial = request
                 if method == "CONNECT" and session.config.regional:
                     initial, rule = await client_hello(None)
+                expiry = rule.expires_at if rule else None
+                if expiry is not None:
+                    # The deadline only applies when this ClientHello actually
+                    # used ECH. Normal TLS for the same host is unaffected.
+                    grant_timer.reschedule(asyncio.get_running_loop().time() + _grant_remaining(expiry))
                 phase = "dns"
                 addresses = await _resolve(session, host)
+                if expiry is not None:
+                    _grant_remaining(expiry)
                 if rule and rule.ip_policy == "anthropic":
                     for address in addresses:
                         ip = ipaddress.ip_address(address)
@@ -1303,6 +1365,8 @@ class Engine:
                 phase = "connect"
                 start = session.traffic.clock()
                 remote, upstream = await _tunnel(session, addr, port)
+                if expiry is not None:
+                    _grant_remaining(expiry)
                 flow.connected(addr, elapsed(start, session.traffic.clock()), rule.id if rule else None)
                 if method == "CONNECT" and not session.config.regional:
                     phase = "request"
@@ -1310,12 +1374,22 @@ class Engine:
                 phase = "transfer"
                 upstream.write(initial)
                 await upstream.drain()
+                if expiry is not None:
+                    _grant_remaining(expiry)
                 flow.transferring(len(initial))
+                if rule:
+                    session.traffic.rule_hit(rule.id)
                 return addr, remote, rule
 
             # One setup budget includes CONNECT acknowledgement, ClientHello,
             # resolution, tunnel setup and the first upstream write.
-            addr, remote, rule = await asyncio.wait_for(connect(), SETUP_TIMEOUT)
+            try:
+                async with asyncio.timeout(None) as grant_timer:
+                    addr, remote, rule = await asyncio.wait_for(connect(), SETUP_TIMEOUT)
+            except TimeoutError:
+                if grant_timer.expired():
+                    raise GrantExpired() from None
+                raise
             message = "经上游代理连接"
             if rule:
                 check = "已核验地区和 Anthropic 入站 IP" if rule.ip_policy == "anthropic" else "已核验地区"
@@ -1323,7 +1397,10 @@ class Engine:
                 message = f"{source} ECH 规则 {rule.id}，{check}"
             self._emit("allow", message, host=host, address=addr)
             if method == "CONNECT":
-                await _relay(reader, writer, remote, upstream, flow=flow)
+                if rule and rule.expires_at is not None:
+                    await _relay(reader, writer, remote, upstream, flow=flow, expires_at=rule.expires_at)
+                else:
+                    await _relay(reader, writer, remote, upstream, flow=flow)
             else:
                 await _copy(reader, upstream, count, flow=flow, direction="uploaded")
                 committed = True
@@ -1338,8 +1415,16 @@ class Engine:
             outcome, failed_stage = _failure(exc, phase)
             suggest = isinstance(exc, ECHRequired)
             reason = _message(exc)
+            if suggest and flow is not None and not session.closed:
+                session.traffic.ech_denied(host)
+            if isinstance(exc, GrantExpired):
+                _abort(writer)
+                if upstream:
+                    session.drop(upstream)
+                    upstream = None
             self._emit("deny" if outcome == "blocked" else "error", reason, host=host, stage=failed_stage)
-            if flow is not None and outcome == "blocked" and not session.closed and not reader.at_eof():
+            if (flow is not None and outcome == "blocked" and not isinstance(exc, GrantExpired)
+                    and not session.closed and not reader.at_eof()):
                 await session.traffic.identify_denial(flow)
             if not committed and not session.closed:
                 with contextlib.suppress(OSError, RuntimeError, asyncio.TimeoutError):

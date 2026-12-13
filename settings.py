@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import tempfile
 
-from claude_rules import normalize_ids, normalize_custom
+from claude_rules import normalize_ids, normalize_custom, permanent
 
 LEGACY_CLAUDE_RULES = frozenset(normalize_ids({"claudeEch": True}))
 DEFAULT = {
@@ -25,9 +25,12 @@ DEFAULT = {
 
 
 def local_directory():
+    # Keep preview defaults separate. Explicit --state-dir always wins.
+    from deploy.kit import GUEST_RELEASES
+    preview = "-rc." in GUEST_RELEASES[-1]
     if os.name == "nt":
-        return Path(os.environ["LOCALAPPDATA"]) / "VMGate"
-    return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "vmgate"
+        return Path(os.environ["LOCALAPPDATA"]) / ("VMGate-Preview" if preview else "VMGate")
+    return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / ("vmgate-preview" if preview else "vmgate")
 
 
 def atomic_write(path, data):
@@ -225,12 +228,16 @@ def load(path, *, with_history=False):
     pairing = doc["pairingId"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{20,90}", pairing):
         raise ValueError("部署编号无效。")
-    result = validate(raw), pairing
+    clean = validate(raw)
+    clean["customRules"] = permanent(clean["customRules"])
+    result = clean, pairing
     return (*result, doc.get("ruleHistory", [])) if with_history else result
 
 
 def save(path, config, pairing, *, rule_history=()):
     raw = deepcopy(config)
+    if "customRules" in raw:
+        raw["customRules"] = permanent(raw["customRules"])
     for part in ("upstream", "secondHop"):
         if raw.get(part):
             raw[part]["encryptedPassword"] = protect(raw[part].pop("password"))
@@ -238,5 +245,6 @@ def save(path, config, pairing, *, rule_history=()):
                 raw[part]["encryptedUsername"] = protect(raw[part].pop("username"))
     document = dict(config=raw, pairingId=pairing)
     if rule_history:
-        document["ruleHistory"] = rule_history
+        document["ruleHistory"] = [dict(item, customRules=permanent(item["customRules"]))
+                                   for item in rule_history]
     atomic_write(path, json.dumps(document, ensure_ascii=False).encode())

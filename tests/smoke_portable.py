@@ -1,4 +1,4 @@
-"""Read-only integration check against an unpacked Windows release and live local upstream."""
+"""Run an unpacked release with a temporary profile. --rules-only skips host and proxy tests."""
 import argparse
 import http.client
 import io
@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import zipfile
 
 
-def smoke(root, with_sakuracat_hop=False):
+def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
     with tempfile.TemporaryDirectory() as userdir:
         p = subprocess.Popen([str(root/"runtime/python.exe"), "-B", str(root/"app/app.py"),
                               "--no-browser","--emit-entry","--state-dir", userdir],
@@ -34,7 +34,7 @@ def smoke(root, with_sakuracat_hop=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
-            for path in ["/","/style.css","/setup.js","/app.js","/traffic.js","/changes.js","/diagnose.js"]:
+            for path in ["/","/style.css","/setup.js","/app.js","/traffic.js","/changes.js","/diagnose.js","/rules.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
             assert len(state["ruleCatalog"])==10 and state["config"]["customRules"]==[]
@@ -45,15 +45,19 @@ def smoke(root, with_sakuracat_hop=False):
             status, _, valid = req("POST","/api/check-rule",credentials,b'{"domain":"App.Example.COM."}')
             assert status == 200 and json.loads(valid)["domain"]=="app.example.com"
             assert req("POST","/api/check-rule",credentials,b'{"domain":"claude.ai"}')[0]==400
+            status, _, data = req("POST","/api/check-rule",credentials,b'{"domain":"one.google.com","minutes":15}')
+            assert status == 200 and state["ruleSources"]["domains"]["ready"]
+            temporary = dict(json.loads(data),enabled=True)
+            assert type(temporary["expiresAt"]) is int
             assert req("POST","/api/observer-kit",credentials,json.dumps({"revision":state["revision"]}).encode())[0]==400
             rules = dict(revision=state["revision"], allowedRuleIds=state["config"]["allowedRuleIds"],
-                         customRules=[dict(domain="docs.example.org",enabled=False)])
+                         customRules=[dict(domain="docs.example.org",enabled=False),temporary])
             encoded = json.dumps(rules).encode()
             draft={k:v for k,v in rules.items() if k!="revision"}
             plan=json.dumps(dict(revision=state["revision"],target="save-rules",draft=draft)).encode()
             status, _, content = req("POST","/api/preview",credentials,plan)
             review=json.loads(content)
-            assert status==200 and review["rows"] and not review["rebind"]
+            assert status==200 and review["rows"] and not review["rebind"] and review["temporaryRules"]==1
             assert req("POST","/api/save-rules",{**credentials,"X-VMGate-Review":"bad"},encoded)[0]==400
             status, _, content = req("POST","/api/save-rules",{**credentials,"X-VMGate-Review":review["proof"]},encoded)
             result = json.loads(content)
@@ -61,13 +65,16 @@ def smoke(root, with_sakuracat_hop=False):
             state = result["state"]
             assert state["revision"] == result["savedRevision"] and state["config"]["customRules"] == rules["customRules"]
             assert not state["status"]["running"] and state["config"]["blockRegions"]
+            saved=json.loads((Path(userdir)/"config.json").read_text("utf-8"))
+            assert saved["config"]["customRules"]==rules["customRules"][:1]
+            assert "expiresAt" not in json.dumps(saved)
             assert req("POST","/api/save-rules",credentials,encoded)[0] == 409
             print("Packaged diagnostics, independent whitelist, locked traffic and guest pairing checks OK.")
             current=json.dumps({"revision":state["revision"]}).encode()
             status, _, data = req("POST","/api/rule-history",credentials,current)
             records=json.loads(data)
             assert status==200 and len(records["items"])==1 and records["items"][0]["customRules"]==[]
-            assert state["guestBuild"]==4 and state["health"]["linkIntervalMs"] <= 200
+            assert state["guestBuild"]==5 and state["health"]["linkIntervalMs"] <= 200
             assert not state["health"]["linkActive"] and not state["health"]["heartbeatActive"]
             status, _, data=req("POST","/api/removal-kit",credentials,current)
             assert status==200
@@ -77,6 +84,11 @@ def smoke(root, with_sakuracat_hop=False):
                 assert "Windows-Remove.cmd" in removal.namelist() and "Windows-Setup.cmd" not in removal.namelist()
                 assert "upstream" not in spec and "secondHop" not in spec
             print("Packaged review, history and separate guest removal archive OK.")
+            if rules_only:
+                assert req("POST","/api/quit",credentials,b"{}")[0]==200
+                assert p.wait(timeout=10)==0
+                print("Temporary grant omitted on disk. No guest listener, host audit or upstream probe requested.")
+                return
             status, _, data = req("POST","/api/kit", credentials, b"{}")
             if status == 400:
                 assert not json.loads(data)["state"]["verification"]["host"]["ok"]
@@ -123,6 +135,8 @@ def smoke(root, with_sakuracat_hop=False):
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("release",type=Path)
-    parser.add_argument("--with-sakuracat-hop", action="store_true")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--with-sakuracat-hop", action="store_true")
+    mode.add_argument("--rules-only",action="store_true")
     args = parser.parse_args()
-    smoke(args.release.resolve(),args.with_sakuracat_hop)
+    smoke(args.release.resolve(),args.with_sakuracat_hop,rules_only=args.rules_only)
