@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 import os
 
-from build import ROOT, VERSION
+from build import ROOT, VERSION, stable_number
 from verify import PORTABLE, INSTALLER, UNINSTALLER, verify
 
 WIX_SHA = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
@@ -73,7 +73,7 @@ def pinned_toolset(archive, target):
 
 
 def build_msi(out, runtime, archive):
-    version = VERSION.removeprefix("v")
+    version = stable_number(VERSION)
     code = product(version)
     target = out / INSTALLER
     companion = out / UNINSTALLER

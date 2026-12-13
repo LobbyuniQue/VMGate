@@ -4,6 +4,7 @@ import ast
 from datetime import datetime
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -18,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 import geodb
 from win_icon import icon
 
-VERSION = "v1.4-rc.1"
+VERSION = "v1.3-rc.1"
 INDEX = "data/country.vmg"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
@@ -33,7 +34,43 @@ APP_FILES = (
 )
 
 
-def check_guest_release(root, version):
+def stable_number(tag):
+    """Windows uses three numeric fields even for a stable label like v1.4."""
+    if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?", tag):
+        raise ValueError(f"Expected a stable VMGate tag, got {tag!r}.")
+    return tag[1:] + (".0" if tag.count(".") == 1 else "")
+
+
+def release_identity(versions):
+    """Return the stable base and numeric launcher version for a release sequence."""
+    base = line = None
+    prior = ()
+    count = revision = 0
+    for tag in versions:
+        if "-rc." in tag:
+            if not base:
+                raise ValueError("An RC must follow its stable base.")
+            count += 1
+            expected = f"v{line}-rc.{count}"
+            if tag != expected:
+                raise ValueError(f"After {base}, expected {expected}, got {tag}.")
+            revision = count
+        else:
+            number = stable_number(tag)
+            current = tuple(map(int, number.split(".")))
+            if current <= prior:
+                raise ValueError(f"Stable version {tag} does not advance {base}.")
+            prior = current
+            family = number.rsplit(".", 1)[0]
+            if family != line:
+                count = 0
+            base, line, revision = tag, family, 0
+    if not base:
+        raise ValueError("Missing stable release.")
+    return base, f"{stable_number(base)}.{revision}"
+
+
+def checked_ledger(root, version):
     """Validate both guest installers from source before creating any output."""
     source = root / "deploy"
     module = ast.parse((source / "kit.py").read_text(encoding="utf-8-sig"))
@@ -41,7 +78,7 @@ def check_guest_release(root, version):
             if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GUEST_RELEASES"
                                                    for t in node.targets)]
     ledger = rows[0] if len(rows) == 1 else None
-    if (not isinstance(ledger, tuple) or ledger[:5] != ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.4-rc.1")
+    if (not isinstance(ledger, tuple) or ledger[:5] != ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1")
             or any(not isinstance(item, str) or not item.strip() for item in ledger)
             or len(set(ledger)) != len(ledger) or ledger[-1] != version):
         raise ValueError("Append this host version to the existing Guest release history.")
@@ -51,7 +88,27 @@ def check_guest_release(root, version):
         lines = (source / filename).read_text(encoding="utf-8-sig").splitlines()
         if [line for line in lines if line.startswith(prefix)] != [prefix + str(number)]:
             raise ValueError(f"{filename} must use Guest G{number} for {version}.")
-    return number
+    # G1 and G2 predate the first stable entry in the shared ledger.
+    base, numeric = release_identity(ledger[2:])
+    return number, base, numeric
+
+
+def check_guest_release(root, version):
+    return checked_ledger(root, version)[0]
+
+
+def check_release(root, version):
+    _, base, numeric = checked_ledger(root, version)
+    launcher = (root / "packaging/Launcher.cs").read_text("utf-8-sig")
+    for attr, expected in (("FileVersion", numeric), ("InformationalVersion", version[1:])):
+        if re.findall(r'Assembly' + attr + r'\("([^"]+)"\)', launcher) != [expected]:
+            raise ValueError(f"Launcher {attr} must be {expected} for {version}.")
+    console = (root / "ui/index.html").read_text("utf-8-sig")
+    badge = re.findall(r'<small class="version"([^>]*)>([^<]*)</small>', console)
+    if (len(badge) != 1 or badge[0][1] != version
+            or (version != base and set(re.findall(r"基于 (v[0-9.]+)", badge[0][0])) != {base})):
+        raise ValueError(f"Console must identify {version} and its stable base {base}.")
+    return base, numeric
 
 
 def output_folder(out=None):
@@ -69,7 +126,8 @@ def output_folder(out=None):
 
 
 def build(runtime, out):
-    check_guest_release(ROOT, VERSION)
+    base, numeric = check_release(ROOT, VERSION)
+    print(f"Building {VERSION} from {base}, Windows {numeric}.")
     out = output_folder(out)
     with runtime.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != RUNTIME_HASH:

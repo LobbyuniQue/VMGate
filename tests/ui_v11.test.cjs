@@ -1386,7 +1386,7 @@ function ruleFixture(state, traffic) {
   };
 }
 
-test('v1.4 keeps draft edits during automatic review, resyncs safely, then requires confirmation', async t => {
+test('v1.3-rc.1 keeps draft edits during automatic review, resyncs safely, then requires confirmation', async t => {
   const {open,state,traffic,requests,previews}=await mock(t);
   ruleFixture(state,traffic);
   state.status.busy=state.status.reviewingLink=true;
@@ -1424,7 +1424,7 @@ test('v1.4 keeps draft edits during automatic review, resyncs safely, then requi
   assert.deepEqual(requests,[]);
 });
 
-test('v1.4 recent ECH denial can be reviewed without granting and temporary deadlines survive a rules-only save', async t=>{
+test('v1.3-rc.1 recent ECH denial can be reviewed without granting and temporary deadlines survive a rules-only save', async t=>{
   const {open,state,traffic,requests,bodies,previews}=await mock(t);
   ruleFixture(state,traffic);
   const p=await open();
@@ -1464,7 +1464,7 @@ test('v1.4 recent ECH denial can be reviewed without granting and temporary dead
   assert.equal(await p.isEnabled('#save'),true);
 });
 
-test('v1.4 search is separate from add and unconfirmed deadlines never become permanent',async t=>{
+test('v1.3-rc.1 search is separate from add and unconfirmed deadlines never become permanent',async t=>{
   const {open,state,traffic,requests,previews}=await mock(t);
   ruleFixture(state,traffic);
   const p=await open();
@@ -1482,7 +1482,7 @@ test('v1.4 search is separate from add and unconfirmed deadlines never become pe
   assert.deepEqual([requests,previews],[[],[]]);
 });
 
-test('v1.4 shows actual rule hits, no sensitive data after loss, and supports narrow screens',async t=>{
+test('v1.3-rc.1 shows actual rule hits, no sensitive data after loss, and supports narrow screens',async t=>{
   const {open,state,traffic,requests}=await mock(t);
   ruleFixture(state,traffic);
   const p=await open();
@@ -1513,7 +1513,7 @@ test('v1.4 shows actual rule hits, no sensitive data after loss, and supports na
   assert.deepEqual(requests,[]);
 });
 
-test('v1.4 expiry invalidates an open review and cleanup edits the draft only', async t=>{
+test('v1.3-rc.1 expiry invalidates an open review and cleanup edits the draft only', async t=>{
   const {open,state,traffic,requests}=await mock(t);
   ruleFixture(state,traffic);
   const p=await open();
@@ -1539,7 +1539,7 @@ test('v1.4 expiry invalidates an open review and cleanup edits the draft only', 
   assert.deepEqual(requests,[]);
 });
 
-test('v1.4 heartbeat timeouts navigate to the probe and second-hop auth navigates to its own credentials',async t=>{
+test('v1.3-rc.1 heartbeat timeouts navigate to the probe and second-hop auth navigates to its own credentials',async t=>{
   const {open,state,requests}=await mock(t);
   state.config.secondHop={scheme:'socks5',host:'192.0.2.15',port:1080,usernameSet:true,passwordSet:true};
   state.verification.upstream={ok:false,heartbeatFailure:'timeout',failedStage:'exit',message:'出口心跳超时，已锁网。'};

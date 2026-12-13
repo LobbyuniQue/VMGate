@@ -3,12 +3,14 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 import installer
+from build import check_release, release_identity, stable_number
 from win_icon import icon
 
 
@@ -35,8 +37,63 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual({v.get("Name") for v in entries[0]}, {"Version","InstallDir"})
         self.assertEqual(len(product.findall(".//w:Show",ns)),2)
         launcher = (ROOT/"packaging/Launcher.cs").read_text("utf-8")
-        self.assertIn('AssemblyFileVersion("' + installer.VERSION[1:] + '.0")', launcher)
+        _, numeric = check_release(ROOT, installer.VERSION)
+        self.assertIn('AssemblyFileVersion("' + numeric + '")', launcher)
+        self.assertIn('AssemblyInformationalVersion("' + installer.VERSION[1:] + '")', launcher)
         self.assertIn('"-B ', launcher)
+
+    def test_preview_tracks_the_stable_family_and_numbering_resets_after_promotion(self):
+        baseline = ("v1.3", "v1.3.1")
+        self.assertEqual(release_identity(baseline), ("v1.3.1", "1.3.1.0"))
+        first = baseline + ("v1.3-rc.1",)
+        self.assertEqual(release_identity(first), ("v1.3.1", "1.3.1.1"))
+        second = first + ("v1.3.2", "v1.3-rc.2")
+        self.assertEqual(release_identity(second), ("v1.3.2", "1.3.2.2"))
+        promoted = second + ("v1.4",)
+        self.assertEqual(release_identity(promoted), ("v1.4", "1.4.0.0"))
+        self.assertEqual(release_identity(promoted + ("v1.4-rc.1",)), ("v1.4", "1.4.0.1"))
+        for tags in ((), ("v1.3-rc.1",), baseline + ("v1.4-rc.1",),
+                     second + ("v1.3-rc.1",), promoted + ("v1.3-rc.3",),
+                     promoted + ("v1.4.0",), promoted + ("v1.4-rc.2",)):
+            with self.subTest(tags=tags), self.assertRaises(ValueError):
+                release_identity(tags)
+
+    def test_only_stable_tags_can_request_a_windows_installer(self):
+        self.assertEqual(stable_number("v1.4"), "1.4.0")
+        self.assertEqual(stable_number("v1.3.1"), "1.3.1")
+        self.assertEqual(installer.product(stable_number("v1.4")), installer.product("1.4.0"))
+        for tag in ("v1.3-rc.1", "v1.3.1-rc.1", "v1.3.1.1", "v1.3.01", "1.4", "v1.4-beta"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                stable_number(tag)
+        with patch.object(installer, "VERSION", "v1.3-rc.1"), self.assertRaises(ValueError):
+            # This must fail before creating any file or trying to use WiX.
+            installer.build_msi(None, None, None)
+
+    def test_mismatched_launcher_or_console_label_stops_the_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            files=("deploy/kit.py","deploy/guest-windows.ps1","deploy/linux-setup.sh",
+                   "packaging/Launcher.cs","ui/index.html")
+            for name in files:
+                (folder/name).parent.mkdir(exist_ok=True)
+                (folder/name).write_bytes((ROOT/name).read_bytes())
+            base, numeric=check_release(folder,installer.VERSION)
+            for name,old in (("packaging/Launcher.cs",numeric),
+                             ("packaging/Launcher.cs",'Version("'+installer.VERSION[1:]+'")'),
+                             ("ui/index.html",'>'+installer.VERSION+'</small>')):
+                with self.subTest(name=name, value=old):
+                    data=(ROOT/name).read_text("utf-8")
+                    self.assertIn(old,data)
+                    (folder/name).write_text(data.replace(old,"invalid"),encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        check_release(folder,installer.VERSION)
+                    (folder/name).write_bytes((ROOT/name).read_bytes())
+            if base != installer.VERSION:
+                page = folder / "ui/index.html"
+                page.write_text(page.read_text("utf-8").replace("基于 " + base, "基于 " + base + "0", 1),
+                                encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    check_release(folder, installer.VERSION)
 
     def test_uninstaller_is_version_scoped_and_uses_the_system_installer(self):
         cs = (ROOT/"packaging/Uninstall.cs").read_text("utf-8")

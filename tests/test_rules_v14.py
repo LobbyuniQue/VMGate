@@ -1,4 +1,4 @@
-"""Offline regression checks for v1.4 rule lifetimes, accounting and failure classification."""
+"""Offline checks for the v1.3 preview line targeting v1.4."""
 import asyncio
 import contextlib
 import http.client
@@ -75,7 +75,7 @@ class GrantSettings(unittest.TestCase):
             self.assertEqual([clock() for _ in range(4)], [1005,1006,2000,2001])
 
     def test_preview_default_is_separate_from_stable_and_explicit_state_directory(self):
-        with patch("deploy.kit.GUEST_RELEASES", ("v1.4-rc.1",)):
+        with patch("deploy.kit.GUEST_RELEASES", ("v1.3.1", "v1.3-rc.1")):
             preview=settings.local_directory()
         with patch("deploy.kit.GUEST_RELEASES", ("v1.3.1",)):
             stable=settings.local_directory()

@@ -108,6 +108,16 @@ test('packaged Edge console edits while busy, saves with a locked gate and reloa
   };
   await page.click('nav a[href="#domain-rules"]');
   await page.waitForFunction(()=>document.querySelector('#rule-feedback-text').textContent.includes('自动复核'));
+  const header=page.locator('.topbar .version');
+  const builtVersion=fs.readFileSync(path.join(root,'README.md'),'utf8').split('\n')[0].match(/v\d+\.\d+(?:\.\d+|-rc\.\d+)?/);
+  assert.ok(builtVersion);
+  assert.equal(await header.textContent(),builtVersion[0]);
+  if (builtVersion[0].includes('-rc.')) {
+    const family=builtVersion[0].split('-')[0];
+    const base=(await header.getAttribute('title')||'').match(/基于 (v\d+\.\d+)(?:\.\d+)?/);
+    assert.equal(base?.[1],family);
+    assert.ok((await header.getAttribute('aria-label')).includes(base[0]));
+  }
   assert.equal(await page.innerText('#sources-brief'),'校验通过');
   assert.equal(await page.locator('#rule-rows input').count(),10);
   await page.selectOption('#rule-duration','15');

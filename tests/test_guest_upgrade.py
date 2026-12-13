@@ -49,8 +49,9 @@ class GuestPackages(unittest.TestCase):
     def test_builder_requires_next_number_in_both_channels_and_both_scripts(self):
         from runpy import run_path
         check=run_path(str(ROOT/"packaging/build.py"))["check_guest_release"]
-        ledger=kit.GUEST_RELEASES
-        self.assertEqual(check(ROOT, ledger[-1]), kit.GUEST_BUILD)
+        self.assertEqual(check(ROOT, kit.GUEST_RELEASES[-1]), kit.GUEST_BUILD)
+        # Keep the synthetic G6 transitions anchored to the first G5 preview.
+        ledger=kit.GUEST_RELEASES[:5]
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
             deploy=root/"deploy"
@@ -59,9 +60,9 @@ class GuestPackages(unittest.TestCase):
                 (deploy/"kit.py").write_text(f"GUEST_RELEASES = {version_rows!r}\n")
                 (deploy/"guest-windows.ps1").write_text(f"$guestBuild={win}\n")
                 (deploy/"linux-setup.sh").write_text(f"GUEST_BUILD = {linux}\n")
-            for version in ("v1.4-rc.2","v1.3.2"):
+            n=len(ledger)+1
+            for version in ("v1.3-rc.2","v1.3.2","v1.4"):
                 with self.subTest(version=version):
-                    n=len(ledger)+1
                     for rows,win,linux in [(ledger,n-1,n-1),(ledger+(version,),n,n-1),
                                            (ledger+(version,),n-1,n),(ledger+(ledger[-1],version),n+1,n+1),
                                            (ledger[:-1]+(version,),n-1,n-1)]:
@@ -70,13 +71,18 @@ class GuestPackages(unittest.TestCase):
                             check(root,version)
                     write(ledger+(version,),n,n)
                     self.assertEqual(check(root,version),n)
+            for version in ("v1.4-rc.1","v1.3-rc.3","v1.3.1-rc.2","v1.3.0"):
+                with self.subTest(rejected=version):
+                    write(ledger+(version,),n,n)
+                    with self.assertRaises(ValueError):
+                        check(root,version)
 
     def test_every_release_has_an_append_only_build_number(self):
         import ast
         tree=ast.parse((ROOT/"packaging/build.py").read_text(encoding="utf-8-sig"))
         version=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
                      and getattr(n.targets[0],"id","")=="VERSION")
-        self.assertEqual(kit.GUEST_RELEASES[:5],("rc4-migration","v1.2-rc.5","v1.3","v1.3.1","v1.4-rc.1"))
+        self.assertEqual(kit.GUEST_RELEASES[:5],("rc4-migration","v1.2-rc.5","v1.3","v1.3.1","v1.3-rc.1"))
         self.assertEqual(kit.GUEST_RELEASES[-1],version)
         self.assertEqual(len(set(kit.GUEST_RELEASES)),kit.GUEST_BUILD)
 
