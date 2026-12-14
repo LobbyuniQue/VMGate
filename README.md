@@ -246,7 +246,7 @@ curl.exe -I --max-time 6 --proxy http://192.168.163.1:18443 https://www.baidu.co
 
 ```text
 python -m unittest discover -s tests
-node --test tests/ui_v11.test.cjs
+node --test tests/ui_v11.test.cjs tests/ui_g7.test.cjs
 ```
 
 在 Windows 上运行 `python tests/smoke_observer.py` 可用回环地址核对 C# 组件、进程归属、并发、撤销与锁网，无需更改已有部署。
