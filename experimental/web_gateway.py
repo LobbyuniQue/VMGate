@@ -87,6 +87,8 @@ class _Datagrams(asyncio.DatagramProtocol):
 
 
 class Ingress:
+    answer_ttl = TTL
+
     def __init__(self, engine, session):
         self.engine, self.session = engine, session
         self.tcp, self.leases = {}, OrderedDict()
@@ -165,7 +167,7 @@ class Ingress:
             return
         response = HEADER.pack(seq, 0x8080 | rd | code, 1, int(bool(address)), 0, 0) + query
         if address:
-            response += struct.pack("!HHHIH", 0xc00c, 1, 1, TTL, 4) + address
+            response += struct.pack("!HHHIH", 0xc00c, 1, 1, self.answer_ttl, 4) + address
         return response
 
     def submit(self, peer, data):
@@ -255,6 +257,7 @@ class Ingress:
 class WebEngine(core.Engine):
     """A separate engine; no proxy auto-detection, fallback or mixed ports."""
     ports = (80, 443, 53)
+    ingress_type = Ingress
 
     def _check_listener(self, session):
         if not ipaddress.ip_address(session.config.listen).is_loopback:
@@ -279,7 +282,7 @@ class WebEngine(core.Engine):
     async def _bind(self, session):
         if not session.config.regional or session.countries is None:
             raise core.Denied("地区校验未就绪")
-        return await Ingress(self, session).bind(self.ports)
+        return await self.ingress_type(self, session).bind(self.ports)
 
     def _http_errors(self, session, writer):
         return writer.get_extra_info("sockname")[1] == session.server.port("http")

@@ -237,8 +237,13 @@ function ReadRule($tag,$store){
  $key="$tag/$store"
  if($null -ne $ruleOwners){$ruleOwners[$key]='unknown'}
  $rules=@()
- try{$rules=@(Get-NetFirewallRule -PolicyStore $store -Name ($base+$tag) -ErrorAction Stop)}
- catch{if($_.CategoryInfo.Category -ne 'ObjectNotFound'){throw}}
+ if($null -ne $webAudit -and $tag -ne 'Guard'){
+  if(!$webAudit.ContainsKey($store)){throw 'Could not verify the complete G7 firewall rule set.'}
+  $rules=@($webAudit[$store] | Where-Object {$_.Name -eq ($base+$tag)})
+ }else{
+  try{$rules=@(Get-NetFirewallRule -PolicyStore $store -Name ($base+$tag) -ErrorAction Stop)}
+  catch{if($_.CategoryInfo.Category -ne 'ObjectNotFound'){throw}}
+ }
  if($null -ne $ruleOwners){
   try{$ruleOwners[$key]=RuleOwner $tag $rules}catch{$ruleOwners[$key]='unknown'}
  }
@@ -337,6 +342,7 @@ function AddRule($d){
  New-NetFirewallRule -Name ($base+$d.tag) -DisplayName ($base+$d.tag) -Group $group -Direction Inbound -Enabled True -Profile Any -InterfaceAlias $c.alias -Protocol $d.protocol -LocalPort $d.ports -LocalAddress $d.address -RemoteAddress $c.guest -Program $exe -Action $d.action -PolicyStore PersistentStore | Out-Null
 }
 $ruleOwners=$null
+$webAudit=$null
 try{
  $rows=@(Inventory)
  if($Mode -eq 'Inventory'){Result @{ok=$true;supported=$true;interfaces=$rows;message='Windows isolated virtual networks'};exit}
@@ -386,6 +392,22 @@ try{
  # Report all post-write checks, even after a partial update. Never release on a failed write or readback.
  $ruleOwners=@{}
  Forwarding $a
+ if($Mode -eq 'Audit' -and $c.webGuest){
+  # One exact-name read per store for this audit only. RuleOK still checks each
+  # rule and its associated filters. Guard is always read afresh at the end.
+  $webAudit=@{}
+  $names=[string[]]@($defs | ForEach-Object {$base+$_.tag})
+  foreach($store in 'ActiveStore','PersistentStore'){
+   try{
+    $found=@(Get-NetFirewallRule -PolicyStore $store -Name $names -ErrorAction Stop)
+    if($found.Count -eq $names.Count -and @(Compare-Object $names @($found.Name)).Count -eq 0){
+     $webAudit[$store]=$found
+    }
+   }catch{
+    # Missing, partial or ambiguous sets stay unknown and cannot pass ReadRule.
+   }
+  }
+ }
  foreach($d in $defs){
   $detail="$($c.guest) / $($a.alias) / "+($d.ports -join ',')
   try{$issues=@(RuleIssues $d)}catch{$issues=@($_.Exception.Message)}

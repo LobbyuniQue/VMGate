@@ -862,6 +862,8 @@ class Controller:
                     hop = "第二跳" if stage == "secondHop" else "第一跳"
                     self._link_failed(epoch, f"{hop}代理认证未通过，已锁网。请核对凭据。",
                                       stage, heartbeatFailure="auth")
+                elif reason == "mode":
+                    self._link_failed(epoch, "来宾切换助手未确认或已失联，已锁网。请检查 G7Switch。", "guest")
                 else:
                     self._link_failed(epoch, "上游代理连接中断，已锁网。请确认代理服务及地址。", stage)
             self.engine.link_failure = on_proxy_loss
@@ -1066,6 +1068,9 @@ class Controller:
             self.log("info", message)
             return dict(message=message, savedRevision=self.revision)
 
+    def _start_revision(self):
+        return self.revision
+
     def perform(self, action, payload, *, review=None):
         if action == "stop":
             self.lock_gateway("已手动断网，活动连接已关闭。")
@@ -1080,7 +1085,10 @@ class Controller:
                 # Older single-profile tools may omit a revision for read-only checks or
                 # a paired receipt. Once there is a choice of profile, pin those too.
                 scoped = action in PROFILE_ACTIONS and ("revision" in payload or len(self.profiles.names) > 1)
-                if (action in VERSIONED_ACTIONS or scoped) and payload.get("revision") != self.revision:
+                required = self._start_revision() if action == "start" else self.revision
+                if (action in VERSIONED_ACTIONS or scoped) and payload.get("revision") != required:
+                    if action == "start":
+                        raise RevisionConflict("网关状态已变化，已取消旧的开启请求。请核对状态后再开启。")
                     raise RevisionConflict("配置版本已变化，请核对最新配置后重新提交。")
                 cfg = deepcopy(self.config)
             if self.profiles.error or (self.profile_error and action not in ("recheck-data","select-profile","refresh")):
@@ -1252,9 +1260,9 @@ class Controller:
                         continue
                 self.probe(cfg)
             except Exception as exc:
+                # A cancelled review must not obscure the actual lock reason.
                 if generation == self.epoch:
                     self.lock_gateway("在线复核未完成，已锁定。" + str(exc), level="error")
-                self.log("error", "在线复核未完成，网关已锁定。" + str(exc)[:200])
             finally:
                 self.reviewing_link = False
                 self.operation.release()

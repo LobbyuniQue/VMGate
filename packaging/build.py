@@ -35,6 +35,54 @@ APP_FILES = (
     "deploy/linux_host.py", "deploy/README.txt",
 )
 
+# The optional Windows G7 interface shares the classic application's runtime,
+# core and region index. Never archive the experimental directory wholesale.
+G7_WINDOWS = {
+    "VMGate-G7.cmd": "experimental/VMGate-G7.cmd",
+    "docs/transparent-lab.md": "docs/transparent-lab.md",
+    **{"app/" + name: name for name in (
+        "experimental/__init__.py", "experimental/g7.py", "experimental/g7_console.py",
+        "experimental/g7_control.py", "experimental/g7_switch.py", "experimental/dual_gateway.py",
+        "experimental/web_gateway.py", "experimental/g7_setup.py", "experimental/guest-g7.ps1",
+        "ui/g7.html", "ui/g7.js", "ui/g7.css", "ui/g7-setup.html", "ui/g7-setup.js",
+    )},
+}
+G7_HELPER = "app/experimental/G7Switch.exe"
+G7_SOURCE = "experimental/G7Switch.cs"
+
+
+def g7_source(root, name):
+    source = root / name
+    if not source.is_file() or source.resolve() != root.resolve() / name:
+        raise ValueError(f"Missing or redirected Windows G7 source: {name}")
+    return source.read_bytes()
+
+
+def helper_stamp(source, binary):
+    # Framework csc generates a new module ID each time. Bind the exact source
+    # and output to this ZIP entry. SHA256SUMS covers the complete archive.
+    pe = int.from_bytes(binary[60:64], "little")
+    if not binary.startswith(b"MZ") or pe < 64 or binary[pe:pe+6] != b"PE\0\0\x64\x86":
+        raise ValueError("Invalid Windows x64 G7 switching helper.")
+    return ("G7Switch SHA256 " + hashlib.sha256(source).hexdigest() + " " +
+            hashlib.sha256(binary).hexdigest()).encode("ascii")
+
+
+def stage_windows_g7(dest):
+    from experimental.g7_switch import compile_helper
+    # Pairing material is created on demand on the user's PC. Never copy a
+    # pre-existing executable, INI, guest ZIP or profile from a previous run.
+    source = g7_source(ROOT, G7_SOURCE)
+    files = []
+    for relative, name in G7_WINDOWS.items():
+        path = dest / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(g7_source(ROOT, name))
+        files.append(path)
+    helper = dest / G7_HELPER
+    compile_helper(helper)
+    return files, helper_stamp(source, helper.read_bytes())
+
 
 def stable_number(tag):
     """Windows uses three numeric fields even for a stable label like v1.4."""
@@ -189,6 +237,7 @@ def build(runtime, out):
     for name in DOCS:
         (dest/name).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT/name, dest/name)
+    windows_only, stamp = stage_windows_g7(dest)
     csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     artwork = out / "VMGate.ico"
     artwork.write_bytes(icon())
@@ -197,8 +246,11 @@ def build(runtime, out):
                     "/out:"+str(dest/"VMGate.exe"), str(ROOT/"packaging/Launcher.cs")], check=True)
     archive = out / "VMGate-Windows-x64.zip"
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for path in sorted([*app_files,*runtime_files,dest/"VMGate.exe",*(dest/name for name in DOCS)]):
+        for path in sorted([*app_files, *runtime_files, *windows_only, dest/"VMGate.exe", *(dest/name for name in DOCS)]):
             z.write(path, path.relative_to(out))
+        helper = dest / G7_HELPER
+        z.write(helper, helper.relative_to(out))
+        z.getinfo(helper.relative_to(out).as_posix()).comment = stamp
     print(archive, archive.stat().st_size)
     if (app/"deploy/linux_host.py").is_file():
         linux = out / "VMGate-Linux.tar.gz"

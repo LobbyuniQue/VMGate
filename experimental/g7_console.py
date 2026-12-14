@@ -1,19 +1,25 @@
 """Paired Windows G7 console. Never uses the classic profile directory."""
+import ipaddress
 import json
 import os
 from pathlib import Path
+import secrets
+import threading
 import time
 from datetime import datetime, timezone
 
-from controller import Controller, check
+from controller import Controller, RevisionConflict, check, verified_link
+from diagnostics import Measurements
 from deploy import identity, kit
-from experimental import g7
-from experimental.web_gateway import WebEngine
+from experimental import g7, g7_switch
+from experimental.dual_gateway import DualEngine
+from experimental.g7_control import MODES
+import core
 import link_guard
 import settings
 
 
-def enroll(directory, target, config):
+def enroll(directory, target, config, *, expected=None):
     """Provision once while the dedicated guest is disconnected."""
     g7._validate_target(target)
     root = Path(directory)
@@ -31,7 +37,8 @@ def enroll(directory, target, config):
     if not inventory["ok"] or len(adapters) != 1:
         raise ValueError("需要唯一且已隔离的 VMnet1。")
     sample = identity.observe(adapters[0], cfg, target["pairingId"])
-    if sample["mac"] != target["mac"]:
+    if (sample["mac"] != target["mac"] or expected is not None and
+            expected != (sample["machine"], adapters[0]["guid"], sample["index"])):
         raise ValueError("运行中的来宾与 G7 安装包不匹配。")
     settings.save(root/"config.json", cfg, target["pairingId"])
     identity.save(root/"vmware-binding.json", sample)
@@ -61,7 +68,7 @@ class Deployment:
         return self.call("Undo", cfg)
 
 
-class PairedWebEngine(WebEngine):
+class PairedWebEngine(DualEngine):
     async def _bind(self, session):
         # Only this paired guest's live resolver may reuse idle HTTPS streams.
         session.dns_idle = {}
@@ -93,9 +100,45 @@ class PairedWebEngine(WebEngine):
             raise ValueError("缺少 G7 准入条件，已拒绝启动。")
 
 
+def _proxy_view(hop):
+    if hop is None:
+        return None
+    return dict(scheme=hop["scheme"], host=hop["host"], port=hop["port"],
+                hasAuth=bool(hop["username"] or hop["password"]))
+
+
+def _edit_hop(value, previous, label):
+    # Omitted fields never mean "forward the old password to the new proxy".
+    if not isinstance(value, dict):
+        raise ValueError(label + "代理不完整。")
+    auth = value.get("auth")
+    fields = {"scheme", "host", "port", "auth"}
+    if auth == "replace":
+        fields.update(("username", "password"))
+    if set(value) != fields or auth not in ("keep", "none", "replace"):
+        raise ValueError(label + "代理字段或认证方式无效。")
+    host = settings.string(value["host"], label + "地址").strip().lower()
+    port = settings.port(value["port"])
+    scheme = value["scheme"]
+    user = password = ""
+    if auth == "keep":
+        if not previous or (scheme, host, port) != (previous["scheme"], previous["host"], previous["port"]):
+            raise ValueError(label + "代理已更改，请重新填写凭据或明确选择无需认证。")
+        user, password = previous["username"], previous["password"]
+    elif auth == "replace":
+        user = settings.string(value["username"], label + "用户名")
+        password = settings.string(value["password"], label + "密码", 1024)
+        if not user or not password:
+            raise ValueError(label + "请同时填写用户名和密码。")
+    if scheme == "http-basic" and not (user and password):
+        raise ValueError(label + " HTTP 账号登录需要用户名和密码。")
+    return dict(scheme=scheme, host=host, port=port, username=user, password=password)
+
+
 class G7Controller(Controller):
     web_guest = True
-    actions = frozenset({"audit", "guest", "harden", "probe", "start", "stop", "undo-host"})
+    actions = frozenset({"audit", "guest", "harden", "probe", "start", "stop", "undo-host", "save",
+                         "switch-kit", "switch-mode", "g7-kit", "pause-traffic"})
 
     def __init__(self, directory, *, background=True):
         directory = Path(directory)
@@ -106,8 +149,13 @@ class G7Controller(Controller):
             raise ValueError("G7 要求独立的 Windows 测试档案。")
         self.expires = 0
         self.last_receipt = None
+        self._panel_lock = threading.Lock()
+        self._phase = ""
+        key, mode = g7_switch.load(directory, self.target["pairingId"])
         super().__init__(directory, Deployment(pin["guid"]), PairedWebEngine, background)
         self.engine.admission = self._ready
+        self.engine.switch_key = key
+        self.engine.desired_mode = mode
         self._require_config()
 
     def _heartbeat_lead(self):
@@ -176,20 +224,255 @@ class G7Controller(Controller):
             self.verification["guest"] = check(True, "G7 回执匹配", clockSkew=False,
                                                guestBuild=7, platform="Windows")
 
+    def _start_revision(self):
+        # A stop can overtake an in-flight HTTP start before it reaches us.
+        # Compare this value under the mutex that also captures the session epoch.
+        # Keep proxy drafts usable when their own Stop button is pressed.
+        stamp = int(self.last_receipt.timestamp()) if self.last_receipt else 0
+        return f"{self.revision}.{self.epoch}.{stamp}"
+
     def activate(self, cfg, epoch):
         self._require_config()
         if not self._fresh():
             raise ValueError("请导入 15 分钟内的 G7 回执。")
-        super().activate(cfg, epoch)
-        if not self._admit() or not self.engine.status()["running"]:
-            self.lock_gateway()
-            raise ValueError("未通过最终准入检查。")
+        self._phase = "正在核验隔离、来宾身份和出口"
+        try:
+            super().activate(cfg, epoch)
+            self._phase = "正在等待来宾确认接入模式"
+            self.engine.wait_mode()
+            view = self.engine.status()
+            with self.mutex:
+                if (epoch != self.epoch or not self._admit() or not view.get("running")
+                        or not view.get("modeReady") or view.get("ingressMode") != self.engine.desired_mode):
+                    raise ValueError("未通过最终准入检查。")
+                # A control from an older session cannot resume a later pause.
+                self.revision = secrets.token_hex(16)
+        except Exception:
+            if epoch == self.epoch:
+                self.lock_gateway()
+            raise
+        finally:
+            self._phase = ""
+
+    def _pause_traffic(self, payload):
+        if set(payload) != {"revision", "paused"} or type(payload["paused"]) is not bool:
+            raise ValueError("请选择暂停或恢复出网。")
+        want = payload["paused"]
+        with self.mutex:
+            if payload["revision"] != self.revision:
+                raise RevisionConflict("网关状态已变化，请先检查当前状态。")
+            epoch = self.epoch
+            before = self.engine.status()
+            if (self.stopping or self.done.is_set() or not self.online or not before.get("running")
+                    or not before.get("modeReady") or bool(before.get("trafficPaused")) == want):
+                raise ValueError("当前不能执行此操作，请核对网关状态。")
+            self._phase = "正在关闭来宾连接" if want else "正在核验当前会话"
+        try:
+            # Full stop and expiry can revoke admission throughout the drain.
+            self.engine.pause_traffic(want)
+            with self.mutex:
+                after = self.engine.status()
+                if (self.epoch != epoch or not self._admit() or self.done.is_set()
+                        or not after.get("running") or not after.get("modeReady")
+                        or after.get("trafficPaused") is not want
+                        or after.get("ingressMode") != self.engine.desired_mode):
+                    raise ValueError("未能确认当前连接状态，网关保持锁定。")
+                self.revision = secrets.token_hex(16)
+                message = ("来宾已暂停，旧连接已关闭。出口仍在复核，回执到期自动锁网。"
+                           if want else "已恢复来宾出网。请重新连接原来的应用。")
+                self.log("info", message)
+                return message
+        except Exception:
+            if self.epoch == epoch:
+                self.lock_gateway("暂停或恢复未通过确认，已锁网。", level="error")
+            raise
+        finally:
+            self._phase = ""
+
+    def _switch_action(self, action, payload):
+        download = action in ("switch-kit", "g7-kit")
+        with self.mutex:
+            if set(payload) != ({"revision"} if download else {"revision", "mode"}):
+                raise ValueError("切换参数不完整。")
+            if self.revision != payload["revision"]:
+                raise RevisionConflict("设置已变化，请核对后再操作。")
+            if self.done.is_set() or self.stopping:
+                raise ValueError("正在关闭入口，请稍后再试。")
+            key = self.engine.switch_key
+            mode = self.engine.desired_mode
+            view = self.engine.status()
+            live, epoch = self.online, self.epoch
+            if download:
+                self._check_edit(epoch, False)
+            else:
+                wanted = payload["mode"]
+                if wanted not in MODES:
+                    raise ValueError("未知接入模式。")
+                if wanted == mode:
+                    return "已选择该模式。"
+                if not key:
+                    raise ValueError("请先下载并运行配对的切换助手。")
+                if live:
+                    if view.get("trafficPaused"):
+                        raise ValueError("来宾已暂停，请先恢复出网，或锁网后选择模式。")
+                    if not self._admit() or not view.get("modeReady") or not view.get("helperActive"):
+                        raise ValueError("请先在配对来宾中打开 G7Switch，等待助手在线。")
+                else:
+                    self._check_edit(epoch, False)
+            self._phase = ("正在核对来宾并生成部署包" if action == "g7-kit" else
+                           "正在准备来宾切换助手" if download else
+                           "已暂停出网，等待来宾确认新模式" if live else "正在保存接入模式")
+        try:
+            if action == "g7-kit":
+                if not self.verification["host"]["ok"] or not self.audit(self.config).get("ok"):
+                    raise ValueError("请先完成宿主隔离检查。")
+                self._confirm_vm(self.config, epoch)
+                kit_data = g7.bundle(self.target)
+                with self.mutex:
+                    self._check_edit(epoch, False)
+                    self.log("info", "已生成配对的 G7 部署包和离线移除包。")
+                return kit_data
+            if download:
+                issued = key or secrets.token_bytes(32)
+                kit_data = g7_switch.bundle(self.target, issued)
+                with self.mutex:
+                    self._check_edit(epoch, False)
+                    if not key:
+                        g7_switch.save(self.directory, self.pairing, issued, mode)
+                        self.engine.switch_key = issued
+                        self.revision = secrets.token_hex(16)
+                    self.log("info", "已生成来宾切换助手包。请只在配对来宾中使用。")
+                return kit_data
+            if live:
+                # Do not hold the controller lock across a call to the relay loop.
+                self.engine.switch_mode(wanted)
+            with g7_switch.prepare(self.directory, self.pairing, key, wanted) as commit, self.mutex:
+                if self.epoch != epoch or self.done.is_set():
+                    raise ValueError("切换已取消，网关保持锁定。")
+                if live:
+                    current = self.engine.status()
+                    if (not self._admit() or not current.get("running") or not current.get("modeReady")
+                            or not current.get("helperActive") or current.get("ingressMode") != wanted):
+                        raise ValueError("来宾未确认或链路已失效。")
+                else:
+                    self._check_edit(epoch, False)
+                commit()
+                self.engine.desired_mode = wanted
+                self.revision = secrets.token_hex(16)
+                label = "系统代理" if wanted == "proxy" else "透明网关"
+                message = (f"已切换到{label}，旧连接已关闭。" if live else
+                           f"已选择{label}。网关保持锁定，开启时生效。")
+                self.log("info", message)
+                return message
+        except Exception:
+            if live and self.epoch == epoch:
+                self.lock_gateway("来宾未完成模式切换，已锁网。请检查切换助手。", level="error")
+            raise
+        finally:
+            self._phase = ""
+
+    def _proxy_candidate(self, cfg, proxy):
+        # Never accept a classic config, NIC, rule, pairing or region from the browser.
+        if not isinstance(proxy, dict) or set(proxy) != {"upstream", "secondHop"}:
+            raise ValueError("G7 仅允许修改两跳代理设置。")
+        first = _edit_hop(proxy["upstream"], cfg["upstream"], "第一跳")
+        second = proxy["secondHop"]
+        if second is not None:
+            second = _edit_hop(second, cfg["secondHop"], "第二跳")
+            try:
+                ipaddress.ip_address(second["host"])
+            except ValueError:
+                raise ValueError("第二跳请填写固定境外公网 IP，不能填写域名或链接。") from None
+        elif first["scheme"] != "https":
+            raise ValueError("单跳需要固定境外公网 IP 的 HTTPS 代理。使用本机 HTTP 代理时请开启双跳。")
+        if first["host"] == cfg["listenIp"] and first["port"] in (53, 80, 443):
+            raise ValueError("第一跳不能连接 G7 自己的监听端口。")
+        new = settings.validate(dict(cfg, upstream=first, secondHop=second))
+        self._require_region_data()
+        # Same IP policy as the live relay, without opening a socket or granting admission.
+        session = core.Session(core.Config.read(new))
+        session.countries = core.Countries(self.db_path)
+        core._check_chain(session)
+        return new
+
+    def _check_edit(self, epoch, test):
+        if self.online or self.stopping or self.engine.status().get("running"):
+            raise ValueError("请先断网，确认网关锁定后再保存代理。")
+        if self.done.is_set() or self.epoch != epoch:
+            raise ValueError("本次操作已取消，代理未更改。")
+        if test and (not self._fresh() or not self.verification["guest"]["ok"]
+                     or self._hold_path.exists() or self._receipt_review_path.exists()):
+            raise ValueError("请先核验 G7 来宾并导入有效回执。当前代理保持不变。")
+
+    def _save_proxy(self, payload):
+        if (set(payload) - {"revision", "proxy", "testFirst"} or "proxy" not in payload
+                or type(payload.get("testFirst", False)) is not bool):
+            raise ValueError("G7 仅允许修改代理设置。")
+        test = payload.get("testFirst", False)
+        if not self.operation.acquire(blocking=False):
+            raise ValueError("另一项检查正在进行，请稍后再保存。")
+        try:
+            with self.mutex:
+                if payload.get("revision") != self.revision:
+                    raise RevisionConflict("配置已变化，请重新打开代理设置。")
+                epoch = self.epoch
+                self._check_edit(epoch, test)
+                self._require_config()
+                cfg = self.config
+            new = self._proxy_candidate(cfg, payload["proxy"])
+            if test:
+                # Probe a temporary session. Neither the listener nor the saved
+                # settings can change while the candidate is still being checked.
+                if not self.audit(cfg).get("ok"):
+                    raise ValueError("宿主隔离未通过，代理未更改。")
+                self._confirm_vm(cfg, epoch)
+                first = self._sample_link(new)
+                with self.mutex:
+                    self._check_edit(epoch, True)
+                result = self.engine.probe(new)
+                if not result.get("ok") or not result.get("exitCountry") or self._sample_link(new) != first:
+                    raise ValueError("出口未通过验证或链路发生变化，代理未更改。")
+            with self.mutex:
+                self._check_edit(epoch, test)
+                # No rebind, no renewal of the guest receipt, no automatic startup.
+                self.rule_history = self._persist_candidate(new, self.pairing)
+                self.config = new
+                self.revision = secrets.token_hex(16)
+                self.metrics = Measurements(self.clock)
+                self._clear_diagnostics()
+                if test:
+                    self._record_check("upstream", verified_link(result), epoch)
+                    self.metrics.record(True, result)
+                    message = "链路测试通过，代理已保存。网关保持锁定。"
+                else:
+                    self.verification["upstream"] = check()
+                    self.last_check.pop("upstream", None)
+                    self.deadlines.pop("upstream", None)
+                    message = "代理已保存，尚未验证。网关保持锁定。"
+                self.log("info", message)
+                return message
+        finally:
+            self.operation.release()
 
     def perform(self, action, payload, *, review=None):
         if action not in self.actions:
             raise ValueError("G7 独立档案不支持这项操作。")
-        if action != "stop":
+        if action == "stop":
+            return super().perform(action, payload)
+        # Background verification may overlap a live switch. Manual operations
+        # are serialized; emergency stop never waits for either operation lock.
+        if not self._panel_lock.acquire(blocking=False):
+            raise ValueError("另一项操作正在进行，仍可立即断网。")
+        try:
             self._require_config()
+            if review is not None:
+                raise ValueError("G7 不接受经典配置预览。")
+            if action == "save":
+                return self._save_proxy(payload)
+            if action == "pause-traffic":
+                return self._pause_traffic(payload)
+            if action in ("switch-kit", "switch-mode", "g7-kit"):
+                return self._switch_action(action, payload)
             if action in ("start", "probe") and not self._fresh():
                 raise ValueError("请在来宾重新核验并导入 G7 回执。")
             if action in ("harden", "undo-host"):
@@ -197,7 +480,9 @@ class G7Controller(Controller):
                     raise ValueError("请先锁网，并确认虚拟网线已断开。")
                 if action == "harden" and identity.running_machine("vmnet1")["mac"] != self.target["mac"]:
                     raise ValueError("运行中的虚拟机不匹配。")
-        return super().perform(action, payload, review=review)
+            return super().perform(action, payload)
+        finally:
+            self._panel_lock.release()
 
     def state(self):
         with self.mutex:
@@ -206,8 +491,21 @@ class G7Controller(Controller):
             remaining = max(0, int(min(self.expires-self.clock(), getattr(self, "wall_deadline", 0)-time.time())))
             if not self._fresh():
                 v["guest"] = check(False, "请导入 15 分钟内的 G7 回执。")
-            return dict(mode="web-dns-v1", guestBuild=7, revision=s["revision"],
+            proxy = {key: _proxy_view(self.config[key]) for key in ("upstream", "secondHop")}
+            status = s["status"]
+            active = status.get("ingressMode") if status["online"] and status.get("modeReady") else None
+            paired = self.engine.switch_key is not None
+            helper = bool(active and status.get("helperActive"))
+            available = not (self._panel_lock.locked() or self.stopping or self.done.is_set())
+            paused = bool(status.get("running") and status.get("trafficPaused"))
+            switch = dict(selected=self.engine.desired_mode, active=active, paired=paired,
+                          helperActive=helper, busy=bool(self._phase), phase=self._phase,
+                          paused=paused, canPause=bool(available and active and self._admit()),
+                          canSwitch=available and not paused and paired and
+                          (helper if self.online else not status.get("running")))
+            return dict(mode="web-dns-v1", guestBuild=7, revision=s["revision"], startRevision=self._start_revision(),
+                        proxy=proxy, modeSwitch=switch,
                         guest=cfg["guestIp"], gateway=cfg["listenIp"], second=bool(cfg["secondHop"]),
                         vm=identity.load(self._vm_path)["name"], remaining=remaining,
                         status=s["status"], health=s["health"], verification=v,
-                        country=s["country"], events=s["events"][:24])
+                        country=s["country"], events=s["events"][:24], lastLock=s["lastLock"])

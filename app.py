@@ -116,9 +116,10 @@ class Handler(BaseHTTPRequestHandler):
                   "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
         if getattr(self.server.ctrl, "web_guest", False):
-            static = {"/": ("g7.html", "text/html; charset=utf-8"),
-                      "/index.html": ("g7.html", "text/html; charset=utf-8"),
-                      "/g7.js": ("g7.js", "text/javascript; charset=utf-8"),
+            panel = "g7-setup" if getattr(self.server.ctrl, "web_guest_setup", False) else "g7"
+            static = {"/": (panel + ".html", "text/html; charset=utf-8"),
+                      "/index.html": (panel + ".html", "text/html; charset=utf-8"),
+                      "/" + panel + ".js": (panel + ".js", "text/javascript; charset=utf-8"),
                       "/g7.css": ("g7.css", "text/css; charset=utf-8")}
         if path.path not in static:
             return self.reply(404)
@@ -152,7 +153,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.path.startswith("/api/") or action not in {
                 "preview","rule-history","clear-rule-history","recheck-data",
                 "save","save-rules","region","audit","harden","undo-host","probe","guest","start","stop","kit","removal-kit","refresh","quit",
-                "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule"}:
+                "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule",
+                "switch-kit","switch-mode","detect-g7","enroll-g7","g7-kit","pause-traffic"}:
+            return self.reject_post(404)
+        if (action in ("switch-kit", "switch-mode", "detect-g7", "enroll-g7", "g7-kit", "pause-traffic")
+                and not getattr(self.server.ctrl, "web_guest", False)):
             return self.reject_post(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
             return self.reject_post(415)
@@ -180,7 +185,8 @@ class Handler(BaseHTTPRequestHandler):
             if action in ("preview", "rule-history"):
                 return self.json_reply(200, result)
             if isinstance(result, bytes):
-                download = {"removal-kit":"VMGate-Guest-Remove.zip", "check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip"}.get(
+                download = {"removal-kit":"VMGate-Guest-Remove.zip", "check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip",
+                            "switch-kit":"VMGate-G7-Switch.zip", "g7-kit":"VMGate-Guest-G7.zip"}.get(
                     action, "VMGate-Guest.zip")
                 return self.reply(200, result, "application/zip",
                                   {"Content-Disposition":'attachment; filename="' + download + '"'})
@@ -225,8 +231,13 @@ def instance_lock(directory):
 
 def run(directory, browse, emit=False, *, web_guest=False):
     import re
-    if (directory/"g7.json").is_file() != web_guest:
+    directory = Path(directory).resolve()
+    if (directory.name.lower() == "paired" and (directory.parent/".g7-panel").exists()
+            or not web_guest and any((directory/f).exists() for f in ("g7.json", ".g7-panel", "paired/g7.json"))):
         raise ValueError("请使用与档案匹配的控制台模式。")
+    if web_guest:
+        from experimental.g7_setup import open_panel, validate_directory
+        validate_directory(directory)
     entry = directory / "console.url.txt"
     with instance_lock(directory) as first:
         if not first:
@@ -244,8 +255,7 @@ def run(directory, browse, emit=False, *, web_guest=False):
                 time.sleep(.1)
             raise RuntimeError("控制台正在启动，请稍后重新打开。")
         if web_guest:
-            from experimental.g7_console import G7Controller
-            ctrl = G7Controller(directory)
+            ctrl = open_panel(directory)
         else:
             ctrl = Controller(directory)
         with LocalPanel(ctrl) as server:
@@ -265,9 +275,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--emit-entry", action="store_true", help="Write the local desktop login URL to the launching terminal.")
-    p.add_argument("--state-dir", type=Path, default=local_directory())
-    p.add_argument("--g7", action="store_true", help="Open an enrolled G7 experimental profile")
+    p.add_argument("--state-dir", type=Path)
+    p.add_argument("--g7", action="store_true", help="Open the separate Windows G7 panel")
     args = p.parse_args()
-    if args.g7 and not (args.state_dir/"g7.json").is_file():
-        p.error("--g7 requires an enrolled --state-dir")
-    run(args.state_dir, not args.no_browser, args.emit_entry, web_guest=args.g7)
+    if args.g7 and args.state_dir is None:
+        p.error("--g7 requires a separate --state-dir")
+    run(args.state_dir or local_directory(), not args.no_browser, args.emit_entry, web_guest=args.g7)

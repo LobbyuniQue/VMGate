@@ -54,6 +54,7 @@
 !/tests/smoke_*.py
 !/tests/smoke_rules.cjs
 !/tests/*.test.cjs
+!/tests/G7SwitchTests.cs
 **/__pycache__/
 **/*.pyc
 **/*.json
@@ -70,6 +71,7 @@
 /experimental/*
 !/experimental/*.py
 !/experimental/guest-g7.ps1
+!/experimental/G7Switch.cs
 !/experimental/report.html
 !/experimental/run-lab.cmd
 !/experimental/VMGate-G7.cmd

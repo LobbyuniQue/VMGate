@@ -5,8 +5,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
 [assembly: System.Reflection.AssemblyTitle("VMGate")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.1.2")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.3-rc.2")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.3")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.3-rc.3")]
 
 class VMGateLauncher {
     [STAThread]

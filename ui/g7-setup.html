@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>接入虚拟机 · VMGate G7</title><link rel="stylesheet" href="/g7.css">
+<script src="/g7-setup.js" defer></script>
+</head>
+<body class="setup">
+<header><div><b><span class="mark">∨/</span> VMGate</b><span>双模式实验版 · v1.3-rc.3</span><span id="link">连接控制台中</span></div></header>
+<main>
+  <section class="route">
+    <small>VMWARE　/　VMnet1　/　G7</small>
+    <h1>接入 Windows 虚拟机</h1>
+    <p>这里只创建 G7 专用配置，不会开启网关。进入控制台后再设置上游代理。</p>
+    <svg viewBox="0 0 164 68" aria-hidden="true">
+      <rect x="2" y="12" width="54" height="38" rx="6"/><path d="M19 59h20M29 50v9"/>
+      <path d="M66 32h34" stroke-dasharray="2 6"/>
+      <rect x="109" y="8" width="52" height="52" rx="13"/>
+      <path d="M135 18l-13 6v9q0 10 13 16 13-6 13-16v-9zM129 33l4 4 8-9"/>
+    </svg>
+  </section>
+  <article>
+    <div class="row">
+      <div><small>01</small><h2>准备目标虚拟机</h2></div>
+      <button id="detect" disabled>识别虚拟机</button>
+    </div>
+    <p>仅启动要接入的虚拟机。保留一张网卡，选择「仅主机 · VMnet1」，<b>断开虚拟网线</b>。</p>
+    <p>请勿与日用机同时接入 VMnet1。从 G6 升级时，请保留来宾原有的防火墙恢复信息。</p>
+    <div id="notice" role="status" hidden></div>
+    <form id="enroll" autocomplete="off" hidden>
+      <small>02</small><h2>核对来宾和网络</h2>
+      <div class="setup-fields">
+        <div>目标虚拟机<strong id="vm"></strong></div>
+        <div>宿主 VMnet1 地址 / 前缀<strong id="gateway"></strong></div>
+        <label for="guestIp">来宾 IPv4 地址
+          <input id="guestIp" required maxlength="15" spellcheck="false" inputmode="decimal" aria-describedby="ipHint">
+        </label>
+      </div>
+      <p id="ipHint">请核对虚拟机名称，确保来宾地址与宿主在同一网段，且未被其他设备占用。</p>
+      <button id="confirmGuest" disabled>确认并进入控制台</button>
+    </form>
+  </article>
+  <footer>关闭网页不会退出本机控制台。<button id="quit" class="flat" disabled>锁定并退出</button></footer>
+</main>
+</body></html>

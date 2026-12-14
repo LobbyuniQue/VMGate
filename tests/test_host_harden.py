@@ -21,7 +21,7 @@ class HostHardenTest(unittest.TestCase):
         self.assertNotRegex(source, r"\b(?!Mock)\w+-Net")
         request = dict(alias="VMnet1", id="test", guest="192.168.163.20", prefix=24,
                        gateway="192.168.163.1", port=18443, program=r"C:\Test\gateway.exe")
-        if fault == "web":
+        if fault == "web" or fault.startswith("web-"):
             request.update(webGuest=True, expectedAdapterGuid="1e58eac0-18b9-4008-a880-d503454e02ee")
         if fault == "recreated":
             request["expectedAdapterGuid"] = "c598d1aa-d903-4496-83de-5eb2ec17c503"
@@ -77,9 +77,23 @@ class HostHardenTest(unittest.TestCase):
                                          for tag in ("TCP", "UDP", "Gateway", "DNS", "Guard")})
         self.assertEqual(audit["ruleCount"], 4)
         self.assertEqual(audit["writes"], [])
+        self.assertEqual([r for r in audit["reads"] if not r.startswith("forwarding:")],
+                         ["batch:ActiveStore", "batch:PersistentStore",
+                          "Guard:ActiveStore", "Guard:PersistentStore"])
         self.assertIn("53,80,443", audit["checks"]["ruleGateway"]["detail"])
         self.assertTrue(audit["checks"]["ruleDNS"]["detail"].endswith("/ 53"))
         self.assertEqual(undo["ruleCount"], 0)
+
+    def test_g7_audit_requires_complete_verified_rules_and_fresh_guard(self):
+        for fault in ("missing", "duplicate", "read-failed", "changed-port", "guard"):
+            with self.subTest(fault=fault):
+                applied, audit = self.run_fixture("web-" + fault, "Harden", "Audit")
+                self.assertTrue(applied["result"]["ok"], applied)
+                self.assertFalse(audit["result"]["ok"], audit)
+                self.assertEqual(audit["writes"], [])
+                check = "ready" if fault == "guard" else "ruleDNS"
+                self.assertFalse(audit["checks"][check]["ok"])
+                self.assertEqual(audit["reads"][-2:], ["Guard:ActiveStore", "Guard:PersistentStore"])
 
     def test_undo_needs_confirmed_absence_in_both_stores(self):
         for fault in ("undo-active", "undo-persistent", "undo-read-failed"):
@@ -243,7 +257,24 @@ function MockSet-NetIPInterface($InterfaceIndex,$AddressFamily,$Forwarding){
  }
 }
 function MockGet-NetFirewallRule($Name,$PolicyStore='PersistentStore'){
- $mock.reads+=($Name.Substring(12)+':'+$PolicyStore)
+ if($Name -is [array]){
+  $expected=@('TCP','UDP','Gateway','DNS') | ForEach-Object {'VMGate-G7-test-'+$_}
+  if($Mode -ne 'Audit' -or (Compare-Object $expected $Name)){throw 'unexpected grouped request'}
+  $mock.reads+="batch:$PolicyStore"
+  $rules=@($Name | ForEach-Object {$mock.rules[$PolicyStore][$_]})
+  if($PolicyStore -eq 'PersistentStore'){
+   switch($mock.fault){
+    'web-read-failed' {throw 'read failed'}
+    'web-missing' {return $rules[0..2]}
+    'web-duplicate' {return $rules[0,1,2,2]}
+    'web-changed-port' {$rules[3].LocalPort='54'}
+   }
+  }
+  return $rules[3,2,1,0]
+ }
+ $mock.reads+=(($Name -replace '^VMGate-(G7-)?test-','')+':'+$PolicyStore)
+ if($Mode -eq 'Audit' -and $mock.fault -eq 'web-guard' -and $PolicyStore -eq 'ActiveStore' -and
+    $Name -eq 'VMGate-G7-test-Guard'){return [pscustomobject]@{Name=$Name}}
  if($Name -eq 'VMGate-test-Gateway' -and $PolicyStore -eq 'ActiveStore' -and
     $mock.fault -eq 'undo-read-failed' -and $mock.writes -contains 'remove:UDP'){throw 'read failed'}
  if($mock.fault -eq 'undo-duplicate' -and $Name -eq 'VMGate-test-UDP' -and
@@ -326,6 +357,6 @@ foreach($mode in $env:VMGATE_TEST_MODES.Split(',')){
   held=$mock.rules.PersistentStore.ContainsKey('VMGate-test-Guard')
   active=$mock.forward.ActiveStore;ruleCount=$mock.rules.PersistentStore.Count
  } | ConvertTo-Json -Depth 9 -Compress
- if($mock.fault -notlike 'undo-*' -or $mock.inUndo){$mock.fault=''}
+ if($mock.fault -notlike 'web-*' -and ($mock.fault -notlike 'undo-*' -or $mock.inUndo)){$mock.fault=''}
 }
 """

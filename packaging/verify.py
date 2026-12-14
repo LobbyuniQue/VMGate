@@ -6,7 +6,8 @@ import stat
 import tarfile
 import zipfile
 
-from build import APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release
+from build import (APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release,
+                   G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp)
 
 PORTABLE = "VMGate-Windows-x64"
 WINDOWS = PORTABLE + ".zip"
@@ -53,6 +54,9 @@ def verify(out, runtime):
     with zipfile.ZipFile(runtime) as embedded:
         windows = {**shared, **{"runtime/" + item.filename:embedded.read(item)
                                 for item in embedded.infolist() if not item.is_dir()}}
+    windows.update({name:g7_source(ROOT, source) for name, source in G7_WINDOWS.items()})
+    windows[G7_HELPER] = g7_source(base, G7_HELPER)
+    stamp = helper_stamp(g7_source(ROOT, G7_SOURCE), windows[G7_HELPER])
     launcher = (base / "VMGate.exe").read_bytes()
     if not launcher.startswith(b"MZ"):
         raise ValueError("Missing Windows launcher.")
@@ -65,6 +69,8 @@ def verify(out, runtime):
             if entry.is_dir() or stat.S_ISLNK(entry.external_attr >> 16):
                 raise ValueError("Windows package must only contain regular files.")
             name = entry.filename.split("/", 1)[1]
+            if name == G7_HELPER and entry.comment != stamp:
+                raise ValueError("G7 helper or source digest differs from this build.")
             expected = windows[name]
             path = base / name
             if path.is_symlink() or base.resolve() not in path.resolve().parents or path.read_bytes() != expected:

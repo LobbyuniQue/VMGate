@@ -374,8 +374,14 @@ class Session:
         self.closed = True
         if self.server:
             self.server.close()
+        self.cancel_clients()
+
+    def cancel_clients(self, preserve=()):
+        # A mode transition retains only authenticated local replies. A full
+        # stop always calls this without exceptions, including in mid-switch.
         for writer in tuple(self.writers):
-            self.drop(writer)
+            if writer not in preserve:
+                self.drop(writer)
         for query in self.pending_dns.values():
             query.task.cancel()
         self.pending_dns.clear()
@@ -385,7 +391,8 @@ class Session:
             self.dns_idle.clear()
         self.traffic.clear()
         for task in tuple(self.tasks):
-            task.cancel()
+            if task not in preserve:
+                task.cancel()
 
 
 async def _connect_request(reader, writer, addr, port, auth, label):
@@ -1364,11 +1371,15 @@ class Engine:
     def start(self, config):
         return self._call(self._start(config))
 
+    def _reserve_control_slot(self, session, writer):
+        return False
+
     def _accept(self, session, reader, writer):
         peer = writer.get_extra_info("peername")
         if (session is not self._session or session.closed or (self.admit_gate and not self.admit_gate())
                 or not peer or peer[0] != session.config.guest
-                or session.active - session.observers >= MAX_CLIENTS
+                or (session.active - session.observers >= MAX_CLIENTS and
+                    not self._reserve_control_slot(session, writer))
                 or (getattr(self, "peer_gate", None) and not self.peer_gate())):
             _abort(writer)
             return
