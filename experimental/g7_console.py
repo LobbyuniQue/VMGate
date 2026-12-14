@@ -140,11 +140,22 @@ class G7Controller(Controller):
     def _admit(self):
         return bool(self._fresh() and super()._admit())
 
+    def _expire_guest(self, epoch=None):
+        # Admission can close the relay before the expiry worker gets its turn.
+        with self.mutex:
+            if not self.online or (epoch is not None and epoch != self.epoch) or self._fresh():
+                return False
+            self._revoke()
+            self.log("warning", "G7 回执时效已到，已断网。请在来宾重新核验。", "lock")
+        self._stop_engine()
+        return True
+
+    def _link_failed(self, epoch, message, stage="firstHop", **details):
+        if not self._expire_guest(epoch):
+            super()._link_failed(epoch, message, stage, **details)
+
     def expire_if_due(self):
-        if self.online and not self._fresh():
-            self.lock_gateway("G7 回执时效已到，已断网。请在来宾重新核验。", level="warning")
-            return True
-        return super().expire_if_due()
+        return self._expire_guest() or super().expire_if_due()
 
     def accept_receipt(self, receipt, persist=True):
         with self.mutex:

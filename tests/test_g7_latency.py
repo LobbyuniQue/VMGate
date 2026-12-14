@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import time
+import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -75,6 +76,38 @@ class ReuseTests(unittest.IsolatedAsyncioTestCase):
         self.tunnel.assert_awaited_once()
         self.assertFalse(self.s.dns_idle)
         self.writer.transport.abort.assert_called_once()
+
+
+class ExpiryTests(unittest.TestCase):
+    def setUp(self):
+        c = self.c = G7Controller.__new__(G7Controller)
+        c.mutex, c.epoch, c.online = threading.RLock(), 7, True
+        c._fresh = Mock(return_value=False)
+        c._revoke = Mock(side_effect=lambda: setattr(c, "online", False))
+        c.log, c._stop_engine = Mock(), Mock()
+        c.verification, c.deadlines = {}, {}
+
+    def test_expired_receipt_wins_race_with_relay_shutdown(self):
+        self.c._link_failed(7, "proxy lost")
+        self.assertFalse(self.c.online)
+        self.c._stop_engine.assert_called_once()
+        self.assertIn("回执", self.c.log.call_args.args[1])
+        self.assertNotIn("upstream", self.c.verification)
+        self.assertFalse(self.c._expire_guest())
+
+    def test_old_callback_cannot_lock_new_session(self):
+        self.c._link_failed(6, "proxy lost")
+        self.c._stop_engine.assert_not_called()
+        self.assertTrue(self.c.online)
+        self.assertTrue(self.c.expire_if_due())
+        self.c._stop_engine.assert_called_once()
+
+    def test_real_failure_while_receipt_is_fresh(self):
+        self.c._fresh.return_value = True
+        self.c._link_failed(7, "proxy lost", "secondHop")
+        self.c._stop_engine.assert_called_once()
+        self.assertEqual(self.c.verification["upstream"]["failedStage"], "secondHop")
+        self.assertEqual(self.c.log.call_args.args[1], "proxy lost")
 
 
 class ScheduleTests(unittest.IsolatedAsyncioTestCase):
