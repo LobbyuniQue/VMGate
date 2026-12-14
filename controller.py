@@ -430,6 +430,9 @@ class Controller:
             except Exception:
                 self._link_failed(epoch, "链路监测异常，已锁网。")
 
+    def _heartbeat_lead(self):
+        return 0
+
     def _heartbeat(self):
         # A silent upstream outage may leave both the listener and the routes intact.
         # Only a successful, fresh check through the configured chain extends this lease.
@@ -437,7 +440,9 @@ class Controller:
             self.pulse_wake.clear()
             with self.mutex:
                 epoch = self.epoch
-                delay = max(0, self.pulse_due - self.clock()) if self.online and self.pulse_until else None
+                due = self.pulse_due
+                lead = self._heartbeat_lead() if self.online and self.pulse_until else 0
+                delay = max(0, due - lead - self.clock()) if self.online and self.pulse_until else None
             if self.done.is_set() or self.pulse_wake.wait(delay):
                 continue
             with self.mutex:
@@ -445,7 +450,10 @@ class Controller:
                     continue
                 token = self.engine.link_failure
             try:
-                self.engine.heartbeat(token)
+                if lead:
+                    self.engine.heartbeat(token, due=due)
+                else:
+                    self.engine.heartbeat(token)
             except Exception as exc:
                 stage = getattr(exc, "failed_stage", "exit")
                 code = exc.code if isinstance(exc, HeartbeatError) else "unverified"

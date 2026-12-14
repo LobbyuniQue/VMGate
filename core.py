@@ -347,6 +347,9 @@ class Session:
         self.exit_marker = None
         self.tasks = set()
         self.pending_dns: dict[str, _PendingDNS] = {}
+        self.dns_idle = None
+        self.dns_reused = 0
+        self.pulse_due = None
         self.probe_timings = None
         self.writers = set()
         self.server = None
@@ -376,6 +379,10 @@ class Session:
         for query in self.pending_dns.values():
             query.task.cancel()
         self.pending_dns.clear()
+        if self.dns_idle is not None:
+            for _, expiry in self.dns_idle.values():
+                expiry.cancel()
+            self.dns_idle.clear()
         self.traffic.clear()
         for task in tuple(self.tasks):
             task.cancel()
@@ -450,7 +457,8 @@ async def _tunnel(session, addr, port):
                     await _upgrade_tls(writer, second.address)
                 if second.scheme == "socks5":
                     try:
-                        await strict_upstream.socks5_connect(reader, writer, addr, port, second.auth)
+                        options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
+                        await strict_upstream.socks5_connect(reader, writer, addr, port, second.auth, **options)
                     except strict_upstream.FixedRelayAuthError as exc:
                         raise ProxyAuthDenied(str(exc)) from None
                     except strict_upstream.FixedRelayError as exc:
@@ -571,13 +579,53 @@ class InnerTLS:
         return await self.exact(int(lengths[0]))
 
 
+def _dns_clean(tls):
+    # Never assign an in-flight, closing or unconsumed HTTP stream to a new query.
+    return not (tls.buf or tls.tls.pending() or tls.incoming.pending or tls.reader.at_eof()
+                or tls.writer.is_closing() or getattr(tls.reader, "_buffer", None))
+
+
+def _dns_take(session):
+    pool = session.dns_idle
+    while pool:
+        writer, (tls, expiry) = pool.popitem()
+        expiry.cancel()
+        if expiry.when() > asyncio.get_running_loop().time() and _dns_clean(tls):
+            return tls
+        session.drop(writer)
+    return None
+
+
+def _dns_return(session, tls):
+    pool, writer = session.dns_idle, tls.writer
+    if session.closed or pool is None or len(pool) >= 4 or not _dns_clean(tls):
+        return False
+
+    def expire():
+        if pool.pop(writer, None) is not None:
+            session.drop(writer)
+
+    pool[writer] = tls, asyncio.get_running_loop().call_later(10, expire)
+    return True
+
+
 async def _dns(session, host, qtype):
     resolver = _public_ip(RESOLVER_IP, session.countries)
-    reader, writer = await _tunnel(session, resolver, 443)
+    persistent = session.dns_idle is not None
+    if persistent:
+        _check_chain(session)
+    tls = _dns_take(session)
+    if tls is None:
+        reader, writer = await _tunnel(session, resolver, 443)
+    else:
+        writer = tls.writer
+        session.dns_reused += 1
     try:
-        tls = InnerTLS(reader, writer, RESOLVER_NAME)
+        if tls is None:
+            tls = InnerTLS(reader, writer, RESOLVER_NAME)
+        connection = "keep-alive" if persistent else "close"
         req = (f"GET /dns-query?name={host}&type={qtype} HTTP/1.1\r\nHost: {RESOLVER_NAME}\r\n"
-               "Accept: application/dns-json\r\nConnection: close\r\n\r\n").encode("ascii")
+               f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
         await tls.request(req)
         status, headers = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
         if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
@@ -603,9 +651,16 @@ async def _dns(session, host, qtype):
                 if record["type"] != typ or (":" in ip) != (typ == 28):
                     raise Denied("加密 DNS 地址类型错误")
                 addresses.append(ip)
+        # Only authenticated, fully framed responses can return to this session.
+        # No DNS result is cached. A failed stream fails the query, with no fallback.
+        if (persistent and status.startswith(b"HTTP/1.1 ") and
+                all(v.lower() == b"keep-alive" for v in headers.get(b"connection", []))
+                and _dns_return(session, tls)):
+            writer = None
         return addresses
     finally:
-        session.drop(writer)
+        if writer is not None:
+            session.drop(writer)
 
 
 async def _query_both(session, target):
@@ -1189,7 +1244,7 @@ class Engine:
     def probe(self, config):
         return self._call(self._probe_only(config))
 
-    async def _heartbeat(self, token):
+    async def _heartbeat(self, token, due=None):
         live = self._session
         if not live or live.closed or live.guard_token is not token or token is None:
             raise Denied("网关会话已结束")
@@ -1201,7 +1256,17 @@ class Engine:
         try:
             _check_chain(session)
             if live.config.regional:
-                country = await asyncio.wait_for(_verify_exit(session), link_guard.HEARTBEAT_TIMEOUT)
+                timeout = link_guard.HEARTBEAT_TIMEOUT
+                if due is not None:
+                    # The G7 worker may negotiate SOCKS during the idle period.
+                    # A late worker never receives a new four-second budget.
+                    session.pulse_due = due
+                    timeout += due - monotonic_ns() / 1e9
+                    if timeout <= 0:
+                        raise TimeoutError
+                country = await asyncio.wait_for(_verify_exit(session), timeout)
+                if due is not None and monotonic_ns() / 1e9 >= due + link_guard.HEARTBEAT_TIMEOUT:
+                    raise TimeoutError
                 if not (live.exit_marker and session.exit_marker and country and live.exit_country):
                     raise HeartbeatError("unverified", stage)
                 if live.exit_marker != session.exit_marker or country != live.exit_country:
@@ -1228,8 +1293,8 @@ class Engine:
             session.cancel()
             self._probes.discard(session)
 
-    def heartbeat(self, token):
-        return self._call(self._heartbeat(token))
+    def heartbeat(self, token, *, due=None):
+        return self._call(self._heartbeat(token, due))
 
     def _lost_proxy(self, session, stage, reason=None):
         if self._session is not session or session.closed or not session.guard_token:

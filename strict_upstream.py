@@ -1,4 +1,6 @@
 """Negotiate SOCKS5 over the configured first hop."""
+import asyncio
+import time
 import base64
 import binascii
 import ipaddress
@@ -32,7 +34,7 @@ def _socks_credentials(user, password):
     return b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password
 
 
-async def socks5_connect(reader, writer, address, port, basic_auth):
+async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_at=None):
     """Open one IP-pinned web connection over the existing stream. Never opens a socket."""
     target = _public_address(address)
     if type(port) is not int or port not in (80, 443):
@@ -58,6 +60,10 @@ async def socks5_connect(reader, writer, address, port, basic_auth):
         await writer.drain()
         if await reader.readexactly(2) != b"\x01\x00":
             raise FixedRelayAuthError("固定 SOCKS5 第二跳的用户名或密码未通过验证。")
+    if connect_at is not None:
+        # Authenticate a new stream, but never send CONNECT ahead of the exit check.
+        while (remaining := connect_at - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
     writer.write(bytes((5, 1, 0, 1 if target.version == 4 else 4)) + target.packed + port.to_bytes(2, "big"))
     await writer.drain()
     version, reply, reserved, family = await reader.readexactly(4)

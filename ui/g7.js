@@ -32,7 +32,7 @@ function render(s) {
   put('link','●　控制台已连接');
   put('status',live?'网关在线':'网关已锁定');
   put('exit',live?s.status.exitCountry:'未出网');
-  put('active',live?s.status.active+' 个活动连接':'已断网');
+  put('active',live?'心跳通过 '+s.status.pulses+' 次'+(s.status.pulses?'（上次复核 '+s.status.pulseAfterDueMs+' ms，含准备共 '+s.status.pulseMs+' ms）':'')+'　·　DNS 连接复用 '+s.status.dnsReused+' 次　·　活动连接 '+s.status.active:'已断网');
   put('guard',live ? '本地链路每 '+h.linkIntervalMs+' ms 检查　·　出口每 '+h.heartbeat+' 秒复核　·　身份或链路失效即锁网' : '仅允许 DNS、HTTP 和 HTTPS　·　网关锁定后无法出网');
   for (const key of ['host','guest','upstream']) {
     put(key+'Badge',v[key].ok?'已通过':'待验证');

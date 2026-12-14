@@ -9,6 +9,7 @@ from controller import Controller, check
 from deploy import identity, kit
 from experimental import g7
 from experimental.web_gateway import WebEngine
+import link_guard
 import settings
 
 
@@ -61,6 +62,30 @@ class Deployment:
 
 
 class PairedWebEngine(WebEngine):
+    async def _bind(self, session):
+        # Only this paired guest's live resolver may reuse idle HTTPS streams.
+        session.dns_idle = {}
+        session.pulses = session.pulse_ms = session.pulse_after_due_ms = 0
+        return await super()._bind(session)
+
+    async def _heartbeat(self, token, due=None):
+        live = self._session
+        started = time.monotonic()
+        await super()._heartbeat(token, due)
+        if live is self._session and not live.closed:
+            live.pulses += 1
+            finished = time.monotonic()
+            live.pulse_ms = round(1000 * (finished - started))
+            live.pulse_after_due_ms = round(1000 * (finished - (due if due is not None else started)))
+            self._snapshot()
+
+    def _snapshot(self):
+        super()._snapshot()
+        if self._view["running"]:
+            s = self._session
+            self._view = dict(self._view, pulses=s.pulses, pulseMs=s.pulse_ms,
+                              pulseAfterDueMs=s.pulse_after_due_ms, dnsReused=s.dns_reused)
+
     def _check_listener(self, session):
         c = session.config
         if (not self.admission(c) or not c.regional or c.allowed_rule_ids
@@ -84,6 +109,12 @@ class G7Controller(Controller):
         super().__init__(directory, Deployment(pin["guid"]), PairedWebEngine, background)
         self.engine.admission = self._ready
         self._require_config()
+
+    def _heartbeat_lead(self):
+        if (self.config.get("secondHop") or {}).get("scheme") != "socks5":
+            return 0
+        # One new probe per cycle. Leave a short idle gap after the previous one.
+        return max(0, link_guard.HEARTBEAT - 0.25)
 
     def _require_config(self):
         cfg, t = self.config, self.target
