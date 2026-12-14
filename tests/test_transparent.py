@@ -27,6 +27,7 @@ from test_strict_core import with_ech
 LOCAL = "127.0.0.1"
 SITE = "assets.example.org"
 OK = b"HTTP/1.1 200 OK\r\n\r\n"
+TLS_OK = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n"
 GET = b"GET /lab?q=1 HTTP/1.1\r\nHost: assets.example.org\r\n\r\n"
 
 
@@ -73,7 +74,10 @@ class Handler(socketserver.BaseRequestHandler):
             if lab.ctx:
                 with lab.ctx.wrap_socket(s, server_side=True) as tls:
                     lab.requests.put(read_head(tls))
-                    tls.sendall(OK+b"secure")
+                    tls.sendall(TLS_OK+b"secure")
+                    # Send close_notify for Schannel clients before closing TCP.
+                    with contextlib.suppress(OSError):
+                        tls.unwrap().close()
             else:
                 data = receive(s, 5)
                 lab.requests.put(data + receive(s, int.from_bytes(data[3:], "big")))
@@ -217,7 +221,7 @@ class TransparentTests(unittest.TestCase):
         client.load_verify_locations(cafile=str(cert))
         with client.wrap_socket(self.client("tls"), server_hostname=SITE) as s:
             s.sendall(GET)
-            self.assertEqual(read_head(s), OK)
+            self.assertEqual(read_head(s), TLS_OK)
             self.assertEqual(receive(s, 6), b"secure")
 
     def test_regions(self):

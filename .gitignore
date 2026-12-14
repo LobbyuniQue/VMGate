@@ -69,6 +69,7 @@
 !/experimental/
 /experimental/*
 !/experimental/*.py
+!/experimental/guest-g7.ps1
 !/experimental/report.html
 !/experimental/run-lab.cmd
 !/docs/transparent-lab.md

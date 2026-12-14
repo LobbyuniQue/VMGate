@@ -256,14 +256,17 @@ class WebEngine(core.Engine):
     """A separate engine; no proxy auto-detection, fallback or mixed ports."""
     ports = (80, 443, 53)
 
+    def _check_listener(self, session):
+        if not ipaddress.ip_address(session.config.listen).is_loopback:
+            raise core.Denied("尚无对应的来宾保护回执，仅开放隔离实验")
+
     async def _verify(self, session):
         if (not session.config.regional or not callable(self.admit_gate)
                 or not callable(self.peer_gate) or not callable(self.link_failure)):
             raise core.Denied("实验入口需要地区保护、链路监控与来宾身份核验")
         # G6's receipt certifies only one explicit proxy port. A different
         # Windows firewall and identity contract is required for the VMnet pilot.
-        if not ipaddress.ip_address(session.config.listen).is_loopback:
-            raise core.Denied("尚无对应的来宾保护回执，仅开放隔离实验")
+        self._check_listener(session)
         return await super()._verify(session)
 
     def _snapshot(self):
