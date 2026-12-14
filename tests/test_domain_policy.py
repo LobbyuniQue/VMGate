@@ -1,5 +1,6 @@
 """Offline fixtures for the same destination policy used by the running relay."""
 
+import re
 import sys
 import tempfile
 import unittest
@@ -12,8 +13,10 @@ import domain_policy as policy
 
 class DomainPolicyTests(unittest.TestCase):
     def test_release(self):
-        self.assertEqual(policy.verify_policy()["ruleCount"], 6857)
-        self.assertTrue(policy.verify_policy()["ready"])
+        info = policy.verify_policy()
+        self.assertEqual(info["ruleCount"], 6857)
+        self.assertTrue(info["ready"])
+        self.assertRegex(info["version"], r"^v2fly-(\d{4})(0[1-9]|1[012])\d{8}(?:\+|$)")
 
     def test_known_cn_services_and_probe_hosts(self):
         for host in ("S1.HDSLB.COM.", "xiumi.us", "cstaticdun.126.net", "media-img.puui.qpic.cn",
@@ -44,9 +47,16 @@ class DomainPolicyTests(unittest.TestCase):
                 for check in (policy.verify_policy, lambda: policy.check_domain("example.com")):
                     with self.assertRaises(policy.DomainPolicyError):
                         check()
+                tampered = bytearray(original)
+                tampered[-1] ^= 0x01
+                path.write_bytes(bytes(tampered))
+                for check in (policy.verify_policy, lambda: policy.check_domain("example.com")):
+                    with self.assertRaises(policy.DomainPolicyError):
+                        check()
                 path.unlink()
-                with self.assertRaises(policy.DomainPolicyError):
-                    policy.check_domain("104.16.1.1")
+                for check in (policy.verify_policy, lambda: policy.check_domain("104.16.1.1")):
+                    with self.assertRaises(policy.DomainPolicyError):
+                        check()
 
     def test_invalid_name(self):
         for bad in ("", "a..com", "foo.com/", "name.example:443", "::1%4", None):

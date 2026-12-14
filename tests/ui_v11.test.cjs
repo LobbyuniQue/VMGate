@@ -89,10 +89,11 @@ async function mock(t) {
     if (action === 'start' || action === 'stop') state.status.running = state.status.online = action === 'start';
     return route.fulfill({json:{ok:true,state,savedRevision:action==='save-rules' ? state.revision : undefined}});
   });
-  async function open() {
+  async function open(fixedTime) {
     const page = await ctx.newPage();
     page.on('pageerror', err => errors.push(err.message));
     page.setDefaultTimeout(4000);
+    if (fixedTime) await page.clock.setFixedTime(new Date(fixedTime));
     // Trigger state polling manually to reproduce changes before or after a save.
     await page.addInitScript(() => {
       const interval = window.setInterval.bind(window);
@@ -1561,4 +1562,61 @@ test('v1.3-rc.1 heartbeat timeouts navigate to the probe and second-hop auth nav
   await p.click('#recent-events .repair-link');
   await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='hop-user');
   assert.deepEqual(requests,[]);
+});
+
+test('S1-03 v2fly expiry reminder matches UTC month boundaries, wording, readiness guards and keeps integrity brief unchanged', async t => {
+  const {open, state, traffic, requests} = await mock(t);
+  ruleFixture(state, traffic);
+  state.country = {ready: true, version: '2026-12', records: 711243};
+  state.ruleSources.domains = {ready: true, ok: true, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
+  const p = await open('2027-02-28T23:59:59Z');
+  await p.click('nav [href="#overview"]');
+  assert.ok(await p.isHidden('#database-age'));
+
+  await p.clock.setFixedTime(new Date('2027-03-01T00:00:00Z'));
+  state.country = {ready: true, version: '2027-02', records: 711243};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'));
+  assert.equal(await p.innerText('#database-age'), '地区域名库已超过两个自然月，部分收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。');
+  await p.click('nav [href="#domain-rules"]');
+  assert.equal(await p.innerText('#sources-brief'), '校验通过');
+
+  await p.click('nav [href="#overview"]');
+  state.country = {ready: true, version: '2026-12', records: 711243};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'));
+  assert.equal(await p.innerText('#database-age'), '地区库和地区域名库均已超过两个自然月，部分归属或收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。');
+  await p.click('nav [href="#domain-rules"]');
+  assert.equal(await p.innerText('#sources-brief'), '校验通过');
+
+  await p.click('nav [href="#overview"]');
+  state.ruleSources.domains = {ready: true, ok: true, version: 'v2fly-20270210040053+cn-hk-mo-1', ruleCount: 6857};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'));
+  assert.equal(await p.innerText('#database-age'), '地区库已超过两个自然月，部分归属可能有变化。请核对新版数据包，当前封锁规则继续生效。');
+
+  state.country = {ready: false, version: '2026-12', records: 0};
+  state.ruleSources.domains = {ready: true, ok: true, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'));
+  assert.equal(await p.innerText('#database-age'), '地区域名库已超过两个自然月，部分收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。');
+
+  state.country = {ready: true, version: '2027-02', records: 711243};
+  state.ruleSources.domains = {ready: false, ok: false, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isHidden('#database-age'));
+
+  for (const badVersion of ['测试资料', 'v2fly-20261301000000+cn', 'v2fly-20261210040053extra', null]) {
+    state.ruleSources.domains = {ready: true, ok: true, version: badVersion, ruleCount: 6857};
+    await p.evaluate(() => refresh());
+    assert.ok(await p.isHidden('#database-age'));
+  }
+
+  state.country = {ready: true, version: '2026-12', records: 711243};
+  state.ruleSources.domains = {ready: true, ok: true, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'));
+  await p.evaluate(() => disconnected());
+  assert.ok(await p.isHidden('#database-age'));
+  assert.deepEqual(requests, []);
 });

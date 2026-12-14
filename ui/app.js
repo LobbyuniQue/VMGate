@@ -1002,13 +1002,20 @@ function render() {
   $('region-toggle').setAttribute('aria-checked', String(Boolean(cfg.blockRegions)));
   $('region-toggle').hidden = !connected;
   const db = state?.country || {};
+  const domains = state?.ruleSources?.domains || {};
   $('database-status').textContent = !connected ? '地区策略待确认' : db.ready ? '地区库就绪' + (db.version ? ' · ' + db.version : '') : '地区库未就绪';
-  const version = /^(\d{4})-(0[1-9]|1[012])$/.exec(db.version || '');
+  const dbVersion = /^(\d{4})-(0[1-9]|1[012])$/.exec(typeof db.version === 'string' ? db.version : '');
+  const domainsVersion = /^v2fly-(\d{4})(0[1-9]|1[012])\d{8}(?:\+|$)/.exec(typeof domains.version === 'string' ? domains.version : '');
   const now = new Date();
-  const months = version ? (now.getUTCFullYear() - Number(version[1])) * 12 + now.getUTCMonth() + 1 - Number(version[2]) : 0;
+  const monthDelta = match => match ? (now.getUTCFullYear() - Number(match[1])) * 12 + now.getUTCMonth() + 1 - Number(match[2]) : 0;
+  const dbStale = Boolean(connected && db.ready === true && monthDelta(dbVersion) >= 3);
+  const domainsStale = Boolean(connected && domains.ready === true && monthDelta(domainsVersion) >= 3);
   const age = $('database-age');
-  age.hidden = !connected || !db.ready || months < 3;
-  age.textContent = age.hidden ? '' : '地区库已超过两个自然月，部分归属可能有变化。请核对新版数据包，当前封锁规则继续生效。';
+  age.hidden = !(dbStale || domainsStale);
+  age.textContent = dbStale && domainsStale
+    ? '地区库和地区域名库均已超过两个自然月，部分归属或收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。'
+    : dbStale ? '地区库已超过两个自然月，部分归属可能有变化。请核对新版数据包，当前封锁规则继续生效。'
+    : domainsStale ? '地区域名库已超过两个自然月，部分收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。' : '';
   const probe = statusOf('upstream');
   $('exit-check-summary').textContent = probe?.message && probe.message !== '尚未检查'
     ? probe.message : connected ? '尚无出口验证结果。' : '当前出口待确认。';
