@@ -134,7 +134,7 @@ const setupPanel = (() => {
       return valid(v) ? 'guide' : 'guest';
     }
     if (!state?.config?.upstream?.port) return 'upPort';
-    return faultTarget(v?.failedStage, v?.message, v?.heartbeatFailure) || (failed(v) ? 'firstHop' : 'upstream');
+    return faultTarget(v?.failedStage, v?.message, v?.failureCode ?? v?.heartbeatFailure) || (failed(v) ? 'firstHop' : 'upstream');
   }
   function fromMessage(message = '') {
     if (/地区库|地区数据库|地区域名库/.test(message)) return 'region';
@@ -172,7 +172,7 @@ const setupPanel = (() => {
     return button;
   }
   function logTarget(entry) {
-    return faultTarget(entry.stage || entry.failedStage, entry.message, entry.heartbeatFailure) || 'events';
+    return faultTarget(entry.stage || entry.failedStage, entry.message, entry.failureCode ?? entry.heartbeatFailure) || 'events';
   }
   function forExam(label, root) {
     if (label === '运行身份' || label === '运行身份复核') return 'identify';
@@ -237,9 +237,12 @@ const setupPanel = (() => {
       button.setAttribute('aria-label', item.name + '，' + text + '，' + button.title);
       document.querySelectorAll('.step-meter i')[index].className = row.dataset.phase;
     }
-    const hostReason = host?.checks?.find?.(item => item?.ok === false)?.id;
+    const hostIssue = host?.checks?.find?.(item => item?.ok === false);
+    const hostReason = hostIssue?.id;
     const hostHelp = {
-      ruleGateway:'网关程序、地址或端口与放行规则不匹配。确认后重新配置隔离。',
+      ruleGateway:hostIssue?.reason==='programMismatch'
+        ? '当前安装位置与防火墙规则不符。请断开虚拟网线，退出旧版后重新配置隔离。'
+        : '网关程序、地址或端口与放行规则不匹配。确认后重新配置隔离。',
       ruleTCP:'其他 TCP 入口未完成阻断，请重新配置隔离。',
       ruleUDP:'UDP 入口未完成阻断，请重新配置隔离。',
       listener:'此端口已被占用。请先退出旧网关，或更换监听端口。',

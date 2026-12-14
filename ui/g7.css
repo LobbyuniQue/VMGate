@@ -68,6 +68,9 @@ footer{padding:12px 0 40px;flex-wrap:wrap}
 #notice.bad,.bad{color:#a13427}#notice.bad{background:#ffe6df}
 #notice button{padding:3px 9px;margin:2px 0 2px 10px;background:#fff8f5;color:#912d20;border:1px solid #e7b1a5;font-size:14px}
 .hop:focus-within{border-color:#158169;box-shadow:0 0 0 2px #15816921}
+article:has([data-action=audit]:focus){border-color:#158169;box-shadow:0 0 0 2px #15816921}
+#checks{list-style:none;padding:0}
+#setupProxy.secondary{margin:0 8px 6px 0}
 @media(max-width:900px){.cards{grid-template-columns:1fr}p{min-height:auto}.path{display:grid;grid-template-columns:1fr 1fr}.path i{display:none}}
 @media(max-width:880px){.route-foot:has(.traffic:not([hidden])) #guard{display:grid;align-items:center;min-height:3.2em}}
 @media(max-width:710px){header div>span:first-of-type{display:none}}

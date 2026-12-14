@@ -26,6 +26,9 @@ class WindowsG7(unittest.TestCase):
         self.assertEqual(build.release_identity(HOST_RELEASES[:5]), ("v1.3.1", "1.3.1.3"))
         self.assertEqual(kit.GUEST_RELEASES[:6], build.G6_HISTORY)
         self.assertNotIn("v1.3-rc.3", kit.GUEST_RELEASES)
+        self.assertEqual(HOST_RELEASES[5], "v1.4.0")
+        self.assertNotIn("v1.4.0", kit.GUEST_RELEASES)
+        self.assertEqual(build.release_identity(HOST_RELEASES[:6]), ("v1.4.0", "1.4.0.0"))
         build.check_release(ROOT, build.VERSION)
 
     def test_explicit_windows_inputs_do_not_extend_the_shared_runtime_or_linux(self):
@@ -36,12 +39,12 @@ class WindowsG7(unittest.TestCase):
                         "ui/g7-setup.html", "ui/g7-setup.js"})
         self.assertEqual(build.G7_WINDOWS, {
             "VMGate-G7.cmd": "experimental/VMGate-G7.cmd",
-            "docs/transparent-lab.md": "docs/transparent-lab.md",
             **{"app/" + name: name for name in sources}})
         self.assertEqual(build.G7_HELPER, "app/experimental/G7Switch.exe")
         for name in (*build.G7_WINDOWS.values(), build.G7_SOURCE):
             self.assertTrue(build.g7_source(ROOT, name), name)
         shared = set(build.APP_FILES + build.DOCS)
+        self.assertIn("docs/transparent-lab.md", build.DOCS)  # README links work offline on both platforms.
         self.assertFalse(shared.intersection(build.G7_WINDOWS.values()))
         self.assertFalse(any(name.startswith(("experimental/", "ui/g7", "runtime/"))
                              for name in shared))
@@ -80,10 +83,11 @@ class WindowsG7(unittest.TestCase):
                 z.writestr("python314._pth", b".")
             base = out / verify.PORTABLE
             index = "app/" + build.INDEX
-            files = {index: b"fixture", "VMGate.exe": b"MZ",
+            files = {index: b"fixture", "VMGate.exe": IMAGE,
                      "runtime/python314._pth": b"python314.zip\r\n.\r\n../app\r\n",
                      build.G7_HELPER: IMAGE}
             stamp = build.helper_stamp((ROOT / build.G7_SOURCE).read_bytes(), IMAGE)
+            selector = build.launcher_stamp(ROOT, IMAGE)
             linux = {"VMGate/" + index: files[index], "VMGate/start-linux.py":
                      (ROOT / "packaging/start-linux.py").read_bytes().replace(b"\r\n", b"\n")}
 
@@ -95,6 +99,7 @@ class WindowsG7(unittest.TestCase):
                         path.write_bytes(data)
                         z.writestr(verify.PORTABLE + "/" + name, data)
                     z.getinfo(verify.PORTABLE + "/" + build.G7_HELPER).comment = stamp
+                    z.getinfo(verify.PORTABLE + "/VMGate.exe").comment = selector
                 with tarfile.open(out / verify.LINUX, "w:gz") as archive:
                     for name, data in linux.items():
                         info = tarfile.TarInfo(name)
@@ -113,6 +118,11 @@ class WindowsG7(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "helper or source digest"):
                     verify.verify(out, runtime)
                 files[build.G7_HELPER] = IMAGE
+                files["VMGate.exe"] += b"wrong version"
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "launcher or source digest"):
+                    verify.verify(out, runtime)
+                files["VMGate.exe"] = IMAGE
                 linux["VMGate/" + build.G7_HELPER] = IMAGE
                 write_fixture()
                 with self.assertRaisesRegex(ValueError, "release files"):

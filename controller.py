@@ -43,10 +43,13 @@ def _probe_details(exc):
     timings = getattr(exc, "timings_ms", {})
     if stage not in PROBE_STAGES or not isinstance(timings, dict):
         return {}
-    return dict(failedStage=stage, timingsMs={
+    details = dict(failedStage=stage, timingsMs={
         key: timings[key] for key in (*PROBE_STAGES, "total")
         if type(timings.get(key)) is int and timings[key] >= 0
     })
+    if stage in ("firstHop", "secondHop") and getattr(exc, "failure_code", None) == "auth":
+        details["failureCode"] = "auth"
+    return details
 
 
 class RevisionConflict(ValueError):
@@ -661,7 +664,7 @@ class Controller:
                                  identity=self._vm_info(), metrics=self.metrics.snapshot(),
                                  checkup=self._check_state(), guestTest=self.guest_test,
                                  diagnosticHold=self._hold_path.exists(), receiptReview=self._receipt_review_path.exists(),
-                                 revision=self.revision, health=self._health(),
+                                 revision=self.revision, startRevision=self._start_revision(), health=self._health(),
                                  status={**eng, "online":online, "busy":self.operation.locked(),
                                          "reviewingLink":self.reviewing_link},
                                  verification=self.verification, country=self.country, events=list(self.events),
@@ -864,6 +867,8 @@ class Controller:
                                       stage, heartbeatFailure="auth")
                 elif reason == "mode":
                     self._link_failed(epoch, "来宾切换助手未确认或已失联，已锁网。请检查 G7Switch。", "guest")
+                elif reason == "ingress":
+                    self._link_failed(epoch, "G7 本地监听中断，已锁网。请重新检查宿主隔离和监听端口。", "ingress")
                 else:
                     self._link_failed(epoch, "上游代理连接中断，已锁网。请确认代理服务及地址。", stage)
             self.engine.link_failure = on_proxy_loss
@@ -1069,7 +1074,9 @@ class Controller:
             return dict(message=message, savedRevision=self.revision)
 
     def _start_revision(self):
-        return self.revision
+        # A Stop can arrive before an older Start. Invalidate only the start
+        # token so an emergency lock never invalidates an unsaved draft.
+        return f"{self.revision}.{self.epoch}"
 
     def perform(self, action, payload, *, review=None):
         if action == "stop":

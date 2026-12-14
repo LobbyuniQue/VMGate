@@ -65,7 +65,7 @@ class ExpiryIntegration(unittest.TestCase):
                               upstream_port=proxy.server_address[1])
                 with patch.object(core.Config, "read", return_value=cfg), \
                         patch.object(core, "_probe", AsyncMock(return_value={"ok":True})):
-                    c.perform("start", {"revision":c.revision})
+                    c.perform("start", {"revision":c._start_revision()})
                 started = time.monotonic()
                 with c.operation, socket.create_connection(address, 3) as client:
                     guard.start()
@@ -103,7 +103,7 @@ class GuardTests(unittest.TestCase):
         self.now = 100.
         self.c = Controller(tmp.name, FakeDeploy(), FakeEngine, False, clock=lambda:self.now)
         self.receipt = enroll(self.c)
-        self.c.perform("start", {"revision":self.c.revision})
+        self.c.perform("start", {"revision":self.c._start_revision()})
         self.addCleanup(self.c.close)
 
     def test_either_deadline_suffices_even_with_operation_lock(self):
@@ -119,7 +119,7 @@ class GuardTests(unittest.TestCase):
                 self.assertFalse(c.state()["verification"][expired]["ok"])
                 self.assertEqual(c.state()["health"][expired]["remaining"], 0)
                 self.assertFalse(c.expire_if_due())
-            c.perform("start", {"revision":c.revision})
+            c.perform("start", {"revision":c._start_revision()})
             self.assertTrue(c.engine.admit_gate())
 
     def test_delayed_audit_does_not_renew_expired_deadline(self):
@@ -204,7 +204,7 @@ class GuardTests(unittest.TestCase):
         c.perform("save", dict(c.state()["config"], revision=c.revision, allowedRuleIds=["claude.ai"]))
         draft = dict(c.state()["config"], revision=c.revision)
         c.perform("save", dict(draft, allowedRuleIds=[]))
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         disk = c.config_path.read_bytes()
         draft["upstream"]["port"] = 8889
         for action in ("save", "region"):

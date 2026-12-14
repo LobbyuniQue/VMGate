@@ -19,30 +19,58 @@ function locked(failedStage,heartbeatFailure) {
   };
 }
 
-test('G7 reports the failed step and opens only the matching controls',async t=>{
-  const browser=await chromium.launch({headless:true,channel:process.platform==='win32'?'msedge':undefined});
-  t.after(()=>browser.close());
-  const page=await browser.newPage();
+// Manual checks report failureCode, while the watchdog uses heartbeatFailure.
+function manualFailure(stage) {
+  const s=locked(stage);
+  s.verification.upstream.failureCode='auth';
+  s.lastLock={...s.lastLock,failureCode:'auth',message:'上游出口检查失败，已锁定。'+s.lastLock.message};
+  return s;
+}
+
+let browser;
+test.before(async()=>{
+  browser=await chromium.launch({headless:true,channel:process.platform==='win32'?'msedge':undefined});
+});
+test.after(async()=>browser?.close());
+
+async function panel(t,read,post,setup=false){
+  const page=await browser.newPage({serviceWorkers:'block'});
+  t.after(()=>page.close());
   page.setDefaultTimeout(6000);
-  let state=locked('secondHop','timeout');
-  const errors=[],posts=[];
+  const errors=[];
+  t.after(()=>assert.deepEqual(errors,[]));
   page.on('pageerror',e=>errors.push(e.message));
-  await page.route('**/*',route=>{
+  await page.route('**/*',async route=>{
     const r=route.request(),u=new URL(r.url());
     if(u.origin!=='http://vmgate.test')return route.abort();
-    const file=new Map([['/','g7.html'],['/g7.js','g7.js'],['/g7.css','g7.css']]).get(u.pathname);
+    const name=setup && setup()?'g7-setup':'g7';
+    const file=new Map([['/',name+'.html'],['/'+name+'.js',name+'.js'],['/g7.css','g7.css']]).get(u.pathname);
     if(file)return route.fulfill({path:path.join(__dirname,'..','ui',file)});
-    if(u.pathname==='/api/state')return route.fulfill({json:state});
+    if(u.pathname==='/api/state'){
+      const state=await read();
+      return state ? route.fulfill({json:state}) : route.abort();
+    }
     if(r.method()==='POST'){
-      posts.push([u.pathname,r.postDataJSON().revision]);
-      state=locked('firstHop','auth');
-      return route.fulfill({status:400,json:{ok:false,message:state.verification.upstream.message,state}});
+      assert.equal(r.headers()['x-vmgate-token'],'test');
+      const response=await post(u.pathname,r.postDataJSON());
+      return response ? route.fulfill(response) : route.abort();
     }
     return route.fulfill({status:404});
   });
+  await page.goto('http://vmgate.test/');
+  return page;
+}
+
+test('G7 reports the failed step and opens only the matching controls',async t=>{
+  let state=locked('secondHop','timeout');
+  const posts=[];
+  const page=await panel(t,()=>state,(action,body)=>{
+    posts.push([action,body.revision]);
+    state=manualFailure(action==='/api/start'?'firstHop':'secondHop');
+    return {status:400,json:{ok:false,message:state.verification.upstream.message,state}};
+  });
   const jump=page.locator('#notice button');
   const focus=()=>page.evaluate(()=>document.activeElement.id);
-  await page.goto('http://vmgate.test/');
   await jump.waitFor();
   assert.match(await page.innerText('#notice'),/第二跳 · 18\.01 秒/);
   for(const width of [1280,375]){
@@ -63,11 +91,40 @@ test('G7 reports the failed step and opens only the matching controls',async t=>
   assert.equal(await focus(),'first-auth');
   await page.keyboard.press('Escape');
   assert.deepEqual(posts,[['/api/start','current']]);
+  await page.click('[data-action=probe]');
+  await page.waitForFunction(()=>document.querySelector('#notice')?.textContent.includes('第二跳'));
+  await jump.click();
+  assert.equal(await focus(),'second-auth');
+  assert.equal(await page.inputValue('#second-auth'),'keep');
+  await page.keyboard.press('Escape');
+  state=locked('secondHop','auth');
+  await page.reload();
+  await jump.click();
+  assert.equal(await focus(),'second-auth');
+  await page.keyboard.press('Escape');
   state=locked('guest');
   await page.reload();
   await jump.click();
   assert(await page.locator('#helperPanel').isVisible());
   assert(!await page.locator('#proxyPanel').isVisible());
+  await page.keyboard.press('Escape');
+  state=locked('firstHop');
+  state.verification.host={ok:false,checks:[{ok:false,label:'专用入口',reason:'programMismatch'}]};
+  await page.evaluate(()=>refresh());
+  assert.match(await page.innerText('#hostHint'),/安装位置.*断开虚拟网线.*配置并检查/);
+  state=locked('ingress');
+  state.verification.host.checks=[{ok:true,label:'专用接口'}];
+  await page.evaluate(()=>refresh());
+  assert.equal(await page.innerText('#hostBadge'),'上次通过');
+  assert.match(await page.innerText('#hostHint'),/53、80、443/);
+  for(const link of [jump,page.locator('#setupProxy')]){
+    await link.click();
+    assert(await page.locator('#checks').isVisible());
+    assert(await page.locator('[data-action=audit]').evaluate(b=>document.activeElement===b));
+    assert(!await page.locator('dialog[open]').count());
+    await page.locator('details').first().locator('summary').click();
+  }
+  assert.deepEqual(posts,[['/api/start','current'],['/api/probe','config']]);
   state=locked('unknown');
   await page.reload();
   await page.locator('#quickStart').waitFor();
@@ -101,6 +158,144 @@ test('G7 reports the failed step and opens only the matching controls',async t=>
   await page.reload();
   await page.locator('#quickStart').waitFor();
   assert(await page.locator('#notice').isHidden());
-  assert.deepEqual(posts,[['/api/start','current']]);
-  assert.deepEqual(errors,[]);
+  assert.deepEqual(posts,[['/api/start','current'],['/api/probe','config']]);
+});
+
+test('G7 uses current checks to replace stale lock notices and receipt links',async t=>{
+  let state=manualFailure('secondHop');
+  state.verification.upstream={ok:true,message:'上游已重新通过'};
+  const page=await panel(t,()=>state,()=>assert.fail('read-only check'));
+  const poll=()=>page.evaluate(()=>refresh());
+  await page.locator('#quickStart').waitFor();
+  assert(await page.isHidden('#notice'),'a successful recheck supersedes lastLock');
+  state=manualFailure('secondHop');
+  await poll();
+  assert.match(await page.innerText('#notice'),/第二跳/);
+  state=locked('firstHop','auth');
+  await poll();
+  assert.match(await page.innerText('#notice'),/第一跳/);
+  await page.click('#notice button');
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'first-auth');
+  await page.keyboard.press('Escape');
+  state.verification.upstream={ok:false,message:'尚未检查'};
+  await poll();
+  assert(await page.isHidden('#notice'));
+  state.events=[{...state.lastLock,time:'2026-12-15T01:02:03'}];
+  state.lastLock=null;
+  await page.reload();
+  await page.locator('#quickStart').waitFor();
+  assert(await page.isHidden('#notice'),'no fallback to historical events for explicit null');
+  // Admission may close before the expiry worker publishes its lock reason.
+  state.status.running=true;
+  state.verification.guest.ok=false;
+  await poll();
+  assert(await page.isHidden('#quickStart'));
+  state.status.running=false;
+  state.lastLock={level:'warning',message:'回执已到期。',action:'lock',lockReason:'receiptExpired'};
+  await poll();
+  assert(await page.isEnabled('#showReceiptSteps'));
+  state.status.busy=true;
+  await poll();
+  assert(await page.isDisabled('#showReceiptSteps'));
+  state.status.busy=false;
+  state.verification.guest.ok=true;
+  await poll();
+  assert(await page.isHidden('#notice'));
+  state=locked('firstHop','auth');
+  await poll();
+  const restored=state;
+  state=null;
+  await poll();
+  assert(await page.isHidden('#setupProxy'));
+  assert.equal(await page.locator('#notice button').count(),0);
+  assert(await page.isEnabled('#stop'));
+  state=restored;
+  await poll();
+  assert(await page.isEnabled('#notice button'));
+});
+
+for(const lost of [false,true])test('G7 stop releases the editor before a '+(lost?'lost':'late')+' save response',async t=>{
+  const state=locked();
+  state.lastLock=null;
+  const posts=[];
+  let endSave,endStop;
+  const saving=new Promise(resolve=>{endSave=resolve;});
+  const stopping=new Promise(resolve=>{endStop=resolve;});
+  const page=await panel(t,()=>state,async action=>{
+    posts.push(action);
+    await (action==='/api/save'?saving:stopping);
+    if(action==='/api/save' && lost)return null;
+    return {json:{ok:true,message:action==='/api/save'?'旧保存响应':'已断网',state}};
+  });
+  await page.click('#hops');
+  await page.fill('#first-port','8080');
+  const saveRequest=page.waitForRequest('**/api/save');
+  await page.click('#saveOnly');
+  await saveRequest;
+  await page.locator('#proxyLock').waitFor();
+  const stopRequest=page.waitForRequest('**/api/stop');
+  await page.locator('#proxyLock').evaluate(b=>{b.click();b.click();});
+  await stopRequest;
+  endStop();
+  await page.waitForFunction(()=>document.querySelector('#notice').textContent==='已断网');
+  await page.locator('#proxyLock').waitFor({state:'hidden'});
+  assert.deepEqual(posts,['/api/save','/api/stop']);
+  assert(await page.locator('.close-proxy').first().isEnabled());
+  assert.equal(await page.inputValue('#first-port'),'8080');
+  const response=lost ? page.waitForEvent('requestfailed',r=>r.url().endsWith('/api/save')) :
+    page.waitForResponse('**/api/save').then(r=>r.finished());
+  endSave();
+  await response;
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())));
+  assert(await page.isVisible('#proxyPanel'));
+  assert(await page.isHidden('#proxyAlert'));
+  assert.doesNotMatch(await page.innerText('#notice'),/旧保存响应/);
+});
+
+test('G7 checks the current session when a background tab becomes visible',async t=>{
+  const state=locked('firstHop','auth');
+  let waiting;
+  const page=await panel(t,async()=>{await waiting;return state;},()=>assert.fail('no stale POST'));
+  await page.locator('#quickStart').waitFor();
+  let release;
+  waiting=new Promise(resolve=>{release=resolve;});
+  await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  assert(await page.isHidden('#quickStart'));
+  assert(await page.isDisabled('[data-action=start]'));
+  assert(await page.isDisabled('#setupProxy'));
+  assert(await page.isDisabled('#notice button'));
+  assert(await page.isDisabled('#modeProxy'));
+  assert(await page.isEnabled('#stop'));
+  state.startRevision='fresh';
+  state.lastLock=null;
+  state.verification.upstream={ok:true,message:'已通过'};
+  state.status.busy=true;
+  release();
+  await page.locator('#notice').waitFor({state:'hidden'});
+  assert(await page.isDisabled('[data-action=start]'));
+  state.status.busy=false;
+  await page.locator('#quickStart').waitFor();
+  assert(await page.isEnabled('[data-action=start]'));
+});
+
+test('G7 pairing wizard resyncs without dropping edits or quitting the paired controller',async t=>{
+  let state={mode:'g7-setup',token:'test',revision:'setup',busy:false,
+    detected:{name:'Guest',gateway:'192.168.99.1',prefix:24,suggestedIp:'192.168.99.2'}};
+  let waiting;
+  const page=await panel(t,async()=>{await waiting;return state;},()=>assert.fail('unexpected action'),
+    ()=>state.mode==='g7-setup');
+  await page.fill('#guestIp','192.168.99.10');
+  const resume=()=>page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+  await resume();
+  await page.waitForFunction(()=>!document.querySelector('#confirmGuest').disabled);
+  assert.equal(await page.inputValue('#guestIp'),'192.168.99.10');
+  let release;
+  waiting=new Promise(resolve=>{release=resolve;});
+  await resume();
+  assert(await page.isDisabled('#confirmGuest'));
+  assert(await page.isDisabled('#quit'));
+  state=locked('firstHop','timeout');
+  release();
+  await page.locator('#quickStart').waitFor();
+  assert.equal(await page.locator('#quit').count(),0);
 });

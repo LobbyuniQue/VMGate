@@ -22,7 +22,7 @@ class RulesOnly(unittest.TestCase):
         c.perform("kit", {})
         receipt = {k:c.deploy.spec[k] for k in ("pairingId","listenIp","listenPort","guestIp")}
         c.perform("guest", {"receipt":dict(receipt, schema=1, platform="Windows", installed=True)})
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         self.body = dict(revision=c.revision, allowedRuleIds=["claude.ai"],
                          customRules=[dict(domain="Docs.Example.org", enabled=True)])
 

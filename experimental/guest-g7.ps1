@@ -1,4 +1,4 @@
-# G7 Windows lab extension. Compiled with the pinned recovery functions by g7.py.
+# G7 Windows extension. Compiled with the pinned recovery functions by g7.py.
 if($cfg.mode -cne 'web-dns-v1' -or $cfg.mac -cnotmatch '\A[a-f0-9]{12}\z' -or $cfg.port -ne 443 -or $cfg.pairingId -cnotmatch '\A[a-f0-9]{48}\z'){throw 'Invalid G7 web manifest.'}
 function TargetAdapter {
  $pc=VmOnly
@@ -9,16 +9,21 @@ function TargetAdapter {
  $nics[0]
 }
 $null=TargetAdapter
+function Confirm-G7State($s){
+ if($s.mode -cne $cfg.mode -or $s.mac -cne $cfg.mac -or (Get-GuestDigest $policy) -cne $s.recoveryDigest){
+  throw 'G7 identity or the original firewall recovery file changed. Keep the virtual cable disconnected.'
+ }
+}
 # INSTALL-ONLY
 $dnsRule='VMGate-Guest-WebDNS'
 $tcpOpen=@('53','80','443')
 $tcpDeny=@('1-52','54-79','81-442','444-65535')
 $udpDeny=@('1-52','54-65535')
 
-function Confirm-G7State($s){
- if($s.mode -cne $cfg.mode -or $s.mac -cne $cfg.mac -or (Get-GuestDigest $policy) -cne $s.recoveryDigest){
-  throw 'G7 identity or the original firewall recovery file changed.'
- }
+function Set-G7Recovery($record,$digest){
+ $record|Add-Member -Force -NotePropertyName mode -NotePropertyValue $cfg.mode
+ $record|Add-Member -Force -NotePropertyName mac -NotePropertyValue $cfg.mac
+ $record|Add-Member -Force -NotePropertyName recoveryDigest -NotePropertyValue $digest
 }
 function Install-Offline {
  $pc=VmOnly
@@ -31,7 +36,12 @@ function Install-Offline {
  $null=AdapterFor $s
  if($s.guid -ne [string]$a.InterfaceGuid -or $s.gateway -ne $cfg.gateway -or ($v -and $s.prefix -ne $cfg.prefix)){throw 'Use the original isolated adapter, host and subnet.'}
  if($s.stage -notin 'installed','held','snapshot','applying'){throw 'Review the original installation before continuing.'}
- if($v -eq 7 -and $s.mode){Confirm-G7State $s}
+ if($v -eq 7){
+  # A pre-release first install could stop between Snapshot and conversion.
+  $legacyPartial=$s.stage -in 'snapshot','applying' -and
+   !@($s.PSObject.Properties.Name|Where-Object {$_ -in 'mode','mac','recoveryDigest'}).Count
+  if(!$legacyPartial){Confirm-G7State $s}
+ }
  $digest=Get-GuestDigest $policy
  $before=Get-GuestDigest $stateFile
  RemoveReceipt
@@ -42,9 +52,7 @@ function Install-Offline {
  $new=Convert-GuestRecord $s
  $new.guest=$cfg.guest
  $new.port=[int]$cfg.port
- $new|Add-Member -Force -NotePropertyName mode -NotePropertyValue $cfg.mode
- $new|Add-Member -Force -NotePropertyName mac -NotePropertyValue $cfg.mac
- $new|Add-Member -Force -NotePropertyName recoveryDigest -NotePropertyValue $digest
+ Set-G7Recovery $new $digest
  Write-GuestRecord $new $before
  $s=LoadState $pc
  Confirm-G7State $s
@@ -146,7 +154,7 @@ if($Action -ne 'Panel'){
  exit 0
 }
 $form=New-Object Windows.Forms.Form
-$form.Text='VMGate | G7 Web Lab'
+$form.Text='VMGate | G7 Web Gateway'
 $form.ClientSize=New-Object Drawing.Size(660,295)
 $form.Font=[Drawing.Font]::new('Segoe UI',10)
 $form.StartPosition='CenterScreen'
@@ -154,11 +162,11 @@ $form.MaximizeBox=$false
 $form.FormBorderStyle='FixedDialog'
 $label=New-Object Windows.Forms.Label
 $label.SetBounds(20,16,620,117)
-$label.Text="G7   /   Transparent web experiment   /   Windows guest"+[Environment]::NewLine+"Guest $($cfg.guest)    DNS and web $($cfg.gateway)"+[Environment]::NewLine+"1. Disconnect the virtual cable. Lock offline to install or upgrade."+[Environment]::NewLine+"2. Reconnect only the verified host-only network, then finish setup."
+$label.Text="G7   /   Transparent web and system proxy   /   Windows guest"+[Environment]::NewLine+"Guest $($cfg.guest)    DNS and web $($cfg.gateway)"+[Environment]::NewLine+"1. Disconnect the virtual cable. Lock offline to install or upgrade."+[Environment]::NewLine+"2. Reconnect only the verified host-only network, then finish setup."
 $form.Controls.Add($label)
 $result=New-Object Windows.Forms.Label
 $result.SetBounds(20,204,620,78)
-$result.Text='Keep the matching G7 removal package. Never use this lab for daily traffic.'
+$result.Text='Keep the matching G7 removal package. Use Check / export to renew your 15-minute receipt.'
 $form.Controls.Add($result)
 $i=0
 foreach($item in 'Offline','Finish','Check','Seal'){
@@ -168,7 +176,7 @@ foreach($item in 'Offline','Finish','Check','Seal'){
  $b.Tag=$item
  $b.Add_Click({
   $step=$this.Tag
-  if($step -in 'Offline','Finish' -and !(Agree 'Apply the G7 firewall and network protection to this test guest?')){return}
+  if($step -in 'Offline','Finish' -and !(Agree 'Apply the G7 firewall and network protection to this guest?')){return}
   try{$form.Enabled=$false;$result.Text=(Invoke-G7 $step|Out-String)}
   catch{Tell $_.Exception.Message 'G7 stopped'}
   finally{$form.Enabled=$true}

@@ -84,6 +84,26 @@ class HostHardenTest(unittest.TestCase):
         self.assertTrue(audit["checks"]["ruleDNS"]["detail"].endswith("/ 53"))
         self.assertEqual(undo["ruleCount"], 0)
 
+    def test_moved_runtime_requires_explicit_guarded_repair(self):
+        for fault in ("moved", "web-moved"):
+            with self.subTest(fault=fault):
+                original, audit, repair, verify = self.run_fixture(fault, "Harden", "Audit", "Harden", "Audit")
+                self.assertTrue(original["result"]["ok"])
+                self.assertFalse(audit["result"]["ok"])
+                self.assertEqual(audit["writes"], [])
+                failures = {k: v.get("reason") for k, v in audit["checks"].items() if not v["ok"]}
+                expected = {"ruleGateway": "programMismatch"}
+                if fault == "web-moved":
+                    expected["ruleDNS"] = "programMismatch"
+                self.assertEqual(failures, expected)
+                self.assertNotIn("gateway.exe", json.dumps(audit["result"]))
+                self.assertTrue(repair["result"]["ok"], repair)
+                self.assertRegex(repair["writes"][0], r"^add:.*Guard$")
+                self.assertRegex(repair["writes"][-1], r"^remove:.*Guard$")
+                self.assertFalse(any(w.endswith(("TCP", "UDP")) for w in repair["writes"]))
+                self.assertTrue(verify["result"]["ok"])
+                self.assertEqual(verify["writes"], [])
+
     def test_g7_audit_requires_complete_verified_rules_and_fresh_guard(self):
         for fault in ("missing", "duplicate", "read-failed", "changed-port", "guard"):
             with self.subTest(fault=fault):
@@ -342,6 +362,11 @@ function MockRemove-NetFirewallRule {
 $scriptBlock=[scriptblock]::Create($env:VMGATE_TEST_SOURCE)
 foreach($mode in $env:VMGATE_TEST_MODES.Split(',')){
  $mock.writes=@();$mock.reads=@();$mock.beforeRelease=@()
+ if($mode -eq 'Audit' -and $env:VMGATE_TEST_FAULT -in 'moved','web-moved'){
+  $next=$env:VMGATE_LOCAL_REQUEST | ConvertFrom-Json
+  $next.program='C:\Updated\gateway.exe'
+  $env:VMGATE_LOCAL_REQUEST=$next | ConvertTo-Json -Compress
+ }
  $mock.inUndo=$mode -eq 'Undo'
  if($mock.inUndo){
   switch($mock.fault){

@@ -73,7 +73,8 @@ async function mock(t) {
     if (action==='removal-kit') return route.fulfill({contentType:'application/zip',body:'test only'});
     const writes = ['save','save-rules','region','clear-rule-history'];
     if ([...writes,'start','harden','undo-host','bind','identify','create-profile','select-profile',
-         'checkup','check-kit','guest-test'].includes(action) && body.revision !== state.revision) {
+         'checkup','check-kit','guest-test'].includes(action) &&
+         body.revision !== (action === 'start' ? state.startRevision ?? state.revision : state.revision)) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
     }
     if (action === 'clear-rule-history') {
@@ -337,12 +338,13 @@ test('host changes pin the original confirmation even when polling selects a new
 
 test('start uses the displayed configuration, stop and quit remain unversioned', async t => {
   const {open, state, requests} = await mock(t);
+  state.startRevision = 'rev-1.0';
   const page = await open();
   await page.click('nav a[href="#overview"]');
-  state.revision = 'other-tab';
+  state.startRevision = 'rev-1.1';  // Stop in another tab leaves the configuration untouched.
   await page.click('#power');
   await idle(page);
-  assert.deepEqual(requests.at(-1), {action:'start', revision:'rev-1'});
+  assert.deepEqual(requests.at(-1), {action:'start', revision:'rev-1.0'});
   assert.match(await page.innerText('#notice'), /未执行/);
   assert.equal(state.status.online, false);
   await page.click('#power');
@@ -1319,11 +1321,14 @@ test('v1.3.1 notice maps an MSI path change to isolation and a port conflict exp
   await p.click('#quick-audit');await p.waitForSelector('#notice.failure .repair-link');
   await idle(p);
   assert.match(await p.innerText('#quick-host-hint'),/程序.*端口/);
+  state.verification.host.checks[0].reason='programMismatch';
+  await p.evaluate(()=>refresh());
+  assert.match(await p.innerText('#quick-host-hint'),/安装位置.*断开虚拟网线/);
   await p.click('#notice.failure .repair-link');
   await p.waitForFunction(()=>location.hash==='#deploy' && document.activeElement.id==='harden');
   assert.ok(!await p.isVisible('dialog[open]'));
   assert.equal(count,1);
-  state.verification.host.checks[0].id='listener';
+  state.verification.host.checks[0]={id:'listener',ok:false};
   await p.evaluate(()=>refresh());
   await p.click('nav [href="#overview"]');await p.click('#quick-host-hint');
   await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='listen-port');
@@ -1586,6 +1591,15 @@ test('v1.3-rc.1 heartbeat timeouts navigate to the probe and second-hop auth nav
   await p.click('nav [href="#overview"]');
   await p.click('#recent-events .repair-link');
   await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='hop-user');
+  state.verification.upstream={ok:false,failureCode:'auth',failedStage:'firstHop',message:'第一跳代理认证未通过。'};
+  state.events=[{...state.verification.upstream,action:'lock',level:'error',time:'2026-12-12T09:12:12+08:00'}];
+  await p.evaluate(()=>refresh());
+  await p.click('nav [href="#overview"]');
+  await p.click('#quick-upstream-hint');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='up-user');
+  await p.click('nav [href="#overview"]');
+  await p.click('#recent-events .repair-link');
+  await p.waitForFunction(()=>location.hash==='#route' && document.activeElement.id==='up-user');
   assert.deepEqual(requests,[]);
 });
 

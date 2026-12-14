@@ -284,7 +284,7 @@ function HostResult($obj){
  }
  Result $obj
 }
-function RuleOK($def,$store){
+function RuleOK($def,$store,$explain=$null){
  $rules=@(ReadRule $def.tag $store)
  $r=$rules[0]
  if((RuleOwner $def.tag $rules) -ne 'managed' -or $r.Enabled -ne 'True' -or $r.Direction -ne 'Inbound' -or $r.Action -ne $def.action -or $r.Profile -ne 'Any'){return $false}
@@ -294,17 +294,19 @@ function RuleOK($def,$store){
  $app=$r|Get-NetFirewallApplicationFilter
  $svc=$r|Get-NetFirewallServiceFilter
  $exe=if($def.action -eq 'Allow'){$c.program}else{'Any'}
+ $programMatches=[Environment]::ExpandEnvironmentVariables([string]$app.Program) -eq $exe
+ if(!$programMatches -and $def.action -eq 'Allow' -and $null -ne $explain){$explain.programMismatch=$true}
  $protocol=[string]$port.Protocol
  if($protocol -eq '256'){$protocol='Any'}
  if($protocol -eq '6'){$protocol='TCP'}elseif($protocol -eq '17'){$protocol='UDP'}
  return ($protocol -eq $def.protocol -and (FilterSet $port.LocalPort) -eq (FilterSet $def.ports) -and (FilterSet $port.RemotePort) -eq 'Any' -and
   (FilterSet $addr.LocalAddress) -eq $def.address -and (FilterSet $addr.RemoteAddress) -eq $c.guest -and
   @($int.InterfaceAlias).Count -eq 1 -and [string]$int.InterfaceAlias -eq $c.alias -and
-  [Environment]::ExpandEnvironmentVariables([string]$app.Program) -eq $exe -and $svc.Service -eq 'Any')
+  $programMatches -and $svc.Service -eq 'Any')
 }
-function RuleIssues($def){
+function RuleIssues($def,$explain=$null){
  foreach($store in 'ActiveStore','PersistentStore'){
-  try{if(!(RuleOK $def $store)){$store}}
+  try{if(!(RuleOK $def $store $explain)){$store}}
   catch{
    if($null -ne $ruleOwners){$ruleOwners["$($def.tag)/$store"]='unknown'}
    throw "$($def.tag) / $store / $($_.Exception.Message)"
@@ -410,9 +412,11 @@ try{
  }
  foreach($d in $defs){
   $detail="$($c.guest) / $($a.alias) / "+($d.ports -join ',')
-  try{$issues=@(RuleIssues $d)}catch{$issues=@($_.Exception.Message)}
+  $explain=@{}
+  try{$issues=@(RuleIssues $d $explain)}catch{$issues=@($_.Exception.Message)}
   if($issues.Count){$detail+=' / failed: '+($issues -join ', ')}
   Check ('rule'+$d.tag) ('Guest ingress / '+$d.tag) (!$issues.Count) $detail
+  if($explain.programMismatch){$checks[$checks.Count-1]['reason']='programMismatch'}
  }
  if($Mode -eq 'Harden' -and !$failure -and !($checks|Where-Object {!$_.ok})){
   try{RemoveOwned 'Guard'}catch{$failure=$_.Exception.Message}

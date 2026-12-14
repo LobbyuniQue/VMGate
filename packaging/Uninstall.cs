@@ -35,7 +35,7 @@ internal static class Uninstall {
                                 !String.Equals(dir, runtime, StringComparison.OrdinalIgnoreCase)) continue;
                         } catch (InvalidOperationException) { continue; }
                           catch (System.ComponentModel.Win32Exception) { continue; }
-                        if (!quiet) MessageBox.Show("网关正在运行。请先在控制台左下角锁定并退出，再重新卸载。",
+                        if (!quiet) MessageBox.Show("请先在 G6 或 G7 控制台锁网，断开虚拟网线并退出网关，再重新卸载。关闭网页不会退出网关。",
                             caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return 1618;
                     }
@@ -43,8 +43,9 @@ internal static class Uninstall {
             }
             if (!quiet && MessageBox.Show("卸载 VMGate " + ProductIdentity.Version + " 的宿主程序？\n\n" +
                 "移除程序文件、开始菜单快捷方式和安装注册信息。\n" +
-                "保留档案、白名单、回执以及宿主和虚拟机的网络保护。\n" +
-                "如需恢复原网络，请先取消，并按部署页的撤销步骤处理。",
+                "保留 G6、G7 档案、白名单、回执以及宿主和虚拟机的网络保护。\n\n" +
+                "防火墙规则会保留对原程序路径的授权。如不再使用，请先取消并断开虚拟网线，" +
+                "在 G7 的“隔离详情与撤销”或 G6 的部署页撤销宿主规则。",
                 caption, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
                 != DialogResult.Yes) return 1602;
             var info = new ProcessStartInfo {

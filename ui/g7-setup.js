@@ -1,7 +1,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const ip=el('guestIp'),form=el('enroll');
-let state,token,timer;
+let state,token,timer,reading=false,posting=false,closed=false;
 
 function notice(message,bad=false){
   el('notice').className=bad?'bad':'';
@@ -14,7 +14,10 @@ function controls(busy){
   el('detect').textContent=form.hidden?'识别虚拟机':'重新识别';
 }
 function render(s){
-  if(s.mode==='web-dns-v1')return location.reload();
+  if(s.mode==='web-dns-v1'){
+    closed=true;
+    return location.reload();
+  }
   if(s.mode!=='g7-setup' || !(s.token || token))throw Error();
   const d=s.detected;
   if(d){
@@ -40,14 +43,21 @@ function retry(){
   timer=setTimeout(refresh,2500);
 }
 async function refresh(){
+  if(reading || closed)return;
+  reading=true;
+  controls(true);
+  clearTimeout(timer);
   timer=null;
   try{
     const r=await fetch('/api/state',{cache:'no-store',signal:AbortSignal.timeout(6500)});
     if(!r.ok)throw Error();
     render(await r.json());
   }catch{retry();}
+  finally{reading=false;}
 }
 async function send(key,extra={}){
+  if(!state || reading || posting || closed || state.busy)return;
+  posting=true;
   clearTimeout(timer);
   timer=null;
   const detect=key==='detect-g7';
@@ -60,18 +70,23 @@ async function send(key,extra={}){
       body:JSON.stringify({revision:state.revision,...extra})});
     const result=await r.json();
     if(r.ok && result.ok && key==='quit'){
+      closed=true;
       el('link').textContent='服务已退出';
       form.hidden=true;
       return notice('已锁定并退出，可以关闭此页。');
     }
-    if(key==='enroll-g7' && r.ok && result.ok)return location.reload();
+    if(key==='enroll-g7' && r.ok && result.ok){
+      closed=true;
+      return location.reload();
+    }
     if(result.state || result.mode)render(result.state || result);
     else await refresh();
-    if(!r.ok || !result.ok){
+    if(!closed && (!r.ok || !result.ok)){
       if(detect){form.hidden=true;controls(state.busy || !!timer);}
       notice(result.message || '未能完成，请检查虚拟机及 VMnet1 后重试。',true);
     }
   }catch{retry();}
+  finally{posting=false;}
 }
 function ipv4(text){
   const parts=text.split('.');
@@ -92,4 +107,10 @@ form.onsubmit=e=>{
   ip.setCustomValidity(error);
   if(ip.reportValidity())send('enroll-g7',{guestIp});
 };
+// Another tab may have finished pairing while this wizard was in the background.
+function syncSetup(){
+  if(!document.hidden && !posting)refresh();
+}
+document.addEventListener('visibilitychange',syncSetup);
+window.addEventListener('pageshow',e=>{if(e.persisted)syncSetup();});
 refresh();

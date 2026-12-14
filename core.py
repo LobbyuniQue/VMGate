@@ -78,10 +78,11 @@ def _grant_remaining(end):
 
 class ProbeError(Denied):
     """A public reason with fixed stage identifiers and elapsed milliseconds only."""
-    def __init__(self, message, failed_stage, timings_ms):
+    def __init__(self, message, failed_stage, timings_ms, *, failure_code=None):
         super().__init__(message)
         self.failed_stage = failed_stage
         self.timings_ms = timings_ms
+        self.failure_code = failure_code
 
 
 class HeartbeatError(ProbeError):
@@ -830,7 +831,8 @@ async def _probe(session):
     except Exception as exc:
         stage = timer.failure_stages.get(id(exc)) or timer.interrupted or (
             "exit" if session.config.regional else "dns")
-        raise ProbeError(_probe_reason(exc), stage, timer.report()) from None
+        raise ProbeError(_probe_reason(exc), stage, timer.report(),
+                         failure_code="auth" if isinstance(exc, ProxyAuthDenied) else None) from None
     finally:
         session.probe_timings = None
 
@@ -1195,8 +1197,9 @@ class Engine:
         self._snapshot()
 
     async def _stop(self):
+        # Controller records the specific lock reason synchronously. A second
+        # generic event queued here could arrive after that or even after a restart.
         self._lock()
-        self._emit("state", "网关已锁定")
 
     def stop(self):
         self._call(self._stop())
@@ -1356,7 +1359,7 @@ class Engine:
             if self._epoch != epoch or session.closed:
                 raise Denied("启动已取消")
             self._snapshot()
-            self._emit("state", "链路验证通过，网关已开放")
+            self._emit("state", "链路验证通过，正在复核来宾和宿主状态。")
             return result
         except BaseException:
             session.tasks.discard(asyncio.current_task())

@@ -2,13 +2,13 @@
 const el = id => document.getElementById(id);
 const put = (id, value) => { if(el(id).textContent!==value)el(id).textContent=value; };
 let state, pending = '', connected = false, token, closed = false, serial = 0;
-let targetMode, targetPause, refreshTimer, noticeTimer;
+let targetMode, targetPause, refreshTimer, noticeTimer, syncing=false;
 const modeNames={transparent:'透明网关',proxy:'系统代理'};
 const kits={'switch-kit':'VMGate-G7-Switch.zip','g7-kit':'VMGate-Guest-G7.zip'};
 const starting=()=>pending==='start' || pending==='switch-mode';
 const stopping=()=>pending==='stop' || pending==='quit';
 const needsProxy=()=>!!state?.proxy && state.proxy.upstream?.port==null;
-let draft = null, saving = false;
+let draft = null;
 const labels = {harden:'正在配置并核查宿主隔离',audit:'正在检查 VMnet1',start:'正在复核隔离、来宾和真实出口',probe:'正在探测真实出口',guest:'正在核对回执',stop:'正在锁网',quit:'正在退出','undo-host':'正在撤销 G7 规则'};
 function upstreamIssue(s) {
   const check=s?.verification?.upstream;
@@ -21,6 +21,7 @@ function upstreamIssue(s) {
       if(!s.proxy.secondHop)return null;
       label='第二跳';field='second';button='检查第二跳';break;
     case 'guest': label='来宾切换助手';button='查看助手';break;
+    case 'ingress': label='宿主监听';button='查看宿主隔离';break;
     case 'exit': label='出口复核';break;
     case 'dns': label='加密 DNS';break;
     case 'targetTls': label='目标 HTTPS';break;
@@ -32,21 +33,42 @@ function upstreamIssue(s) {
 }
 function openIssue(stage) {
   const issue=upstreamIssue(state);
-  if(!connected || closed || pending || !issue || issue.stage!==stage)return;
+  if(!connected || closed || pending || syncing || !issue || issue.stage!==stage)return;
   if(stage==='guest')return openHelper();
+  if(stage==='ingress'){
+    const details=el('checks').closest('details');
+    const audit=document.querySelector('[data-action=audit]');
+    details.open=true;
+    audit.focus({preventScroll:true});
+    audit.scrollIntoView({block:'center'});
+    return;
+  }
   openProxy();
   if(panel.open && issue.field){
     const auth=el(issue.field+'-auth');
-    const input=state.verification.upstream.heartbeatFailure==='auth' && !auth.disabled?
-      auth:el(issue.field+'-host');
+    const {failureCode,heartbeatFailure}=state.verification.upstream;
+    const denied=failureCode==='auth' || heartbeatFailure==='auth';
+    const input=denied && !auth.disabled ? auth : el(issue.field+'-host');
     input.focus({preventScroll:true});
-    input.closest('fieldset').scrollIntoView({block:'center'});
+    input.scrollIntoView({block:'center'});
   }
 }
 function canGuideReceipt() {
   const v=state?.verification;
-  return connected && !closed && !pending && !state?.status.busy && !state?.status.online &&
+  return connected && !closed && !pending && !syncing && !state?.modeSwitch?.busy && !state?.status.busy && !state?.status.online &&
     !state?.status.running && v?.host.ok && !v.guest.ok;
+}
+// lastLock is history. The current check may already have succeeded or been
+// cleared by another tab. The relay can also stop before expiry is logged.
+function lockNotice(s) {
+  if(!s || s.status.online || s.status.running)return null;
+  const reason='lastLock' in s ? s.lastLock : s.events.find(e=>e.action==='lock');
+  if(!reason || !['warning','error'].includes(reason.level))return null;
+  const {guest,upstream}=s.verification;
+  const expired=reason.lockReason==='receiptExpired';
+  if(expired && guest.ok)return null;
+  if(reason.failedStage && (upstream.ok || upstream.failedStage!==reason.failedStage))return null;
+  return {time:reason.time,message:reason.message,stage:reason.failedStage,expired};
 }
 function notice(message, bad=false, stage=null, guideReceipt=false) {
   clearTimeout(noticeTimer);
@@ -56,7 +78,8 @@ function notice(message, bad=false, stage=null, guideReceipt=false) {
   if(issue && issue.stage===stage){
     const button=document.createElement('button');
     button.type='button';
-    button.setAttribute('aria-haspopup','dialog');
+    if(stage==='ingress')button.setAttribute('aria-controls','checks');
+    else button.setAttribute('aria-haspopup','dialog');
     button.textContent=issue.button+'　›';
     button.onclick=()=>openIssue(stage);
     el('notice').replaceChildren(issue.text,button);
@@ -81,7 +104,7 @@ function modeControls() {
   const m=state?.modeSwitch;
   const known=connected && !closed && !!m;
   const running=state?.status.online || state?.status.running;
-  const busy=!known || !!pending || m.busy;
+  const busy=!known || syncing || !!pending || m.busy;
   const helperNeeded=!m?.paired || (running && !m.helperActive);
   for(const b of document.querySelectorAll('[data-mode]')){
     const selected=b.dataset.mode===(targetMode || m?.selected);
@@ -91,7 +114,7 @@ function modeControls() {
   }
   el('switchKit').disabled=busy || running || state.status.busy;
   el('helperLock').hidden=known && !running && !m.busy && !starting();
-  el('helperLock').disabled=!token || closed;
+  el('helperLock').disabled=!token || closed || pending==='stop';
   put('helperStatus',!known?'状态未知':m.helperActive?'已连接':!m.paired?'去配置':running?'未连接':'开启时核验');
   put('helperHint',!known?'请先连接宿主控制台。':m.paused?'来宾已暂停。切换模式前请先恢复出网或点「立即断网」。':
     m.helperActive?'助手已连接，可以在线切换模式。':
@@ -113,8 +136,8 @@ function connectionView() {
   const supported=known && typeof m?.paused==='boolean' && typeof m.canPause==='boolean';
   el('pauseTraffic').hidden=!supported || !(live || (applying && targetPause));
   el('resumeTraffic').hidden=!supported || !(paused || (applying && !targetPause));
-  el('pauseTraffic').disabled=!live || !!pending || !m?.canPause;
-  el('resumeTraffic').disabled=!paused || !!pending || !m?.canPause || !state.verification.guest.ok || state.remaining<=0;
+  el('pauseTraffic').disabled=!live || syncing || !!pending || !m?.canPause;
+  el('resumeTraffic').disabled=!paused || syncing || !!pending || !m?.canPause || !state.verification.guest.ok || state.remaining<=0;
   el('modePicker').hidden=el('helperOpen').hidden=!m;
   el('modeStatus').hidden=!known || !m;
   el('status').dataset.state=live?'online':paused?'paused':waiting?'waiting':'locked';
@@ -141,7 +164,7 @@ function connectionView() {
 }
 function controls() {
   const v = state?.verification, online = state?.status.online || state?.status.running;
-  const busy = !!pending || !connected || state?.status.busy || state?.modeSwitch?.busy;
+  const busy = !!pending || syncing || !connected || state?.status.busy || state?.modeSwitch?.busy;
   for (const b of document.querySelectorAll('[data-action]')) {
     const key = b.dataset.action;
     const verify=key==='start' || key==='probe';
@@ -150,48 +173,62 @@ function controls() {
       (verify && (needsProxy() || !(v?.host.ok && v?.guest.ok)));
   }
   el('upload').disabled = busy || online || !v?.host.ok;
-  el('stop').disabled = !token || closed;
+  el('stop').disabled = !token || closed || pending==='stop';
   el('quickStart').hidden=busy || online || needsProxy() || !(v?.host.ok && v?.guest.ok);
   const issue=connected && !closed ? upstreamIssue(state) : null;
-  el('setupProxy').hidden=!needsProxy() && !issue;
+  const setup=el('setupProxy');
+  setup.hidden=!needsProxy() && !issue;
+  setup.classList.toggle('secondary',!!issue);
+  if(issue?.stage==='ingress'){
+    setup.removeAttribute('aria-haspopup');
+    setup.setAttribute('aria-controls','checks');
+  }else{
+    setup.setAttribute('aria-haspopup','dialog');
+    setup.removeAttribute('aria-controls');
+  }
   put('setupProxy',issue?.button || '设置上游代理');
   const fix=el('notice').querySelector('button');
-  if(fix)fix.disabled=fix.id==='showReceiptSteps' ? !canGuideReceipt() : !issue || !!pending;
+  if(fix)fix.disabled=fix.id==='showReceiptSteps' ? !canGuideReceipt() : !issue || busy;
   modeControls();
   connectionView();
-  for(const b of document.querySelectorAll('.proxy-open')) b.disabled = !connected || !state?.proxy || closed;
+  for(const b of document.querySelectorAll('.proxy-open'))
+    b.disabled = !connected || !state?.proxy || closed || syncing || (b.id==='setupProxy' && busy);
   if (draft) proxyControls();
 }
-function render(s) {
+function render(s,reconnect=false) {
   const wasLive = state?.status.online;
   const old=state;
   state=s;
   const v=s.verification, live=s.status.online;
-  if ((!old || wasLive) && !live && !pending) {
-    const reason=s.lastLock || s.events.find(e=>e.action==='lock');
-    const expired=reason?.lockReason==='receiptExpired';
-    if(reason && ['warning','error'].includes(reason.level) && !(expired && v.guest.ok)){
-      notice(reason.message,true,reason.failedStage,expired || (!reason.lockReason && v.host.ok));
-    }
-    else if(wasLive)notice('网关已锁定，请重新核对链路状态。',true);
+  if(!pending){
+    const reason=lockNotice(s);
+    const changed=reconnect || JSON.stringify(reason)!==JSON.stringify(lockNotice(old));
+    if(changed && reason)notice(reason.message,true,reason.stage,reason.expired);
+    else if(wasLive && !live && !s.status.running)notice('网关已锁定，请重新核对链路状态。',true);
+    else if(changed || (live && (!wasLive || old?.modeSwitch?.paused!==s.modeSwitch?.paused)) ||
+            (v.guest.ok && el('showReceiptSteps')))notice('');
   }
-  if(!pending && ((live && (!wasLive || old?.modeSwitch?.paused!==s.modeSwitch?.paused)) ||
-    (v.guest.ok && el('showReceiptSteps'))))notice('');
   put('vm',s.vm); put('guest',s.guest); put('gateway',s.gateway);
   el('hops').firstElementChild.textContent = needsProxy()?'待设置':s.second ? '双跳代理' : '单跳代理';
   put('link','●　控制台已连接');
+  const issue=upstreamIssue(s);
+  const ingress=issue?.stage==='ingress';
   for (const key of ['host','guest','upstream']) {
-    const past=key==='upstream' && !live && !v.guest.ok;
+    const past=(key==='upstream' && !live && !v.guest.ok) || (key==='host' && ingress);
     put(key+'Badge',v[key].ok?(past?'上次通过':'已通过'):'待验证');
     el(key+'Badge').className = v[key].ok?'pass':'';
   }
-  put('hostHint',v.host.ok?'VMnet1 隔离和 G7 专用入站规则已通过检查。':'已有 G7 规则请点「重新检查」。首次配置前请断开虚拟网线。');
+  const hostIssue=v.host.checks?.find(item=>item.ok===false);
+  put('hostHint',!v.host.ok && hostIssue?.reason==='programMismatch'?
+    '当前安装位置与防火墙规则不符。请断开虚拟网线，退出旧版后点「配置并检查」。':
+    ingress?'请核查宿主 53、80、443 端口占用及隔离详情，确认后重新检查。':
+    v.host.ok?'VMnet1 隔离和 G7 专用入站规则已通过检查。':'已有 G7 规则请点「重新检查」。首次配置前请断开虚拟网线。');
   const left=s.remaining>0?'剩余 '+Math.floor(s.remaining/60)+' 分 '+s.remaining%60+' 秒':'将在 1 秒内到期';
   put('guestHint',v.guest.ok?'G7 已配对，回执'+left+'。到期自动锁网。':
     s.modeSwitch?.paired?'锁网后等 G7Switch 还原系统代理。在来宾点 Check / export，再导入新回执。':
     '首次部署请离线安装，无需助手。已有 G7 点击 Check / export，再导入新回执。');
   put('upstreamHint',needsProxy()?'先设置单跳或双跳代理。两种接入方式共用这条链路。':
-    upstreamIssue(s)?.text || (v.upstream.ok||v.upstream.failedStage?v.upstream.message:'按已保存的链路检查出口，验证失败时保持断网。'));
+    issue?.text || (v.upstream.ok||v.upstream.failedStage?v.upstream.message:'按已保存的链路检查出口，验证失败时保持断网。'));
   if(JSON.stringify(old?.verification.host.checks)!==JSON.stringify(v.host.checks))
   el('checks').replaceChildren(...(v.host.checks||[]).map(item=>{
     const li=document.createElement('li');
@@ -210,10 +247,11 @@ function render(s) {
   controls();
 }
 function disconnected(){
+  syncing=false;
   connected=false;
   put('link','●　控制台未连接');
   put('status','网关状态未知');
-  if(!el('notice').classList.contains('bad'))notice('');
+  notice('');
   for(const k of ['host','guest','upstream']){
     put(k+'Badge','待确认');el(k+'Badge').className='';put(k+'Hint','等待服务重新连接。');
   }
@@ -228,8 +266,9 @@ async function refresh() {
     if (closed) return;
     if(!response.ok || s.mode!=='web-dns-v1')throw Error();
     if(before===serial){
-      token=s.token;connected=true;render(s);
-      if(location.hash==='#proxy' && !draft && s.proxy && !saving) openProxy();
+      const reconnect=!connected;
+      token=s.token;connected=true;syncing=false;render(s,reconnect);
+      if(location.hash==='#proxy' && !draft && s.proxy)openProxy();
     }
   } catch {
     if(before!==serial || closed)return;
@@ -243,13 +282,14 @@ function nextRefresh(delay=0) {
   refreshTimer=setTimeout(refresh,delay);
 }
 async function action(key, extra={}) {
-  if(!token || closed || (key!=='stop' && (pending || !connected)))return;
+  if(!token || closed || pending==='stop' || (key!=='stop' && (pending || syncing || !connected)))return;
   if(key==='harden'||key==='undo-host'){
     if(!confirm('请确认已断开测试机虚拟网线。只操作这台来宾的 G7 宿主防火墙规则，继续吗？'))return;
     extra.disconnected=true;
   }
   const revision=key==='start' ? state.startRevision ?? state.revision : state.revision;
   const n=++serial;
+  syncing=false;
   pending=key;
   targetMode=extra.mode;
   targetPause=extra.paused;
@@ -270,6 +310,7 @@ async function action(key, extra={}) {
       a.click();
       setTimeout(()=>URL.revokeObjectURL(a.href),30000);
       const message=key==='g7-kit'?'G7 来宾包已生成，请离线传入对应来宾，按第 2 步说明安装。':'助手包已生成，请检查下载并传入对应来宾。';
+      if(key==='switch-kit')syncing=true;
       notice(message);
       return {ok:true,message};
     }
@@ -278,12 +319,15 @@ async function action(key, extra={}) {
     if(result.state){connected=true;render(result.state);}
     if(!result.state && ['stop','start','switch-mode','pause-traffic'].includes(key))disconnected();
     const check=result.state?.verification?.upstream;
-    const stage=['start','probe'].includes(key) && check?.message===result.message ? check?.failedStage : null;
-    if(!result.ok || key!=='pause-traffic')notice(result.message,!result.ok,stage);
+    const verify=['start','probe'].includes(key);
+    const stage=verify && check?.message===result.message ? check?.failedStage : null;
+    const receipt=verify && result.state && !result.state.verification.guest.ok;
+    if(!result.ok || key!=='pause-traffic')notice(result.message,!result.ok,stage,receipt);
     if(result.ok&&key==='quit'){closed=true;connected=false;put('status','网关已锁定');put('link','服务已退出');put('exit','未出网');}
     return result;
   } catch {
-    if(n===serial){disconnected();notice('操作未确认，请核对服务和网关状态。',true);}
+    if(n!==serial)return;
+    disconnected();notice('操作未确认，请核对服务和网关状态。',true);
     return null;
   }
   finally {
@@ -303,7 +347,8 @@ el('quickStart').onclick=()=>action('start');
 function syncTraffic(){
   if(document.hidden || closed || !state || pending)return;
   serial++;
-  el('pauseTraffic').disabled=el('resumeTraffic').disabled=true;
+  syncing=true;
+  controls();
   nextRefresh();
 }
 document.addEventListener('visibilitychange',syncTraffic);
@@ -331,7 +376,7 @@ for(const [id,key] of [['helperLock','stop'],['switchKit','switch-kit']]){
   el(id).onclick=async()=>{
     el('kitNotice').hidden=true;
     const result=await action(key);
-    if(!helper.open)return;
+    if(!helper.open || result===undefined)return;
     put('kitNotice',result?.message || '操作未确认，请检查控制台。');
     el('kitNotice').className=result?.ok?'':'bad';
     el('kitNotice').hidden=false;
@@ -430,11 +475,12 @@ function setMode(two) {
 function proxyControls() {
   const changed = state.revision!==draft.revision;
   const live = state.status.online || state.status.running;
-  const busy = pending || state.status.busy || state.modeSwitch?.busy || saving;
+  const saving=pending==='save';
+  const busy = pending || syncing || state.status.busy || state.modeSwitch?.busy;
   const blocked = !connected || closed || changed || live || busy;
   const fresh = state.verification.guest.ok;
   el('proxyLock').hidden=!live && !starting() && !state.modeSwitch?.busy && !saving && connected;
-  el('proxyLock').disabled=!token || closed;
+  el('proxyLock').disabled=!token || closed || pending==='stop';
   el('saveOnly').disabled=blocked;
   el('saveTest').disabled=blocked || !fresh;
   el('saveOnly').classList.toggle('secondary',fresh);
@@ -449,7 +495,7 @@ function proxyControls() {
 }
 
 function openProxy() {
-  if(draft || helper.open || !connected || !state?.proxy || saving)return;
+  if(draft || helper.open || !connected || !state?.proxy || pending==='save' || syncing)return;
   const {upstream, secondHop} = state.proxy;
   draft={revision:state.revision,first:makeHop(false,upstream),second:makeHop(true,secondHop),
          initial:needsProxy(),two:!!secondHop || needsProxy(),doubleScheme:upstream?.scheme || 'http'};
@@ -471,32 +517,31 @@ el('setupProxy').onclick=()=>{
   if(issue)openIssue(issue.stage);
   else openProxy();
 };
-for(const b of document.querySelectorAll('.close-proxy')) b.onclick=()=>{if(!saving)closeProxy();};
-panel.oncancel=e=>{e.preventDefault();if(!saving)closeProxy();};
+for(const b of document.querySelectorAll('.close-proxy')) b.onclick=()=>{if(pending!=='save')closeProxy();};
+panel.oncancel=e=>{e.preventDefault();if(pending!=='save')closeProxy();};
 window.addEventListener('hashchange',()=>{if(location.hash==='#proxy')openProxy();});
 el('single').onclick=()=>setMode(false);
 el('double').onclick=()=>setMode(true);
 el('proxyFields').oninput=()=>{showProxyError('');renderDraft();};
 el('proxyLock').onclick=async()=>{
+  const current=draft;
   const result=await action('stop');
-  if(draft && !result?.ok)showProxyError(result?.message || '断网未确认，请检查控制台。');
+  if(current && draft===current && !result?.ok)showProxyError(result?.message || '断网未确认，请检查控制台。');
 };
 el('proxyForm').onsubmit=async event=>{
   event.preventDefault();
-  if(!draft || el('saveOnly').disabled || saving)return;
+  if(!draft || el('saveOnly').disabled || pending)return;
   const test=event.submitter===el('saveTest');
   if(test && el('saveTest').disabled)return;
   const proxy={upstream:draft.first.read(),secondHop:draft.two?draft.second.read():null};
   if(state.proxy.secondHop && !proxy.secondHop &&
      !confirm('切换为单跳会删除第二跳地址和已保存的凭据，确定保存吗？'))return;
-  saving=true;
   draft.testing=test;
   showProxyError('');
-  let result;
-  try {
-    result=await action('save',{revision:draft.revision,proxy,testFirst:test});
-  } finally {saving=false;controls();}
-  if(!result?.ok){
+  const result=await action('save',{revision:draft.revision,proxy,testFirst:test});
+  // A lock superseded this request. It may finish after another editor opens.
+  if(result===undefined)return;
+  if(!result?.ok || !result.state){
     showProxyError(result?.message || '未确认保存结果，请核对最新配置。');
     return;
   }

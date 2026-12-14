@@ -23,7 +23,7 @@ import geodb
 from host_version import VERSION
 
 INDEX = "data/country.vmg"
-DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
+DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
     "host_version.py", "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
@@ -39,7 +39,6 @@ APP_FILES = (
 # core and region index. Never archive the experimental directory wholesale.
 G7_WINDOWS = {
     "VMGate-G7.cmd": "experimental/VMGate-G7.cmd",
-    "docs/transparent-lab.md": "docs/transparent-lab.md",
     **{"app/" + name: name for name in (
         "experimental/__init__.py", "experimental/g7.py", "experimental/g7_console.py",
         "experimental/g7_control.py", "experimental/g7_switch.py", "experimental/dual_gateway.py",
@@ -58,14 +57,25 @@ def g7_source(root, name):
     return source.read_bytes()
 
 
-def helper_stamp(source, binary):
+def binary_stamp(name, source, binary):
     # Framework csc generates a new module ID each time. Bind the exact source
     # and output to this ZIP entry. SHA256SUMS covers the complete archive.
     pe = int.from_bytes(binary[60:64], "little")
     if not binary.startswith(b"MZ") or pe < 64 or binary[pe:pe+6] != b"PE\0\0\x64\x86":
-        raise ValueError("Invalid Windows x64 G7 switching helper.")
-    return ("G7Switch SHA256 " + hashlib.sha256(source).hexdigest() + " " +
+        raise ValueError(f"Invalid Windows x64 executable: {name}.")
+    return (name + " SHA256 " + hashlib.sha256(source).hexdigest() + " " +
             hashlib.sha256(binary).hexdigest()).encode("ascii")
+
+
+def helper_stamp(source, binary):
+    return binary_stamp("G7Switch", source, binary)
+
+
+def launcher_stamp(root, binary):
+    files = ("Launcher.cs", "selector.manifest", "win_icon.py")
+    sources = b"".join(hashlib.sha256((root / "packaging" / name).read_bytes()).digest()
+                       for name in files)
+    return binary_stamp("VMGate", sources, binary)
 
 
 def stage_windows_g7(dest):
@@ -144,7 +154,7 @@ def _history(path, name):
 
 
 def checked_ledger(root, version):
-    """An RC advances only the host and must reuse the preceding Guest."""
+    """RCs and the first dual-mode release reuse their classic Guest."""
     source = root / "deploy"
     hosts = _history(root / "host_version.py", "HOST_RELEASES")
     baseline = G6_HISTORY[2:]
@@ -152,9 +162,12 @@ def checked_ledger(root, version):
         raise ValueError("Host version does not match the host release history.")
     base, numeric = release_identity(hosts)
     guests = _history(source / "kit.py", "GUEST_RELEASES")
-    stable = tuple(tag for tag in hosts[len(baseline):] if "-rc." not in tag)
-    if guests != G6_HISTORY + stable:
-        raise ValueError("Keep the Guest generation unchanged on RC. Advance it only on a stable release.")
+    # v1.4.0 promotes the *separate* G7 Windows kit. Its classic installer
+    # remains the exact G6 payload on both platforms, including on v1.4 RCs.
+    advances = tuple(tag for tag in hosts[len(baseline):]
+                     if "-rc." not in tag and stable_number(tag) != "1.4.0")
+    if guests != G6_HISTORY + advances:
+        raise ValueError("The classic Guest ledger must stay frozen on RCs and v1.4.0.")
     number = len(guests)
     for filename, prefix in (("guest-windows.ps1", "$guestBuild="),
                              ("linux-setup.sh", "GUEST_BUILD = ")):
@@ -181,8 +194,13 @@ def check_release(root, version):
     console = (root / "ui/index.html").read_text("utf-8-sig")
     badge = re.findall(r'<small class="version"([^>]*)>([^<]*)</small>', console)
     if (len(badge) != 1 or badge[0][1] != version
+            or (version == base and re.search(r"预览版|基于 v", badge[0][0]))
             or (version != base and set(re.findall(r"基于 (v[0-9.]+)", badge[0][0])) != {base})):
         raise ValueError(f"Console must identify {version} and its stable base {base}.")
+    for page in ("g7.html", "g7-setup.html"):
+        text = (root / "ui" / page).read_text("utf-8-sig")
+        if re.findall(r"<span>G7 双模式 · ([^<]+)</span>", text) != [version]:
+            raise ValueError(f"{page} must identify G7 and {version}.")
     return base, numeric
 
 
@@ -242,12 +260,15 @@ def build(runtime, out):
     artwork = out / "VMGate.ico"
     artwork.write_bytes(icon())
     subprocess.run([str(csc), "/codepage:65001", "/win32icon:"+str(artwork), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                    "/r:System.Windows.Forms.dll", "/win32manifest:"+str(ROOT/"packaging/launcher.manifest"),
+                    "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+                    "/win32manifest:"+str(ROOT/"packaging/selector.manifest"),
                     "/out:"+str(dest/"VMGate.exe"), str(ROOT/"packaging/Launcher.cs")], check=True)
     archive = out / "VMGate-Windows-x64.zip"
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in sorted([*app_files, *runtime_files, *windows_only, dest/"VMGate.exe", *(dest/name for name in DOCS)]):
             z.write(path, path.relative_to(out))
+        launcher = dest / "VMGate.exe"
+        z.getinfo(launcher.relative_to(out).as_posix()).comment = launcher_stamp(ROOT, launcher.read_bytes())
         helper = dest / G7_HELPER
         z.write(helper, helper.relative_to(out))
         z.getinfo(helper.relative_to(out).as_posix()).comment = stamp

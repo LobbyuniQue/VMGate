@@ -41,7 +41,8 @@ class GuestIdentity(unittest.TestCase):
         self.receipt = enroll(self.c)
 
     def perform(self, action, **fields):
-        return self.c.perform(action, {"revision":self.c.revision, **fields})
+        rev = self.c._start_revision() if action == "start" else self.c.revision
+        return self.c.perform(action, {"revision":rev, **fields})
 
     def bind(self):
         self.perform("identify")
@@ -92,7 +93,7 @@ class GuestIdentity(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.assertFalse(reopened.state()["verification"]["guest"]["ok"])
         enroll(reopened)
-        reopened.perform("start", {"revision":reopened.revision})
+        reopened.perform("start", {"revision":reopened._start_revision()})
         self.assertTrue(reopened.engine.live)
 
     def test_no_default_fallback_after_profile_config_loss(self):
@@ -127,7 +128,7 @@ class GuestIdentity(unittest.TestCase):
         self.addCleanup(rebooted.close)
         self.assertFalse(rebooted.state()["verification"]["guest"]["ok"])
         with self.assertRaises(ValueError):
-            rebooted.perform("start", {"revision":rebooted.revision})
+            rebooted.perform("start", {"revision":rebooted._start_revision()})
 
     def test_vm_change_while_downloading_locked_check_kit_is_rejected(self):
         self.bind()
@@ -161,7 +162,7 @@ class GuestIdentity(unittest.TestCase):
         self.assertEqual(reopened.state()["identity"]["name"], "Development")
         self.vm.return_value = dict(VM, vm="different")
         with self.assertRaises(ValueError):
-            reopened.perform("start", {"revision":reopened.revision})
+            reopened.perform("start", {"revision":reopened._start_revision()})
         self.assertFalse(reopened.engine.live)
 
     def test_confirmation_expiry_and_selection_race(self):
@@ -230,7 +231,7 @@ class GuestIdentity(unittest.TestCase):
         before = self.c.config_path.read_bytes()
         self.perform("create-profile", name="other", guestIp="192.168.163.33")
         new_id = self.c.state()["profiles"]["items"][1]["id"]
-        old = self.c.revision
+        old = self.c._start_revision()
         self.perform("select-profile", id=new_id)
         self.assertFalse(self.c.verification["guest"]["ok"])
         self.assertFalse(self.c.state()["identity"]["name"])

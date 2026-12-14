@@ -65,7 +65,7 @@ def endurance(seconds, output=None):
             with patch.object(core.Config, "read", return_value=cfg), \
                     patch.object(core, "_probe", AsyncMock(return_value={"ok":True})), \
                     patch.object(core, "_dns", simulated_dns):
-                gate.perform("start", {"revision":gate.revision})
+                gate.perform("start", {"revision":gate._start_revision()})
                 with socket.create_connection(address, 8) as client:
                     client.sendall(b"CONNECT 8.8.8.8:443 HTTP/1.1\r\n\r\n")
                     assert b"200" in read_head(client)

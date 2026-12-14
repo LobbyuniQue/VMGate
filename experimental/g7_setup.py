@@ -2,6 +2,7 @@
 import ipaddress
 import os
 from pathlib import Path
+import re
 import secrets
 import tempfile
 import threading
@@ -13,6 +14,28 @@ from experimental.g7_console import Deployment, G7Controller, enroll
 import settings
 
 
+_STAGE_PREFIX = ".g7-stage-"
+_RANDOM = r"[a-z0-9_]{8}"
+
+
+def _interrupted_stage(path):
+    # Only ignore the exact staging tree of a marked G7 panel. Never load,
+    # rename or delete remnants from an interrupted setup, including old
+    # TemporaryDirectory names used before the dedicated prefix.
+    if (not re.fullmatch(r"(?:tmp|" + re.escape(_STAGE_PREFIX) + ")" + _RANDOM, path.name)
+            or not path.is_dir() or path.resolve() != path):
+        return False
+    children = list(path.iterdir())
+    if not children:
+        return True  # interrupted before the first write or after promotion
+    staged = path/"paired"
+    if children != [staged] or not staged.is_dir() or staged.resolve() != staged:
+        return False
+    names = {"config.json", "vmware-binding.json", "g7.json"}
+    return all((item.name in names or re.fullmatch("tmp" + _RANDOM, item.name))
+               and item.is_file() and item.resolve() == item for item in staged.iterdir())
+
+
 def validate_directory(directory):
     root = Path(directory).resolve()
     if os.name != "nt":
@@ -21,16 +44,21 @@ def validate_directory(directory):
         raise ValueError("请使用独立的 G7 目录。")
     if not root.exists():
         return
-    if (root/"g7.json").is_file() and not (root/".g7-panel").exists():
+    marker = root/".g7-panel"
+    marked = os.path.lexists(marker)
+    if (root/"g7.json").is_file() and not marked:
         if not (root/"profiles.json").exists() and not (root/"paired").exists():
             return  # Previously enrolled, single-directory lab.
     allowed = {".g7-panel", "console.url.txt", "instance.lock"}
-    if (root/".g7-panel").is_file():
+    if marked:
+        if (not marker.is_file() or marker.resolve() != marker or marker.stat().st_size != 1
+                or marker.read_bytes() != b"1"):
+            raise ValueError("无法确认 G7 控制台目录，原档案未更改。")
         allowed.add("paired")
-    if any(p.name not in allowed for p in root.iterdir()):
+    if any(p.name not in allowed and not (marked and _interrupted_stage(p)) for p in root.iterdir()):
         raise ValueError("请使用独立的 G7 目录，原档案未更改。")
     paired = root/"paired"
-    if paired.exists() and (not (paired/"g7.json").is_file() or paired.resolve() != paired):
+    if os.path.lexists(paired) and (not (paired/"g7.json").is_file() or paired.resolve() != paired):
         raise ValueError("G7 配对档案无法确认，请恢复原档案。")
 
 
@@ -41,7 +69,8 @@ def open_panel(directory, *, background=True):
         return G7Controller(root, background=background)
     if (root/"paired").exists():
         return G7Controller(root/"paired", background=background)
-    settings.atomic_write(root/".g7-panel", b"1")
+    if not (root/".g7-panel").exists():
+        settings.atomic_write(root/".g7-panel", b"1")
     return SetupController(root, background)
 
 
@@ -133,7 +162,7 @@ class SetupController:
             # Publish a complete identity/config set in one rename. Never overwrite
             # a pre-existing pairing, even if another setup attempt has completed.
             paired = self.root/"paired"
-            with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            with tempfile.TemporaryDirectory(dir=self.root, prefix=_STAGE_PREFIX) as tmp:
                 staged = Path(tmp)/"paired"
                 enroll(staged, target, cfg, expected=expected)
                 with self.lifecycle:

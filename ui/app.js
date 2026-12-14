@@ -1326,7 +1326,7 @@ function submitForm() {
 }
 function power() {
   if (canStop()) action('stop', {}, '网关已锁定。');
-  else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.revision}, '网关已开启。');
+  else if (readiness() && !dirty && hasRevision()) action('start', {revision:state.startRevision ?? state.revision}, '网关已开启。');
 }
 setupPanel.bind();
 rulePanel.bind();

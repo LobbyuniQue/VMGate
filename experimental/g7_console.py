@@ -6,7 +6,6 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from datetime import datetime, timezone
 
 from controller import Controller, RevisionConflict, check, verified_link
 from diagnostics import Measurements
@@ -17,6 +16,14 @@ from experimental.g7_control import MODES
 import core
 import link_guard
 import settings
+
+
+def _receipt_left(received, first_tick, deadline, expires, now, tick):
+    # Windows monotonic time is shared across processes. Reject a reset
+    # counter or a backwards wall-clock correction past one second of jitter.
+    if not (0 <= first_tick <= tick and received <= now and tick - first_tick <= now - received + 1):
+        return 0
+    return max(0, min(expires - tick, deadline - now))
 
 
 def enroll(directory, target, config, *, expected=None):
@@ -140,19 +147,22 @@ class G7Controller(Controller):
     actions = frozenset({"audit", "guest", "harden", "probe", "start", "stop", "undo-host", "save",
                          "switch-kit", "switch-mode", "g7-kit", "pause-traffic"})
 
-    def __init__(self, directory, *, background=True):
+    def __init__(self, directory, *, background=True, clock=time.monotonic):
         directory = Path(directory)
         pin = json.loads((directory/"g7.json").read_text("utf8"))
         self.target = pin["target"]
         g7._validate_target(self.target)
         if os.name != "nt" or not pin["guid"] or (directory/"profiles.json").exists():
-            raise ValueError("G7 要求独立的 Windows 测试档案。")
-        self.expires = 0
+            raise ValueError("G7 要求独立的 Windows 来宾档案。")
+        self.expires = self.wall_deadline = 0
+        self._received = self._received_tick = 0
+        self._pending_receipt = directory/".g7-receipt-pending"
+        self._unconfirmed_stamp = None
         self.last_receipt = None
         self._panel_lock = threading.Lock()
         self._phase = ""
         key, mode = g7_switch.load(directory, self.target["pairingId"])
-        super().__init__(directory, Deployment(pin["guid"]), PairedWebEngine, background)
+        super().__init__(directory, Deployment(pin["guid"]), PairedWebEngine, background, clock=clock)
         self.engine.admission = self._ready
         self.engine.switch_key = key
         self.engine.desired_mode = mode
@@ -182,8 +192,18 @@ class G7Controller(Controller):
         return (self._fresh() and self.verification["host"]["ok"] and self._adapter()
                 and c.guest == self.target["guest"] and c.listen == self.target["gateway"])
 
+    def _remaining(self):
+        with self.mutex:
+            if not self.expires:
+                return 0
+            left = _receipt_left(self._received, self._received_tick, self.wall_deadline,
+                                 self.expires, time.time(), self.clock())
+            if not left:
+                self.expires = 0
+            return left
+
     def _fresh(self):
-        return self.clock() < self.expires and time.time() < self.wall_deadline
+        return self._remaining() > 0
 
     def _admit(self):
         return bool(self._fresh() and super()._admit())
@@ -206,22 +226,91 @@ class G7Controller(Controller):
     def expire_if_due(self):
         return self._expire_guest() or super().expire_if_due()
 
+    def _save_receipt(self, receipt, received, tick):
+        # An interrupted replacement must not authorize the previous receipt
+        # on restart. Only a fresh, explicit import can clear the empty marker.
+        marker = self._pending_receipt
+        try:
+            marker.mkdir(exist_ok=True)
+            if marker.resolve() != marker.absolute() or any(marker.iterdir()):
+                raise OSError
+            data = dict(g7Receipt=receipt, receivedAt=received, receivedTick=tick)
+            settings.atomic_write(self.receipt_path, json.dumps(data).encode())
+            marker.rmdir()
+        except (OSError, ValueError):
+            self.expires = 0
+            self.verification["guest"] = check(False, "回执保存未完成，请重新核验。")
+            raise ValueError("回执保存未完成，网关保持锁定。请检查档案目录并重新核验。") from None
+
+    def _saved_receipt(self, record, now, tick):
+        wrapped = isinstance(record, dict) and "g7Receipt" in record
+        receipt = record["g7Receipt"] if wrapped else record
+        stamp = g7.receipt_stamp(self.target, receipt)
+        # A damaged host record cannot be made fresh by importing its
+        # original guest document again. Reject just that stamp until the
+        # host timestamps have been checked.
+        if self.last_receipt is None:
+            self._unconfirmed_stamp = stamp
+        if wrapped:
+            if set(record) != {"g7Receipt", "receivedAt", "receivedTick"}:
+                raise ValueError("本机回执记录不完整。")
+            received, first_tick = record["receivedAt"], record["receivedTick"]
+            if any(type(v) not in (int, float) or not 0 <= v < 1e12 for v in (received, first_tick)):
+                raise ValueError("本机回执时间记录无效。")
+        else:
+            # Old G7 profiles wrote the unmodified guest receipt. Anchor
+            # it once to the original file's host write time.
+            received = self.receipt_path.stat().st_mtime
+            first_tick = tick - (now - received)
+        return receipt, stamp, received, first_tick, not wrapped
+
     def accept_receipt(self, receipt, persist=True):
         with self.mutex:
             if self.online or self._hold_path.exists() or self._receipt_review_path.exists():
                 raise ValueError("请先断网并确认保护状态。")
             self._require_config()
-            self.expires = 0
-            self.verification["guest"] = check(False, "请重新导入 G7 回执。")
-            g7.check_receipt(self.target, receipt)
-            stamp = datetime.strptime(receipt["checkedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            if self.last_receipt and stamp < self.last_receipt:
-                raise ValueError("不能使用更早的回执。")
-            if persist:
-                settings.atomic_write(self.receipt_path, json.dumps(receipt).encode())
+            now, tick = time.time(), self.clock()
+            migrate = False
+            try:
+                if persist:
+                    # Import metadata is host-only. Never trust a time anchor
+                    # submitted by the guest or browser.
+                    stamp = g7.receipt_stamp(self.target, receipt)
+                    received, first_tick = now, tick
+                else:
+                    receipt, stamp, received, first_tick, migrate = self._saved_receipt(receipt, now, tick)
+                deadline = g7.receipt_deadline(stamp, received)
+                if self.last_receipt and stamp < self.last_receipt:
+                    raise ValueError("不能使用更早的回执。")
+                if persist and stamp == self._unconfirmed_stamp:
+                    raise ValueError("这份回执无法确认，请在来宾重新核验。")
+                if stamp == self.last_receipt:
+                    if self._fresh():
+                        return
+                    raise ValueError("这份回执已失效，请在来宾重新核验。")
+                if not persist:
+                    # Retain the timestamp floor even when the stored host
+                    # deadline has elapsed before the guest's skewed deadline.
+                    self.last_receipt = stamp
+                    self._unconfirmed_stamp = None
+                    if os.path.lexists(self._pending_receipt):
+                        raise ValueError("上次回执写入未完成。")
+                expires = first_tick + (deadline - received)
+                if not _receipt_left(received, first_tick, deadline, expires, now, tick):
+                    raise ValueError("回执已过期或时钟异常，请在来宾重新核验。")
+            except ValueError as exc:
+                if persist and self._fresh():
+                    raise ValueError(f"{exc} 当前仍使用原有效回执，截止时间不变。") from None
+                raise
+            if persist or migrate:
+                self._save_receipt(receipt, received, first_tick)
+            self._unconfirmed_stamp = None
             self.last_receipt = stamp
-            self.wall_deadline = stamp.timestamp() + 900
-            self.expires = self.clock() + min(900, self.wall_deadline-time.time())
+            self._received, self._received_tick = received, first_tick
+            self.wall_deadline, self.expires = deadline, expires
+            if not self._fresh():
+                self.verification["guest"] = check(False, "回执已失效。")
+                raise ValueError("回执已失效，请在来宾重新核验。")
             self.verification["guest"] = check(True, "G7 回执匹配", clockSkew=False,
                                                guestBuild=7, platform="Windows")
 
@@ -476,6 +565,12 @@ class G7Controller(Controller):
                 return self._switch_action(action, payload)
             if action in ("start", "probe") and not self._fresh():
                 raise ValueError("请在来宾重新核验并导入 G7 回执。")
+            if action == "guest":
+                previous = self.last_receipt
+                result = super().perform(action, payload)
+                if previous == self.last_receipt:
+                    return "仍在使用同一份 G7 回执，截止时间不变。"
+                return result
             if action in ("harden", "undo-host"):
                 if self.online or payload.get("disconnected") is not True:
                     raise ValueError("请先锁网，并确认虚拟网线已断开。")
@@ -489,8 +584,9 @@ class G7Controller(Controller):
         with self.mutex:
             s = super().state()
             cfg, v = s["config"], s["verification"]
-            remaining = max(0, int(min(self.expires-self.clock(), getattr(self, "wall_deadline", 0)-time.time())))
-            if not self._fresh():
+            left = self._remaining()
+            remaining = int(left)
+            if not left:
                 v["guest"] = check(False, "请导入 15 分钟内的 G7 回执。")
             proxy = {key: _proxy_view(self.config[key]) for key in ("upstream", "secondHop")}
             status = s["status"]

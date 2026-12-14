@@ -35,7 +35,7 @@ class ChangeTests(unittest.TestCase):
         c = self.c
         receipt = {k:c.deploy.spec[k] for k in ("pairingId", "listenIp", "listenPort", "guestIp")}
         c.perform("guest", {"receipt":dict(receipt, schema=1, platform="Windows", installed=True)})
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         self.assertTrue(c.online)
 
     def draft(self, *domains, selected=()):
@@ -272,7 +272,7 @@ class ChangeTests(unittest.TestCase):
             self.assertTrue(spec["removalOnly"])
             self.assertEqual(spec["pairingId"],original["pairingId"])
             self.assertNotIn("upstream",spec)
-        restored.perform("start", {"revision":restored.revision})
+        restored.perform("start", {"revision":restored._start_revision()})
         with self.assertRaisesRegex(ValueError,"锁定"):
             restored.perform("removal-kit", {"revision":restored.revision})
 

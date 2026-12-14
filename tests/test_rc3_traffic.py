@@ -87,7 +87,8 @@ class ObserverActions(unittest.TestCase):
         self.ctrl = Controller(self.dir,FakeDeploy(),MonitorEngine,False)
 
     def perform(self,action,**args):
-        return self.ctrl.perform(action,dict(revision=self.ctrl.revision, **args))
+        rev = self.ctrl._start_revision() if action == "start" else self.ctrl.revision
+        return self.ctrl.perform(action,dict(revision=rev, **args))
 
     def enroll(self):
         self.perform("kit")

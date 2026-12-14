@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
-from controller import Controller
+from controller import Controller, RevisionConflict
 from settings import DEFAULT, display, validate
 
 
@@ -59,25 +59,55 @@ class ControlTest(unittest.TestCase):
     def test_only_start_with_preflight_then_relock(self):
         c = self.ctrl
         self.assertFalse(c.state()["status"]["online"])
-        with self.assertRaises(ValueError): c.perform("start", {"revision":c.revision})
+        with self.assertRaises(ValueError): c.perform("start", {"revision":c._start_revision()})
         with self.assertRaises(ValueError): c.perform("guest", {"confirmed": True})
         self.enroll()
         self.deploy.healthy = False
-        with self.assertRaises(ValueError): c.perform("start", {"revision":c.revision})
+        with self.assertRaises(ValueError): c.perform("start", {"revision":c._start_revision()})
         self.deploy.healthy = True
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         self.assertTrue(c.state()["status"]["online"])
         c.perform("stop", {})
         self.assertFalse(c.state()["status"]["online"])
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         self.deploy.healthy = False
         with self.assertRaises(ValueError): c.perform("audit", {})
         self.assertFalse(c.state()["status"]["online"])
 
+    def test_delayed_start_after_stop_needs_new_approval_but_drafts_stay_valid(self):
+        c = self.ctrl
+        self.enroll()
+        shown = c.state()
+        c.perform("stop", {})
+        current = c.state()
+        self.assertEqual(shown["revision"], current["revision"])
+        self.assertNotEqual(shown["startRevision"], current["startRevision"])
+        for stale in (shown["startRevision"], shown["revision"], None):
+            with self.assertRaises(RevisionConflict):
+                c.perform("start", {"revision": stale})
+            self.assertFalse(c.online or c.engine.live)
+        c.perform("start", {"revision": current["startRevision"]})
+        self.assertTrue(c.online and c.engine.live)
+        c.perform("stop", {})
+
+    def test_listener_loss_locks_and_cannot_interrupt_the_next_session(self):
+        c = self.ctrl
+        self.enroll()
+        c.perform("start", {"revision": c.state()["startRevision"]})
+        callback = c.engine.link_failure
+        callback("firstHop", "ingress")
+        self.assertFalse(c.online or c.engine.live)
+        self.assertEqual(c.last_lock["failedStage"], "ingress")
+        self.assertEqual(c.verification["upstream"]["failedStage"], "ingress")
+        c.perform("start", {"revision": c.state()["startRevision"]})
+        callback("firstHop", "ingress")
+        self.assertTrue(c.online and c.engine.live)
+        c.perform("stop", {})
+
     def test_persist_without_auto_online_and_invalidate_receipt(self):
         c = self.ctrl
         old = self.enroll()
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         reopened = Controller(self.dir, self.deploy, FakeEngine, False)
         self.assertFalse(reopened.state()["status"]["online"])
         self.assertTrue(reopened.state()["verification"]["guest"]["ok"])
@@ -175,7 +205,7 @@ class ControlTest(unittest.TestCase):
                             for row in state["ruleCatalog"]))
         selected = ["js.hcaptcha.com", "claude.ai"]
         self.assertLessEqual(set(selected), {row["id"] for row in state["ruleCatalog"]})
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         c.perform("save", {**state["config"], "revision":state["revision"], "allowedRuleIds": selected})
         self.assertFalse(c.state()["status"]["online"])
         self.assertTrue(c.state()["verification"]["guest"]["ok"])
@@ -201,7 +231,7 @@ class ControlTest(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
     def test_manual_proxy_change_relocks_preserves_pairing_and_hides_fixed_relay_login(self):
         self.enroll()
-        self.ctrl.perform("start", {"revision":self.ctrl.revision})
+        self.ctrl.perform("start", {"revision":self.ctrl._start_revision()})
         old_pairing = self.ctrl.pairing
         hop = dict(scheme="socks5",host="8.8.8.8",port=1080,username="fixture-user",password="fixture-secret")
         draft = dict(display(self.ctrl.config), secondHop=hop)
@@ -230,7 +260,7 @@ class ControlTest(unittest.TestCase):
         self.enroll()
         self.ctrl.db_path = self.dir/"bad.csv"
         self.ctrl.db_path.write_bytes(b"0.0.0.0,255.255.255.255,US")
-        with self.assertRaises(ValueError): self.ctrl.perform("start", {"revision":self.ctrl.revision})
+        with self.assertRaises(ValueError): self.ctrl.perform("start", {"revision":self.ctrl._start_revision()})
         self.assertFalse(self.ctrl.state()["status"]["running"])
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
@@ -252,7 +282,7 @@ class ControlTest(unittest.TestCase):
         c.perform("region", {"enabled":False, "revision":c.revision})
         self.assertFalse(c.state()["status"]["online"])
         self.enroll()
-        c.perform("start", {"revision":c.revision})
+        c.perform("start", {"revision":c._start_revision()})
         c.perform("region", {"enabled":True, "revision":c.revision})
         self.assertTrue(c.state()["status"]["online"])
         self.deploy.healthy = False

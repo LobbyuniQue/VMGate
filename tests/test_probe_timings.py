@@ -8,6 +8,35 @@ from contextlib import ExitStack
 from unittest import mock
 
 from test_strict_core import core, output_stream, strict_session
+from controller import _probe_details
+
+
+class ProbeAuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_http_and_socks_denials_report_only_the_relevant_hop(self):
+        for stage, response in (
+            ("firstHop", b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Private: sensitive\r\n\r\n"),
+            ("secondHop", b"HTTP/1.1 200 Connection established\r\n\r\n\x05\xff"),
+        ):
+            with self.subTest(stage=stage):
+                session = strict_session()
+                self.addCleanup(session.cancel)
+                reader = asyncio.StreamReader()
+                reader.feed_data(response)
+                reader.feed_eof()
+                with mock.patch.object(asyncio, "open_connection", return_value=(reader, output_stream())):
+                    with self.assertRaises(core.ProbeError) as raised:
+                        await core._probe(session)
+                details = _probe_details(raised.exception)
+                self.assertEqual(details["failedStage"], stage)
+                self.assertEqual(details["failureCode"], "auth")
+                self.assertEqual(set(details), {"failedStage", "timingsMs", "failureCode"})
+                self.assertNotIn("sensitive", repr(details) + str(raised.exception))
+                self.assertFalse(session.writers)
+
+    def test_non_auth_failures_never_forward_free_form_codes(self):
+        for stage, code in (("firstHop", "sensitive"), ("dns", "auth"), ("exit", "auth")):
+            exc = core.ProbeError("invalid", stage, {}, failure_code=code)
+            self.assertNotIn("failureCode", _probe_details(exc))
 
 
 class ProbeTimingsTests(unittest.IsolatedAsyncioTestCase):

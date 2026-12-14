@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 import installer
+import msi_audit
 from build import G6_FILES, check_release, release_identity, stable_number
 from win_icon import icon
 
@@ -42,6 +43,33 @@ class InstallerTest(unittest.TestCase):
         self.assertIn('AssemblyInformationalVersion("' + installer.VERSION[1:] + '")', launcher)
         self.assertIn('"-B ', launcher)
 
+    def test_stable_installer_reads_back_identity_and_each_component(self):
+        self.assertEqual(installer.product("1.4.0"), "{E2DC378E-B08C-5AA4-9FED-93824633BAC2}")
+        properties = dict(ProductVersion="1.4.0", ProductCode=installer.product("1.4.0"),
+                          UpgradeCode="{5F2D1649-E5A0-4B41-8A95-A88CE0319EAC}")
+        sizes = {"VMGate.exe":100, "runtime/python.exe":200,
+                 "runtime/pythonw.exe":300, "app/experimental/G7Switch.exe":400}
+        rows = list(msi_audit.expected_files(sizes))
+        msi_audit.check_tables("1.4.0", sizes, properties, rows)
+        for field in properties:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                msi_audit.check_tables("1.4.0", sizes, dict(properties, **{field:"wrong"}), rows)
+        for damaged in (rows[:-1], rows + [rows[0]], [rows[0], *rows[:-1]],
+                        [(*rows[0][:2], "OtherFolder", *rows[0][3:]), *rows[1:]]):
+            with self.assertRaisesRegex(ValueError, "components"):
+                msi_audit.check_tables("1.4.0", sizes, properties, damaged)
+
+    def test_selector_is_unprivileged_until_mode_selection(self):
+        def privilege(name):
+            xml = ET.parse(ROOT / "packaging" / name)
+            return xml.find(".//{*}requestedExecutionLevel").get("level")
+        self.assertEqual(privilege("selector.manifest"), "asInvoker")
+        self.assertEqual(privilege("launcher.manifest"), "requireAdministrator")
+        cmd = (ROOT / "experimental/VMGate-G7.cmd").read_text("ascii").splitlines()
+        self.assertEqual(cmd, ["@echo off", "setlocal", 'start "" "%~dp0VMGate.exe" --g7'])
+        self.assertIn("配置并检查", (ROOT / "packaging/VMGate.wxs").read_text("utf-8"))
+        self.assertIn("原程序路径", (ROOT / "packaging/Uninstall.cs").read_text("utf-8"))
+
     def test_preview_tracks_the_stable_family_and_numbering_resets_after_promotion(self):
         baseline = ("v1.3", "v1.3.1")
         self.assertEqual(release_identity(baseline), ("v1.3.1", "1.3.1.0"))
@@ -73,14 +101,15 @@ class InstallerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             files=("host_version.py","deploy/kit.py", *("deploy/"+name for name in G6_FILES),
-                   "packaging/Launcher.cs","ui/index.html")
+                   "packaging/Launcher.cs","ui/index.html","ui/g7.html","ui/g7-setup.html")
             for name in files:
                 (folder/name).parent.mkdir(exist_ok=True)
                 (folder/name).write_bytes((ROOT/name).read_bytes())
             base, numeric=check_release(folder,installer.VERSION)
             for name,old in (("packaging/Launcher.cs",numeric),
                              ("packaging/Launcher.cs",'Version("'+installer.VERSION[1:]+'")'),
-                             ("ui/index.html",'>'+installer.VERSION+'</small>')):
+                             ("ui/index.html",'>'+installer.VERSION+'</small>'),
+                             ("ui/g7.html",installer.VERSION), ("ui/g7-setup.html",installer.VERSION)):
                 with self.subTest(name=name, value=old):
                     data=(ROOT/name).read_text("utf-8")
                     self.assertIn(old,data)

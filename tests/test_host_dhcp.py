@@ -52,6 +52,14 @@ class HostDhcpTest(unittest.TestCase):
         with patch.object(kit.subprocess, "run", return_value=response):
             return kit.audit_host(CONFIG)
 
+    def test_moved_program_recommends_repair_without_exposing_paths(self):
+        for key in ("ruleGateway", "ruleDNS"):
+            result = self.translated({"lease": dict(id=key, ok=False, reason="programMismatch")})
+            item = result["checks"][0]
+            self.assertEqual(item["detail"], result["message"])
+            self.assertIn("安装位置", item["detail"])
+            self.assertIn("断开虚拟网线", item["detail"])
+
     def test_pool_reservation_and_success(self):
         inside = SCOPE.replace("192.168.163.128", "192.168.163.20")
         reserved = "host example { fixed-address 192.168.163.22, 192.168.163.20; }"

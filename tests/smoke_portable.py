@@ -94,6 +94,15 @@ def smoke(root, *, rules_only=False):
                 assert "Windows-Remove.cmd" in removal.namelist() and "Windows-Setup.cmd" not in removal.namelist()
                 assert "upstream" not in spec and "secondHop" not in spec
             print("Packaged review, history and separate guest removal archive OK.")
+            before_stop = state
+            status, _, data = req("POST", "/api/stop", credentials, b"{}")
+            state = json.loads(data)["state"]
+            assert status == 200 and state["revision"] == before_stop["revision"]
+            assert state["startRevision"] != before_stop["startRevision"]
+            stale = json.dumps({"revision": before_stop["startRevision"]}).encode()
+            status, _, data = req("POST", "/api/start", credentials, stale)
+            assert status == 409 and not json.loads(data)["state"]["status"]["running"]
+            print("An overtaken start request is rejected after an emergency lock.")
             if rules_only:
                 assert req("POST","/api/quit",credentials,b"{}")[0]==200
                 assert p.wait(timeout=10)==0
@@ -112,7 +121,7 @@ def smoke(root, *, rules_only=False):
                     assert not spec["removalOnly"] and spec["guestBuild"]==state["guestBuild"]
                     assert f"VMGate-Guest-Remove-G{state['guestBuild']}.zip" in guest.namelist()
                     print("Portable UI and protected-host guest ZIP OK.")
-            status, _, data = req("POST","/api/start", credentials,json.dumps({"revision":state["revision"]}).encode())
+            status, _, data = req("POST","/api/start", credentials,json.dumps({"revision":state["startRevision"]}).encode())
             assert status == 400 and not json.loads(data)["state"]["status"]["running"]
             status, _, data = req("POST","/api/probe", credentials,b"{}")
             result = json.loads(data)

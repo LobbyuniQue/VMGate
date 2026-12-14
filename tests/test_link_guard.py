@@ -29,7 +29,7 @@ class SafetyTests(unittest.TestCase):
         self.c.link_snapshot = self.link
 
     def start(self):
-        self.c.perform("start", {"revision": self.c.revision})
+        self.c.perform("start", {"revision": self.c._start_revision()})
 
     def test_live_auth_failure_guides_to_credentials_without_exposing_details(self):
         self.start()

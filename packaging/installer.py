@@ -2,7 +2,6 @@
 import argparse
 import hashlib
 from pathlib import Path
-import re
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
@@ -10,21 +9,11 @@ import zipfile
 import os
 
 from build import ROOT, VERSION, stable_number
+from msi_audit import FAMILY, identifier, product
 from verify import PORTABLE, INSTALLER, UNINSTALLER, verify
 
 WIX_SHA = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
-FAMILY = uuid.UUID("5f2d1649-e5a0-4b41-8a95-a88ce0319eac")
 WIX_NS = "http://schemas.microsoft.com/wix/2006/wi"
-
-
-def product(version):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("The stable MSI requires a numeric major.minor.patch version.")
-    return "{" + str(uuid.uuid5(FAMILY, "stable/" + version)).upper() + "}"
-
-
-def identifier(prefix, relative):
-    return prefix + hashlib.sha256(relative.casefold().encode()).hexdigest()[:30]
 
 
 def payload(base, uninstall):

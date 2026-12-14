@@ -7,7 +7,9 @@ import tarfile
 import zipfile
 
 from build import (APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release,
-                   G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp)
+                   G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp, launcher_stamp,
+                   stable_number)
+from msi_audit import verify_msi
 
 PORTABLE = "VMGate-Windows-x64"
 WINDOWS = PORTABLE + ".zip"
@@ -58,8 +60,7 @@ def verify(out, runtime):
     windows[G7_HELPER] = g7_source(base, G7_HELPER)
     stamp = helper_stamp(g7_source(ROOT, G7_SOURCE), windows[G7_HELPER])
     launcher = (base / "VMGate.exe").read_bytes()
-    if not launcher.startswith(b"MZ"):
-        raise ValueError("Missing Windows launcher.")
+    selector = launcher_stamp(ROOT, launcher)
     windows["VMGate.exe"] = launcher
     windows["runtime/python314._pth"] = b"python314.zip\r\n.\r\n../app\r\n"
     require_names([p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file()], windows)
@@ -71,6 +72,8 @@ def verify(out, runtime):
             name = entry.filename.split("/", 1)[1]
             if name == G7_HELPER and entry.comment != stamp:
                 raise ValueError("G7 helper or source digest differs from this build.")
+            if name == "VMGate.exe" and entry.comment != selector:
+                raise ValueError("Windows launcher or source digest differs from this build.")
             expected = windows[name]
             path = base / name
             if path.is_symlink() or base.resolve() not in path.resolve().parents or path.read_bytes() != expected:
@@ -87,6 +90,9 @@ def verify(out, runtime):
                 if stream.read(len(magic)) != magic:
                     raise ValueError("Unexpected installer type.")
             artifacts.append(name)
+        sizes = {name:len(data) for name, data in windows.items()}
+        sizes[UNINSTALLER] = (out / UNINSTALLER).stat().st_size
+        verify_msi(out / INSTALLER, stable_number(VERSION), sizes)
     return "".join(f"{digest(out/name)}  {name}\n" for name in artifacts)
 
 

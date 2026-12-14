@@ -72,6 +72,56 @@ class PairingTests(unittest.TestCase):
             self.action("enroll-g7", guestIp="172.19.2.21")
         self.assertFalse((self.root/"paired").exists())
 
+    def test_interrupted_staging_survives_reopen_without_becoming_the_pairing(self):
+        self.panel.close()
+        legacy = self.root/"tmp12x_5678"/"paired"
+        legacy.mkdir(parents=True)
+        (legacy/"config.json").write_bytes(b"old config")
+        (legacy/"tmp12345678").write_bytes(b"in progress")
+        partial = self.root/".g7-stage-12345678"
+        partial.mkdir()
+        self.panel = setup.open_panel(self.root, background=False)
+        self.addCleanup(self.panel.close)
+        self.assertTrue(self.panel.web_guest_setup)
+        self.action("detect-g7")
+        self.action("enroll-g7", guestIp="172.19.2.21")
+        actual = self.panel.actual
+        self.assertFalse(actual.online)
+        self.panel.close()
+        reopened = setup.open_panel(self.root, background=False)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.pairing, actual.pairing)
+        self.assertTrue(partial.is_dir())
+        self.assertEqual((legacy/"config.json").read_bytes(), b"old config")
+        self.assertEqual((legacy/"tmp12345678").read_bytes(), b"in progress")
+
+    def test_temporary_name_alone_never_authorizes_an_unknown_directory(self):
+        empty_root = self.root/"unknown"
+        (empty_root/"tmp12345678").mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            setup.open_panel(empty_root, background=False)
+        (empty_root/".g7-panel").write_bytes(b"foreign data")
+        with self.assertRaises(ValueError):
+            setup.open_panel(empty_root, background=False)
+        self.assertEqual((empty_root/".g7-panel").read_bytes(), b"foreign data")
+        (empty_root/".g7-panel").write_bytes(b"1")
+        unknown = empty_root/"tmp12345678"/"paired"/"user.txt"
+        unknown.parent.mkdir()
+        unknown.write_bytes(b"keep")
+        with self.assertRaises(ValueError):
+            setup.open_panel(empty_root, background=False)
+        self.assertEqual(unknown.read_bytes(), b"keep")
+
+    def test_existing_pairing_is_never_replaced_after_detection(self):
+        self.action("detect-g7")
+        existing = self.root/"paired"
+        existing.mkdir()
+        (existing/"user.txt").write_bytes(b"keep")
+        with self.assertRaises(ValueError):
+            self.action("enroll-g7", guestIp="172.19.2.21")
+        self.assertEqual([p.name for p in existing.iterdir()], ["user.txt"])
+        self.assertEqual((existing/"user.txt").read_bytes(), b"keep")
+
     def test_first_run_locked_reopen_and_kit(self):
         self.action("detect-g7")
         self.action("enroll-g7", guestIp="172.19.2.21")

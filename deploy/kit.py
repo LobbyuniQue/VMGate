@@ -119,6 +119,12 @@ def _call(mode, config=None, *, web_guest=False):
             item["label"] = LABELS.get(item.get("id"), item.get("label", ""))
             if web_guest and item.get("id") == "ruleUDP":
                 item["label"] = "非 DNS 的 UDP 入口阻断"
+            if (item.get("id") in ("ruleGateway", "ruleDNS") and not item.get("ok")
+                    and item.get("reason") == "programMismatch"):
+                item["detail"] = ("防火墙规则绑定的程序与当前安装位置不符。请断开虚拟网线，"
+                                  "退出旧版，从当前版本重新配置宿主隔离并检查。")
+                if message == "Host isolation incomplete":
+                    message = item["detail"]
             if item.get("id") == "staticLease" and item.get("reason"):
                 item["detail"] = _lease_detail(item, args["guest"])
                 if not item.get("ok") and message in (

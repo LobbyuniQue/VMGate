@@ -1,5 +1,5 @@
 """G7 host console checks. No VM, packet transmission or policy writes."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -60,6 +60,138 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(c.state()["verification"]["guest"]["ok"])
         self.assertEqual(c.state()["lastLock"]["lockReason"], "receiptExpired")
         self.assertFalse(c.online)
+
+    def timed(self):
+        self.base = 1800000000
+        self.wall, self.tick = self.base, 10000
+        self.ctrl.clock = lambda: self.tick
+        self.enterContext(patch("experimental.g7_console.time")).time.side_effect = lambda: self.wall
+        return self.ctrl
+
+    def at(self, seconds):
+        stamp = datetime.fromtimestamp(self.base + seconds, timezone.utc)
+        return dict(self.receipt, checkedAt=stamp.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+    def advance(self, seconds):
+        self.wall += seconds
+        self.tick += seconds
+
+    def reopen(self):
+        self.ctrl.close()
+        self.ctrl = G7Controller(self.ctrl.directory, background=False, clock=lambda: self.tick)
+        self.addCleanup(self.ctrl.close)
+        self.assertFalse(self.ctrl.online)
+        return self.ctrl
+
+    def test_receipt_positive_skew_duplicate_and_restart_keep_first_deadline(self):
+        c = self.timed()
+        receipt = self.at(119)
+        c.accept_receipt(receipt)
+        self.assertEqual(c.state()["remaining"], 900)
+        fixed = c.expires, c.wall_deadline, c.receipt_path.read_bytes(), c._start_revision()
+        self.advance(119)
+        with patch.object(settings, "atomic_write") as write:
+            result = c.perform("guest", dict(receipt=receipt, revision=c.revision))
+            self.assertIn("截止时间不变", result)
+            write.assert_not_called()
+        self.assertEqual(fixed, (c.expires, c.wall_deadline, c.receipt_path.read_bytes(), c._start_revision()))
+        c = self.reopen()
+        self.assertEqual(c.state()["remaining"], 781)
+        self.advance(781)
+        self.assertFalse(c._fresh())
+        for restart in (False, True):
+            instance = self.reopen() if restart else c
+            with self.assertRaises(ValueError):
+                instance.accept_receipt(receipt)
+            self.assertFalse(instance.state()["verification"]["guest"]["ok"])
+        self.ctrl.accept_receipt(self.at(900))
+        self.assertEqual(self.ctrl.state()["remaining"], 900)
+
+    def test_receipt_bad_replacements_preserve_valid_state_and_do_not_renew(self):
+        c = self.timed()
+        c.accept_receipt(self.at(-100))
+        original = c.receipt_path.read_bytes()
+        self.advance(40)
+        for bad in (self.at(-101), self.at(-860), self.at(161), dict(self.at(1), defaultRoute=True),
+                    dict(self.at(1), receivedAt=self.wall), json.loads(original)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "原有效回执"):
+                c.accept_receipt(bad)
+            self.assertEqual(c.receipt_path.read_bytes(), original)
+            self.assertTrue(c.state()["verification"]["guest"]["ok"])
+            self.assertEqual(c.state()["remaining"], 760)
+        self.assertEqual(self.reopen().state()["remaining"], 760)
+
+    def test_receipt_legacy_pairing_uses_host_write_time_once(self):
+        c = self.timed()
+        prior = {p: p.read_bytes() for p in (c.config_path, c._vm_path, c.directory/"g7.json")}
+        receipt = self.at(119)
+        c.receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        os.utime(c.receipt_path, (self.wall, self.wall))
+        self.advance(119)
+        c = self.reopen()
+        self.assertEqual(c.state()["remaining"], 781)
+        saved = json.loads(c.receipt_path.read_bytes())
+        self.assertEqual(saved["receivedAt"], self.base)
+        self.assertEqual(saved["g7Receipt"], receipt)
+        self.advance(20)
+        self.assertEqual(self.reopen().state()["remaining"], 761)
+        self.assertEqual(prior, {p: p.read_bytes() for p in prior})
+
+    def test_receipt_rollback_or_reset_requires_guest_recheck(self):
+        c = self.timed()
+        c.accept_receipt(self.at(0))
+        self.advance(120)
+        self.wall -= 70
+        self.assertFalse(c._fresh())
+        c = self.reopen()
+        self.assertFalse(c._fresh())
+        with self.assertRaises(ValueError):
+            c.accept_receipt(self.at(0))
+        c.accept_receipt(self.at(50))
+        self.assertTrue(c._fresh())
+        self.tick = 10
+        self.assertFalse(self.reopen()._fresh())
+
+    def test_receipt_write_error_never_revives_old_file(self):
+        c = self.timed()
+        c.accept_receipt(self.at(0))
+        old = c.receipt_path.read_bytes()
+        self.advance(3)
+        with patch.object(settings, "atomic_write", side_effect=OSError), self.assertRaisesRegex(
+                ValueError, "保存未完成"):
+            c.accept_receipt(self.at(3))
+        self.assertEqual(old, c.receipt_path.read_bytes())
+        self.assertFalse(c._fresh())
+        c = self.reopen()
+        self.assertFalse(c.state()["verification"]["guest"]["ok"])
+        with self.assertRaises(ValueError):
+            c.accept_receipt(self.at(0))
+        self.advance(1)
+        c.accept_receipt(self.at(4))
+        self.assertFalse(c._pending_receipt.exists())
+        self.assertTrue(self.reopen()._fresh())
+
+    def test_receipt_invalid_host_anchors_and_late_commit_are_rejected(self):
+        c = self.timed()
+        c.accept_receipt(self.at(-899))
+        valid = json.loads(c.receipt_path.read_bytes())
+        for changes in (dict(receivedAt=True), dict(receivedTick=-1), dict(receivedAt=float("nan")),
+                        dict(receivedTick=self.tick+1), dict(receivedAt=self.wall+1), dict(extra=True)):
+            c.receipt_path.write_text(json.dumps(dict(valid, **changes)), encoding="utf-8")
+            c = self.reopen()
+            self.assertFalse(c._fresh())
+            with self.assertRaises(ValueError):
+                c.accept_receipt(self.at(-899))
+        saved = settings.atomic_write
+
+        def delayed(*args):
+            saved(*args)
+            self.advance(3)
+
+        with patch.object(settings, "atomic_write", side_effect=delayed), self.assertRaises(ValueError):
+            c.accept_receipt(self.at(-898))
+        self.assertFalse(c._fresh())
+        self.assertFalse(self.reopen()._fresh())
 
     def test_classic_operations_and_wrong_receipts_are_denied(self):
         c = self.ctrl
@@ -203,14 +335,16 @@ class ConsoleTests(unittest.TestCase):
             c.perform("stop", {})
             return dict(ok=True, exitCountry="US")
         with patch.object(c, "audit", return_value={"ok": True}), patch.object(c, "_confirm_vm"):
-            for simulate in (probe_failure, expire, cancel):
-                c.accept_receipt(self.receipt)
+            now = datetime.now(timezone.utc)
+            for index, simulate in enumerate((probe_failure, expire, cancel), 1):
+                stamp = (now + timedelta(seconds=index)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                c.accept_receipt(dict(self.receipt, checkedAt=stamp))
                 with patch.object(c.engine, "probe", side_effect=simulate), self.assertRaises(ValueError):
                     c.perform("save", request)
                 self.assertEqual(original, c.config_path.read_bytes())
                 self.assertEqual(request["revision"], c.revision)
                 self.assertFalse(c.online)
-            c.accept_receipt(self.receipt)
+            c.accept_receipt(dict(self.receipt, checkedAt=stamp))
             with patch.object(c.engine, "probe", return_value=dict(ok=True, exitCountry="US")):
                 c.perform("save", request)
             self.assertTrue(c.verification["upstream"]["ok"])

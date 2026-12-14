@@ -89,7 +89,7 @@ def check(mode):
                           port=address[1], regional=False)
             with patch.object(core.Config, "read", return_value=cfg), \
                     patch.object(core, "_probe", AsyncMock(return_value={"ok": True})):
-                c.perform("start", {"revision": c.revision})
+                c.perform("start", {"revision": c._start_revision()})
             assert c._admit() and c.state()["health"]["heartbeatActive"]
             # Simulate a stuck slow audit, with no browser running.
             with c.operation, socket.create_connection(address, 3) as client, contextlib.ExitStack() as others:

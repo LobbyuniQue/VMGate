@@ -82,8 +82,18 @@ class GuestPackages(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "frozen G6"):
                     check(root, previews[-1])
                 (deploy/name).write_bytes(original)
-            # Simulate a future stable release in the fixture, then a host-only RC.
-            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.4", "v1.4-rc.1")):
+            # v1.4.0 adds an independent Windows kit. The classic ledger stays
+            # frozen, even when the stable tag omits the trailing zero.
+            for tag in ("v1.4", "v1.4.0"):
+                write(previews + (tag,))
+                self.assertEqual(check(root, tag), (6, tag, "1.4.0.0"))
+                write(previews + (tag, "v1.4-rc.1"))
+                self.assertEqual(check(root, "v1.4-rc.1"), (6, tag, "1.4.0.1"))
+                write(previews + (tag,), guests + (tag,))
+                with self.assertRaises(ValueError):
+                    check(root, tag)
+            # Simulate a future classic Guest advance, then a host-only RC.
+            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.5", "v1.5-rc.1")):
                 write(previews + (stable,), guests + (stable,))
                 (deploy/"guest-windows.ps1").write_text("$guestBuild=7\n")
                 (deploy/"linux-setup.sh").write_text("GUEST_BUILD = 6\n")
