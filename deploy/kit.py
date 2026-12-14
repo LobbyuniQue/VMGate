@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 LABELS = {
     "adapter":"隔离网卡与地址", "ics":"Windows Internet 连接共享", "bridge":"桥接绑定",
     "nat":"Windows NAT 重叠网段", "hns":"Hyper-V 托管网络", "firewall":"防火墙配置文件",
-    "forwarding":"IPv4 / IPv6 转发", "ruleTCP":"其他 TCP 入口阻断",
+    "forwarding":"IPv4 / IPv6 转发", "ruleTCP":"其他 TCP 入口阻断", "ruleDNS":"来宾专用 DNS 入口",
     "ruleUDP":"UDP 入口阻断", "ruleGateway":"指定网关端口放行", "ready":"维护锁已解除",
     "staticLease":"来宾固定 IP 与 DHCP",
     "listener":"网关端口归属",
@@ -76,7 +76,9 @@ def _lease_detail(item, guest):
     }.get(item.get("stage"), "无法核实 VMware DHCP 配置，请检查后重试。")
 
 
-def _call(mode, config=None):
+def _call(mode, config=None, *, web_guest=False):
+    if web_guest and os.name != "nt":
+        raise ValueError("G7 需要 Windows 宿主机")
     if sys.platform.startswith("linux"):
         from . import linux_host
         if mode == "Inventory":
@@ -96,6 +98,9 @@ def _call(mode, config=None):
         if mode in ("Harden", "Undo") and config.get("expectedAdapterGuid"):
             args["expectedAdapterGuid"] = config["expectedAdapterGuid"]
         args["id"] = hashlib.sha256(f"{alias.lower()}|{args['guest']}".encode()).hexdigest()[:18]
+        if web_guest:
+            args["webGuest"] = True
+            args["expectedAdapterGuid"] = config["expectedAdapterGuid"]
         args["ownerPid"] = os.getpid()
         args["program"] = str(Path(sys.executable).resolve())
     ps = Path(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
@@ -112,6 +117,8 @@ def _call(mode, config=None):
         message = data.get("message", "")
         for item in data.get("checks", []):
             item["label"] = LABELS.get(item.get("id"), item.get("label", ""))
+            if web_guest and item.get("id") == "ruleUDP":
+                item["label"] = "非 DNS 的 UDP 入口阻断"
             if item.get("id") == "staticLease" and item.get("reason"):
                 item["detail"] = _lease_detail(item, args["guest"])
                 if not item.get("ok") and message in (

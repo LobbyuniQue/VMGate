@@ -136,8 +136,12 @@ function CheckLease($a){
 function Baseline($a){
  Check adapter 'Dedicated host adapter' ($a.hostOnly -and $a.up -and $a.ip -eq $c.gateway -and $a.prefix -eq $c.prefix) "$($a.platform) / $($a.device) / $($a.ip)/$($a.prefix)"
  try{
-  $other=@(Get-NetTCPConnection -State Listen | Where-Object {$_.LocalPort -eq $c.port -and $_.LocalAddress -in '0.0.0.0','::',$c.gateway -and $_.OwningProcess -ne $c.ownerPid})
-  Check listener 'Gateway port ownership' ($other.Count -eq 0) ("Unexpected TCP listeners: "+$other.Count)
+  $ports=if($c.webGuest){@(53,80,443)}else{@($c.port)}
+  $other=@(Get-NetTCPConnection -State Listen | Where-Object {$_.LocalPort -in $ports -and $_.LocalAddress -in '0.0.0.0','::',$c.gateway -and $_.OwningProcess -ne $c.ownerPid})
+  if($c.webGuest){
+   $other+=@(Get-NetUDPEndpoint | Where-Object {$_.LocalPort -eq 53 -and $_.LocalAddress -in '0.0.0.0','::',$c.gateway -and $_.OwningProcess -ne $c.ownerPid})
+  }
+  Check listener 'Gateway port ownership' ($other.Count -eq 0) ("Unexpected listeners: "+$other.Count)
  }catch{Check listener 'Gateway port ownership' $false $_.Exception.Message}
  if($a.platform -eq 'VMware'){CheckLease $a}
  try{
@@ -192,6 +196,14 @@ function Forwarding($a){
  Check forwarding 'IPv4/IPv6 forwarding' $disabled ($detail -join ' / ')
 }
 function Definitions{
+ if($c.webGuest){
+  return @(
+   [pscustomobject]@{tag='TCP';protocol='TCP';ports=@('1-52','54-79','81-442','444-65535');action='Block';address='Any'}
+   [pscustomobject]@{tag='UDP';protocol='UDP';ports=@('1-52','54-65535');action='Block';address='Any'}
+   [pscustomobject]@{tag='Gateway';protocol='TCP';ports=@('53','80','443');action='Allow';address=$c.gateway}
+   [pscustomobject]@{tag='DNS';protocol='UDP';ports=@('53');action='Allow';address=$c.gateway}
+  )
+ }
  $ports=@()
  if([int]$c.port -gt 1){$ports+=if([int]$c.port -eq 2){'1'}else{"1-$([int]$c.port-1)"}}
  if([int]$c.port -lt 65535){$ports+=if([int]$c.port -eq 65534){'65535'}else{"$([int]$c.port+1)-65535"}}
@@ -237,7 +249,9 @@ function HostResult($obj){
   $obj.adapterIdentity=[ordered]@{platform=$a.platform;device=$a.device;guid=$a.guid;index=$a.index}
   # Audit/Harden reuse the final readback. Undo starts a fresh read of both stores.
   if($null -eq $ruleOwners){$ruleOwners=@{}}
-  $records=foreach($tag in 'TCP','UDP','Gateway','Guard'){
+  $tags=@('TCP','UDP','Gateway','Guard')
+  if($c.webGuest){$tags+='DNS'}
+  $records=foreach($tag in $tags){
    foreach($store in 'ActiveStore','PersistentStore'){
     if(!$ruleOwners.ContainsKey("$tag/$store")){
      try{$null=ReadRule $tag $store}catch{$ruleOwners["$tag/$store"]='unknown'}
@@ -274,8 +288,9 @@ function RuleOK($def,$store){
  $int=$r|Get-NetFirewallInterfaceFilter
  $app=$r|Get-NetFirewallApplicationFilter
  $svc=$r|Get-NetFirewallServiceFilter
- $exe=if($def.tag -eq 'Gateway'){$c.program}else{'Any'}
+ $exe=if($def.action -eq 'Allow'){$c.program}else{'Any'}
  $protocol=[string]$port.Protocol
+ if($protocol -eq '256'){$protocol='Any'}
  if($protocol -eq '6'){$protocol='TCP'}elseif($protocol -eq '17'){$protocol='UDP'}
  return ($protocol -eq $def.protocol -and (FilterSet $port.LocalPort) -eq (FilterSet $def.ports) -and (FilterSet $port.RemotePort) -eq 'Any' -and
   (FilterSet $addr.LocalAddress) -eq $def.address -and (FilterSet $addr.RemoteAddress) -eq $c.guest -and
@@ -302,6 +317,7 @@ function AssertUndoTarget($def,$rules){
  $int=$r|Get-NetFirewallInterfaceFilter
  $protocol=[string]$port.Protocol
  if($protocol -eq '6'){$protocol='TCP'}elseif($protocol -eq '17'){$protocol='UDP'}
+ if($protocol -eq '256'){$protocol='Any'}
  if($r.Direction -ne 'Inbound' -or $r.Action -ne $def.action -or $protocol -ne $def.protocol -or
     (FilterSet $port.LocalPort) -ne (FilterSet $def.ports) -or (FilterSet $port.RemotePort) -ne 'Any' -or
     (FilterSet $addr.LocalAddress) -ne $def.address -or (FilterSet $addr.RemoteAddress) -ne $c.guest -or
@@ -317,7 +333,7 @@ function RemoveOwned($tag,$undoDef=$null){
  $rules[0]|Remove-NetFirewallRule
 }
 function AddRule($d){
- $exe=if($d.tag -eq 'Gateway'){$c.program}else{'Any'}
+ $exe=if($d.action -eq 'Allow'){$c.program}else{'Any'}
  New-NetFirewallRule -Name ($base+$d.tag) -DisplayName ($base+$d.tag) -Group $group -Direction Inbound -Enabled True -Profile Any -InterfaceAlias $c.alias -Protocol $d.protocol -LocalPort $d.ports -LocalAddress $d.address -RemoteAddress $c.guest -Program $exe -Action $d.action -PolicyStore PersistentStore | Out-Null
 }
 $ruleOwners=$null
@@ -329,13 +345,20 @@ try{
  $a=$sel[0]
  if($c.expectedAdapterGuid -and $a.guid -ne $c.expectedAdapterGuid){throw 'Selected adapter identity changed before maintenance.'}
  $base='VMGate-'+$c.id+'-';$group='VMGate managed guest boundary'
+ if($c.webGuest){
+  if($a.platform -ne 'VMware' -or $a.device -ne 'vmnet1' -or !$c.expectedAdapterGuid){throw 'Expected a pinned VMware VMnet1 adapter'}
+  $base='VMGate-G7-'+$c.id+'-'
+  $group='VMGate G7 web guest boundary'
+ }
  $defs=@(Definitions)
  $guardDef=[pscustomobject]@{tag='Guard';protocol='TCP';ports=@('Any');action='Block';address='Any'}
+ if($c.webGuest){$guardDef.protocol='Any'}
  Baseline $a
  if($Mode -eq 'Undo'){
   if(!($checks|Where-Object {$_.id -eq 'adapter' -and $_.ok})){throw 'Select the original Host-only adapter before restoring'}
   # Validate all names before the first removal. Remove the gateway allow first.
   $allDefs=@($defs[2],$defs[0],$defs[1],$guardDef)
+  if($c.webGuest){$allDefs=@($defs[3])+$allDefs}
   foreach($d in $allDefs){
    foreach($store in 'ActiveStore','PersistentStore'){
     AssertUndoTarget $d @(ReadRule $d.tag $store)

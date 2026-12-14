@@ -21,6 +21,8 @@ class HostHardenTest(unittest.TestCase):
         self.assertNotRegex(source, r"\b(?!Mock)\w+-Net")
         request = dict(alias="VMnet1", id="test", guest="192.168.163.20", prefix=24,
                        gateway="192.168.163.1", port=18443, program=r"C:\Test\gateway.exe")
+        if fault == "web":
+            request.update(webGuest=True, expectedAdapterGuid="1e58eac0-18b9-4008-a880-d503454e02ee")
         if fault == "recreated":
             request["expectedAdapterGuid"] = "c598d1aa-d903-4496-83de-5eb2ec17c503"
         ps = Path(os.environ["SystemRoot"], "System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -65,6 +67,19 @@ class HostHardenTest(unittest.TestCase):
             f"{tag}:{store}" for tag in ("TCP", "UDP", "Gateway", "Guard")
             for store in ("ActiveStore", "PersistentStore")
         })
+
+    def test_g7_distinct_web_rules_and_cleanup(self):
+        applied, audit, undo = self.run_fixture("web", "Harden", "Audit", "Undo")
+        for row in applied, audit, undo:
+            self.assertTrue(row["result"]["ok"], row["result"])
+            names = [rule["name"] for rule in row["result"]["deployment"]["rules"]]
+            self.assertEqual(set(names), {"VMGate-G7-test-" + tag
+                                         for tag in ("TCP", "UDP", "Gateway", "DNS", "Guard")})
+        self.assertEqual(audit["ruleCount"], 4)
+        self.assertEqual(audit["writes"], [])
+        self.assertIn("53,80,443", audit["checks"]["ruleGateway"]["detail"])
+        self.assertTrue(audit["checks"]["ruleDNS"]["detail"].endswith("/ 53"))
+        self.assertEqual(undo["ruleCount"], 0)
 
     def test_undo_needs_confirmed_absence_in_both_stores(self):
         for fault in ("undo-active", "undo-persistent", "undo-read-failed"):
@@ -195,7 +210,7 @@ FIXTURE = r"""
 $ErrorActionPreference='Stop'
 function Inventory {
  if($mock.fault -eq 'no-adapter'){return}
- [pscustomobject]@{alias='VMnet1';ip='192.168.163.1';index=7;hostOnly=($mock.fault -ne 'unverified-adapter')
+ [pscustomobject]@{alias='VMnet1';platform='VMware';device='vmnet1';ip='192.168.163.1';index=7;hostOnly=($mock.fault -ne 'unverified-adapter')
   guid='1e58eac0-18b9-4008-a880-d503454e02ee';prefix=24;up=$true}
 }
 function Baseline($a){

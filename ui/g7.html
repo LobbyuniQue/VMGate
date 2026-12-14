@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G7 透明网关 · VMGate</title><link rel="stylesheet" href="/g7.css">
+<script src="/g7.js" defer></script>
+</head>
+<body>
+<header><div><b><span class="mark">∨/</span> VMGate</b><span>透明网关实验版</span><span id="link">连接控制台中</span></div></header>
+<main>
+<section class="top"><div><small>VMWARE　/　VMnet1　/　G7</small><h1 id="vm">正在读取来宾</h1></div>
+<button id="stop" class="stop" disabled>立即断网</button></section>
+<div role="status" id="notice" hidden></div>
+<section class="route">
+<div class="row"><h2 id="status">状态待确认</h2><span id="shield">大陆、香港、澳门封锁 · 强制开启</span></div>
+<div class="path"><div>来宾网卡<strong id="guest">—</strong></div><i></i><div>宿主网关<strong id="gateway">—</strong></div><i></i><div id="hops">出网链路<strong>—</strong></div><i></i><div>出口地区<strong id="exit">待验证</strong></div></div>
+<div id="guard">仅允许 DNS、HTTP 和 HTTPS　·　网关锁定后无法出网</div>
+</section>
+<section class="cards">
+<article><div class="row"><small>01</small><span id="hostBadge">待确认</span></div><h2>宿主隔离</h2><p id="hostHint">断开虚拟网线后，配置专用入站规则。</p>
+<button data-action="harden">配置并检查</button><button class="flat" data-action="audit">重新检查</button>
+<details><summary>隔离详情与撤销</summary><ul id="checks"></ul><button data-action="undo-host" class="flat">撤销 G7 宿主规则</button></details></article>
+<article><div class="row"><small>02</small><span id="guestBadge">待确认</span></div><h2>核对 G7 回执</h2><p id="guestHint">仅接回 VMnet1，在来宾点击 Check / export。</p>
+<input id="file" type="file" accept=".json" hidden><button id="upload">导入回执</button>
+<details><summary>如何重新导出</summary><p>在来宾 G7 目录运行 Windows-Setup.cmd，点击 Check / export，再选取新生成的 VMGate-Receipt.json。回执从检查起有效 15 分钟，到期自动锁网。</p></details></article>
+<article><div class="row"><small>03</small><span id="upstreamBadge">待确认</span></div><h2>验证并出网</h2><p id="upstreamHint">按已保存的链路检查出口。验证失败时保持断网。</p>
+<button data-action="start">验证并开启</button><button class="flat" data-action="probe">只测链路</button>
+<details><summary>流量范围</summary><p>仅支持按域名访问的网页流量。拒绝未知地区、加密主机名、直连 IP、QUIC 和 IPv6。经典代理的白名单不在这里生效。</p></details></article>
+</section>
+<section class="activity"><div class="row"><h2>最近活动</h2><span id="active">—</span></div><ol id="events"></ol></section>
+<footer>结束测试请先断网并拔掉虚拟网线。关闭网页不会退出网关。<button class="flat" data-action="quit">锁定并退出</button></footer>
+</main></body></html>

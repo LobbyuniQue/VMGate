@@ -115,6 +115,11 @@ class Handler(BaseHTTPRequestHandler):
                   "/rules.js":("rules.js","text/javascript; charset=utf-8"),
                   "/diagnose.js":("diagnose.js","text/javascript; charset=utf-8"),
                   "/app.js":("app.js","text/javascript; charset=utf-8"), "/style.css":("style.css","text/css; charset=utf-8")}
+        if getattr(self.server.ctrl, "web_guest", False):
+            static = {"/": ("g7.html", "text/html; charset=utf-8"),
+                      "/index.html": ("g7.html", "text/html; charset=utf-8"),
+                      "/g7.js": ("g7.js", "text/javascript; charset=utf-8"),
+                      "/g7.css": ("g7.css", "text/css; charset=utf-8")}
         if path.path not in static:
             return self.reply(404)
         name, mime = static[path.path]
@@ -218,8 +223,10 @@ def instance_lock(directory):
         file.close()
 
 
-def run(directory, browse, emit=False):
+def run(directory, browse, emit=False, *, web_guest=False):
     import re
+    if (directory/"g7.json").is_file() != web_guest:
+        raise ValueError("请使用与档案匹配的控制台模式。")
     entry = directory / "console.url.txt"
     with instance_lock(directory) as first:
         if not first:
@@ -236,7 +243,11 @@ def run(directory, browse, emit=False):
                     pass
                 time.sleep(.1)
             raise RuntimeError("控制台正在启动，请稍后重新打开。")
-        ctrl = Controller(directory)
+        if web_guest:
+            from experimental.g7_console import G7Controller
+            ctrl = G7Controller(directory)
+        else:
+            ctrl = Controller(directory)
         with LocalPanel(ctrl) as server:
             atomic_write(entry, server.entry.encode("ascii"))
             try:
@@ -255,5 +266,8 @@ if __name__ == "__main__":
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--emit-entry", action="store_true", help="Write the local desktop login URL to the launching terminal.")
     p.add_argument("--state-dir", type=Path, default=local_directory())
+    p.add_argument("--g7", action="store_true", help="Open an enrolled G7 experimental profile")
     args = p.parse_args()
-    run(args.state_dir, not args.no_browser, args.emit_entry)
+    if args.g7 and not (args.state_dir/"g7.json").is_file():
+        p.error("--g7 requires an enrolled --state-dir")
+    run(args.state_dir, not args.no_browser, args.emit_entry, web_guest=args.g7)

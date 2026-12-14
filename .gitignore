@@ -72,4 +72,5 @@
 !/experimental/guest-g7.ps1
 !/experimental/report.html
 !/experimental/run-lab.cmd
+!/experimental/VMGate-G7.cmd
 !/docs/transparent-lab.md
