@@ -46,52 +46,61 @@ class GuestPackages(unittest.TestCase):
         self.assertIn(b"REMOVAL_ONLY = False",setup.read("linux-setup.sh"))
         self.assertNotIn(b"\r",removal.read("linux-remove.sh"))
 
-    def test_builder_requires_next_number_in_both_channels_and_both_scripts(self):
+    def test_host_previews_reuse_guest_and_preserve_release_order(self):
         from runpy import run_path
-        check=run_path(str(ROOT/"packaging/build.py"))["check_guest_release"]
-        self.assertEqual(check(ROOT, kit.GUEST_RELEASES[-1]), kit.GUEST_BUILD)
-        # Keep the synthetic G6 transitions anchored to the first G5 preview.
-        ledger=kit.GUEST_RELEASES[:5]
+        build = run_path(str(ROOT/"packaging/build.py"))
+        check = build["checked_ledger"]
+        guests = build["G6_HISTORY"]
+        self.assertEqual(check(ROOT, build["VERSION"])[0], kit.GUEST_BUILD)
+        self.assertEqual(kit.GUEST_RELEASES[:6], guests)
         with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp)
-            deploy=root/"deploy"
+            root = Path(temp)
+            deploy = root/"deploy"
             deploy.mkdir()
-            def write(version_rows, win, linux):
-                (deploy/"kit.py").write_text(f"GUEST_RELEASES = {version_rows!r}\n")
-                (deploy/"guest-windows.ps1").write_text(f"$guestBuild={win}\n")
-                (deploy/"linux-setup.sh").write_text(f"GUEST_BUILD = {linux}\n")
-            n=len(ledger)+1
-            for version in ("v1.3-rc.2","v1.3.2","v1.4"):
-                with self.subTest(version=version):
-                    for rows,win,linux in [(ledger,n-1,n-1),(ledger+(version,),n,n-1),
-                                           (ledger+(version,),n-1,n),(ledger+(ledger[-1],version),n+1,n+1),
-                                           (ledger[:-1]+(version,),n-1,n-1)]:
-                        write(rows,win,linux)
-                        with self.assertRaises(ValueError):
-                            check(root,version)
-                    write(ledger+(version,),n,n)
-                    self.assertEqual(check(root,version),n)
-            for version in ("v1.4-rc.1","v1.3-rc.3","v1.3.1-rc.2","v1.3.0"):
-                with self.subTest(rejected=version):
-                    write(ledger+(version,),n,n)
-                    with self.assertRaises(ValueError):
-                        check(root,version)
+            for name in build["G6_FILES"]:
+                (deploy/name).write_bytes((ROOT/"deploy"/name).read_bytes())
 
-    def test_every_release_has_an_append_only_build_number(self):
-        import ast
-        tree=ast.parse((ROOT/"packaging/build.py").read_text(encoding="utf-8-sig"))
-        version=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
-                     and getattr(n.targets[0],"id","")=="VERSION")
-        self.assertEqual(kit.GUEST_RELEASES[:5],("rc4-migration","v1.2-rc.5","v1.3","v1.3.1","v1.3-rc.1"))
-        self.assertEqual(kit.GUEST_RELEASES[-1],version)
-        self.assertEqual(len(set(kit.GUEST_RELEASES)),kit.GUEST_BUILD)
+            def write(hosts, ledger=guests):
+                (root/"host_version.py").write_text(f"HOST_RELEASES = {hosts!r}\n", encoding="utf-8")
+                (deploy/"kit.py").write_text(f"GUEST_RELEASES = {ledger!r}\n", encoding="utf-8")
+
+            previews = guests[2:] + ("v1.3-rc.3", "v1.3-rc.4")
+            write(previews)
+            self.assertEqual(check(root, previews[-1]), (6, "v1.3.1", "1.3.1.4"))
+            for wrong in (guests[:-1], guests + (previews[-1],), guests[:-1] + (previews[-1],)):
+                write(previews, wrong)
+                with self.assertRaises(ValueError):
+                    check(root, previews[-1])
+            for wrong in ("v1.3-rc.6", "v1.4-rc.1", "v1.3.1-rc.5", "v1.3.0"):
+                write(previews + (wrong,))
+                with self.assertRaises(ValueError):
+                    check(root, wrong)
+            write(previews)
+            for name in ("guest-windows.ps1", "linux-setup.sh", "Observer.cs"):
+                original = (deploy/name).read_bytes()
+                (deploy/name).write_bytes(original + b"\n")
+                with self.assertRaisesRegex(ValueError, "frozen G6"):
+                    check(root, previews[-1])
+                (deploy/name).write_bytes(original)
+            # Simulate a future stable release in the fixture, then a host-only RC.
+            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.4", "v1.4-rc.1")):
+                write(previews + (stable,), guests + (stable,))
+                (deploy/"guest-windows.ps1").write_text("$guestBuild=7\n")
+                (deploy/"linux-setup.sh").write_text("GUEST_BUILD = 6\n")
+                with self.assertRaises(ValueError):
+                    check(root, stable)
+                (deploy/"linux-setup.sh").write_text("GUEST_BUILD = 7\n")
+                self.assertEqual(check(root, stable)[0], 7)
+                write(previews + (stable,preview), guests + (stable,))
+                self.assertEqual(check(root, preview)[:2], (7,stable))
 
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell upgrade fixture")
 class WindowsUpgrade(unittest.TestCase):
     def test_live_powershell_record_transition_without_network_changes(self):
         ps = Path(os.environ["SystemRoot"], "System32/WindowsPowerShell/v1.0/powershell.exe")
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        # The packaged script may be read directly from a read-only test disc.
+        with tempfile.TemporaryDirectory() as directory:
             fixture = Path(directory, "fixture.ps1")
             fixture.write_text(WINDOWS.replace("@BUILD@",str(kit.GUEST_BUILD)), encoding="utf-8-sig")
             result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-ExecutionPolicy",

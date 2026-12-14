@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 import installer
-from build import check_release, release_identity, stable_number
+from build import G6_FILES, check_release, release_identity, stable_number
 from win_icon import icon
 
 
@@ -72,7 +72,7 @@ class InstallerTest(unittest.TestCase):
     def test_mismatched_launcher_or_console_label_stops_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
-            files=("deploy/kit.py","deploy/guest-windows.ps1","deploy/linux-setup.sh",
+            files=("host_version.py","deploy/kit.py", *("deploy/"+name for name in G6_FILES),
                    "packaging/Launcher.cs","ui/index.html")
             for name in files:
                 (folder/name).parent.mkdir(exist_ok=True)

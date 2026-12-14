@@ -8,6 +8,7 @@ const {chromium} = require('playwright');
 const origin = 'http://vmgate.test';
 const fixture = () => ({
   revision: 'rev-1', token: 'mock', status: {online: false, running:false, busy:false}, country: {ready:true},
+  ruleSources:{domains:{ready:true}},
   interfaces: [{alias:'VMnet1', ip:'192.168.163.1', prefixLength:24}],
   config: {
     interfaceAlias:'VMnet1', listenIp:'192.168.163.1', listenPort:18443, guestIp:'192.168.163.20',
@@ -70,7 +71,7 @@ async function mock(t) {
     requests.push({action, revision:body.revision});
     bodies.push(body);
     if (action==='removal-kit') return route.fulfill({contentType:'application/zip',body:'test only'});
-    const writes = ['save','save-rules','import-hop','region','clear-rule-history'];
+    const writes = ['save','save-rules','region','clear-rule-history'];
     if ([...writes,'start','harden','undo-host','bind','identify','create-profile','select-profile',
          'checkup','check-kit','guest-test'].includes(action) && body.revision !== state.revision) {
       return route.fulfill({status:409,json:{message:'配置有冲突',state}});
@@ -606,6 +607,25 @@ test('a 409 just before refresh keeps the draft and locks further saves', async 
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
 });
 
+test('an unset proxy port stays locked and guided setup focuses the empty field', async t => {
+  const {open, state, requests} = await mock(t);
+  state.config.upstream.port = null;
+  const page = await open();
+  assert.equal(await page.locator('#preset, #import-hop').count(),0);
+  await page.click('nav a[href="#overview"]');
+  await page.click('#relay-detail > summary');
+  assert.equal(await page.innerText('#flow-upstream'), '未配置');
+  assert.ok(await page.isDisabled('#power'));
+  assert.equal(await page.innerText('#checks-count'), '2 / 3');
+  assert.ok(await page.isDisabled('#quick-probe'));
+  assert.match(await page.innerText('#quick-upstream-hint'),/代理端口/);
+  await page.click('#quick-route');
+  await page.waitForFunction(() => document.activeElement.id === 'up-port');
+  assert.equal(await page.inputValue('#up-port'),'');
+  assert.equal(await page.inputValue('#up-host'),'127.0.0.1');
+  assert.deepEqual(requests,[]);
+});
+
 test('region and second-hop writes pin the version shown at the time of intent', async t => {
   const {open, requests, state} = await mock(t);
   const page = await open();
@@ -613,12 +633,17 @@ test('region and second-hop writes pin the version shown at the time of intent',
   await page.click('#region-toggle');
   await idle(page);
   await page.click('nav a[href="#route"]');
-  await page.click('#import-hop');
+  await page.click('#hop-toggle');
+  await page.fill('#hop-host', '8.8.4.4');
+  await page.click('#save');
+  await page.waitForSelector('#confirm-dialog[open]');
   state.revision = 'other-tab';
-  await page.evaluate(() => refresh());
+  // Simulate an intervening write before the next poll. The review must still pin rev-2.
   await page.click('#dialog-confirm');
-  await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('未执行'));
-  assert.deepEqual(requests, [{action:'region', revision:'rev-1'}, {action:'import-hop',revision:'rev-2'}]);
+  await idle(page);
+  assert.ok(await page.isVisible('#config-conflict'));
+  assert.equal(await page.inputValue('#hop-host'),'8.8.4.4');
+  assert.deepEqual(requests, [{action:'region', revision:'rev-1'}, {action:'save',revision:'rev-2'}]);
 });
 
 test('health is timestamped and clears when disconnected, guest receipt is a snapshot', async t => {
@@ -1574,6 +1599,8 @@ test('S1-03 v2fly expiry reminder matches UTC month boundaries, wording, readine
   assert.ok(await p.isHidden('#database-age'));
 
   await p.clock.setFixedTime(new Date('2027-03-01T00:00:00Z'));
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isVisible('#database-age'), 'unchanged snapshot still rolls over at UTC month boundary');
   state.country = {ready: true, version: '2027-02', records: 711243};
   await p.evaluate(() => refresh());
   assert.ok(await p.isVisible('#database-age'));
@@ -1599,7 +1626,9 @@ test('S1-03 v2fly expiry reminder matches UTC month boundaries, wording, readine
   state.ruleSources.domains = {ready: true, ok: true, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
   await p.evaluate(() => refresh());
   assert.ok(await p.isVisible('#database-age'));
-  assert.equal(await p.innerText('#database-age'), '地区域名库已超过两个自然月，部分收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。');
+  assert.match(await p.innerText('#database-age'), /地区域名库已超过两个自然月/);
+  assert.doesNotMatch(await p.innerText('#database-age'), /继续生效/);
+  assert.match(await p.innerText('#data-guard'), /IP 地区库/);
 
   state.country = {ready: true, version: '2027-02', records: 711243};
   state.ruleSources.domains = {ready: false, ok: false, version: 'v2fly-20261210040053+cn-hk-mo-1', ruleCount: 6857};
@@ -1619,4 +1648,63 @@ test('S1-03 v2fly expiry reminder matches UTC month boundaries, wording, readine
   await p.evaluate(() => disconnected());
   assert.ok(await p.isHidden('#database-age'));
   assert.deepEqual(requests, []);
+});
+
+test('RC2 blocks missing domain state and offers a scoped data recheck', async t => {
+  const {open,state,requests}=await mock(t);
+  const p=await open('2027-03-01T00:00:00Z');
+  await p.click('nav [href="#overview"]');
+  assert.ok(await p.isEnabled('#power'));
+  for (const value of [undefined,{domains:{ready:false}}]) {
+    state.ruleSources=value;
+    await p.evaluate(() => refresh());
+    assert.ok(await p.isDisabled('#power'));
+    assert.match(await p.innerText('#data-guard-note'),/地区域名库/);
+    assert.doesNotMatch(await p.innerText('#checks-count'),/3\s*\/\s*3/);
+  }
+  state.ruleSources={domains:{ready:true,version:'v2fly-20261210040053+cn-hk-mo-1'}};
+  state.config.blockRegions=false;
+  await p.evaluate(() => refresh());
+  assert.match(await p.innerText('#database-age'),/已关闭/);
+  assert.doesNotMatch(await p.innerText('#database-age'),/继续生效/);
+  state.profileError='原档案无法读取，已禁止覆盖。';
+  await p.evaluate(() => refresh());
+  assert.ok(await p.isDisabled('#power'));
+  assert.ok(await p.isDisabled('#save'));
+  assert.ok(await p.isDisabled('#up-host'));
+  assert.ok(await p.isDisabled('#quick-audit'));
+  assert.ok(await p.isHidden('#region-toggle'));
+  assert.ok(await p.isVisible('#recheck-data'));
+  state.profileError='';
+  await p.click('#recheck-data');
+  await idle(p);
+  assert.deepEqual(requests,[{action:'recheck-data',revision:'rev-1'}]);
+  assert.ok(await p.isHidden('#data-guard'));
+  assert.ok(await p.isEnabled('#power'));
+  assert.ok(await p.isEnabled('#up-host'));
+});
+
+test('RC2 HTTP proxy login opens credentials and validates before review', async t => {
+  const {open,previews,requests}=await mock(t);
+  const p=await open();
+  p.setDefaultTimeout(5000);
+  await p.click('#hop-toggle');
+  await p.selectOption('#hop-scheme','http-basic');
+  assert.ok(await p.isVisible('#hop-user'));
+  assert.ok(await p.isVisible('#hop-pass'));
+  assert.equal(await p.getAttribute('#hop-pass','type'),'password');
+  await p.fill('#hop-host','8.8.4.4');
+  await p.fill('#hop-port','1080');
+  await p.click('#save');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),'hop-user');
+  await p.fill('#hop-user','fake-user');
+  await p.click('#save');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),'hop-pass');
+  assert.equal(previews.length,0);
+  await p.fill('#hop-pass','fake-secret');
+  await p.click('#save');
+  await p.waitForSelector('#confirm-dialog[open]');
+  assert.equal(previews[0].draft.secondHop.scheme,'http-basic');
+  assert.doesNotMatch(await p.innerText('#dialog-body'),/fake-user|fake-secret/);
+  assert.deepEqual(requests,[]);
 });

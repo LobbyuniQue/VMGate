@@ -15,6 +15,13 @@ from controller import Controller
 from settings import DEFAULT, display, validate
 
 
+def configured(port=8888):
+    """Explicit test proxy. A newly created production profile has no port."""
+    cfg = copy.deepcopy(DEFAULT)
+    cfg["upstream"]["port"] = port
+    return cfg
+
+
 class FakeEngine:
     def __init__(self, **kwargs): self.live = False
     def start(self, cfg): self.live = True
@@ -81,6 +88,32 @@ class ControlTest(unittest.TestCase):
         with self.assertRaises(ValueError): c.perform("guest", {"receipt":old})
         self.assertFalse(c.state()["verification"]["guest"]["ok"])
 
+    def test_unconfigured_port_stays_offline_and_old_port_is_preserved(self):
+        import core
+        import link_guard
+        from settings import load, save
+        c = self.ctrl
+        self.assertIsNone(c.state()["config"]["upstream"]["port"])
+        c.perform("save-rules", dict(revision=c.revision, allowedRuleIds=[],
+                                    customRules=[dict(domain="docs.example.org", enabled=True)]))
+        cfg, pairing = load(c.config_path)
+        self.assertIsNone(cfg["upstream"]["port"])
+        with self.assertRaisesRegex(link_guard.Unavailable, "端口"):
+            link_guard.sample(cfg)
+        for enabled in (False, True):
+            with self.assertRaisesRegex(core.Denied, "上游代理端口"):
+                core.Config.read(dict(cfg, blockRegions=enabled))
+        for invalid in (0, -1, 65536, ""):
+            with self.assertRaises(ValueError):
+                validate(dict(cfg, upstream=dict(cfg["upstream"], port=invalid)))
+        previous = dict(cfg, upstream=dict(cfg["upstream"], port=12450))
+        save(c.config_path, previous, pairing)
+        reopened = Controller(self.dir, self.deploy, FakeEngine, False)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.config, previous)
+        self.assertEqual(reopened.pairing, pairing)
+        self.assertFalse(reopened.state()["status"]["running"])
+
     def test_credentials_scope_and_non_public_second_hop(self):
         cfg = copy.deepcopy(DEFAULT)
         cfg["upstream"].update(username="login", password="example")
@@ -91,6 +124,32 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(validate(shown,cfg)["upstream"]["password"], "")
         shown["secondHop"] = {**shown["upstream"],"host":"192.168.1.2"}
         with self.assertRaises(ValueError): validate(shown,cfg)
+
+    def test_http_basic_second_hop_requires_credentials_and_never_moves_them(self):
+        from core import Config, Denied
+        hop = dict(scheme="http-basic",host="8.8.4.4",port=1080,username="test-login",password="dummy-only")
+        cfg = validate({**configured(), "secondHop":hop})
+        parsed = Config.read(cfg)
+        self.assertEqual(parsed.second.scheme, "http")
+        self.assertTrue(parsed.second.auth)
+        self.assertFalse(parsed.auth)
+        shown = display(cfg)
+        self.assertNotIn("test-login",str(shown))
+        self.assertNotIn("dummy-only",str(shown))
+        self.assertEqual(validate(shown,cfg)["secondHop"],hop)
+        for change in [dict(port=8000),dict(host="1.1.1.1"),dict(username="new-login"),dict(clearPassword=True)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate({**shown,"secondHop":dict(shown["secondHop"],**change)},cfg)
+        for field in ("username","password"):
+            bad = {**cfg, "secondHop":dict(hop,**{field:""})}
+            with self.assertRaises(ValueError):
+                validate(bad)
+            with self.assertRaises(Denied):
+                Config.read(bad)
+        with self.assertRaises(ValueError):
+            validate({**DEFAULT, "upstream":hop})
+        self.assertEqual(validate({**DEFAULT, "secondHop":dict(hop,scheme="http",username="",password="")})
+                         ["secondHop"]["scheme"],"http")
 
     def test_legacy_disk_rules_migrate_without_enabling_other_hosts(self):
         c = self.ctrl
@@ -140,13 +199,17 @@ class ControlTest(unittest.TestCase):
         self.assertFalse(again.config["claudeEch"])
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
-    def test_import_relocks_preserves_pairing_and_hides_fixed_relay_login(self):
+    def test_manual_proxy_change_relocks_preserves_pairing_and_hides_fixed_relay_login(self):
         self.enroll()
         self.ctrl.perform("start", {"revision":self.ctrl.revision})
         old_pairing = self.ctrl.pairing
         hop = dict(scheme="socks5",host="8.8.8.8",port=1080,username="fixture-user",password="fixture-secret")
-        with patch("controller.load_sakuracat_hop", return_value=hop):
-            self.ctrl.perform("import-hop", {"revision":self.ctrl.revision})
+        draft = dict(display(self.ctrl.config), secondHop=hop)
+        draft["upstream"]["port"] = 8888
+        revision = self.ctrl.revision
+        plan = self.ctrl.perform("preview", dict(target="save", revision=revision, draft=draft))
+        self.assertNotIn("fixture-", str(plan))
+        self.ctrl.perform("save", dict(draft, revision=revision), review=plan["proof"])
         state = self.ctrl.state()
         self.assertFalse(state["status"]["online"])
         self.assertTrue(state["verification"]["guest"]["ok"])
@@ -229,7 +292,10 @@ class ControlTest(unittest.TestCase):
         state = json.loads(body)
         payload = json.dumps({**state["config"], "revision":state["revision"]}).encode()
         self.assertEqual(get("POST", "/api/save", head, payload)[0], 200)
-        for action in ("save", "region", "import-hop", "start", "undo-host", "harden"):
+        current = self.ctrl.revision
+        self.assertEqual(get("POST", "/api/import-hop", head, json.dumps({"revision":current}).encode())[0], 404)
+        self.assertEqual(self.ctrl.revision, current)
+        for action in ("save", "region", "start", "undo-host", "harden"):
             for draft in (payload, b"{}"):
                 code, _, conflict = get("POST", "/api/"+action, head, draft)
                 self.assertEqual(code, 409)

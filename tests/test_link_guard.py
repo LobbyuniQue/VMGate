@@ -3,16 +3,17 @@ from pathlib import Path
 import sys
 import tempfile
 import ipaddress
+import asyncio
+import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import link_guard
 import core
-from settings import DEFAULT
 from controller import Controller
 from deploy.kit import GUEST_BUILD
-from test_control import FakeDeploy, FakeEngine
+from test_control import FakeDeploy, FakeEngine, configured
 from test_expiry import enroll
 
 
@@ -29,6 +30,17 @@ class SafetyTests(unittest.TestCase):
 
     def start(self):
         self.c.perform("start", {"revision": self.c.revision})
+
+    def test_live_auth_failure_guides_to_credentials_without_exposing_details(self):
+        self.start()
+        self.c.engine.link_failure("secondHop", "auth")
+        state = self.c.state()
+        self.assertFalse(state["status"]["online"])
+        self.assertFalse(state["status"]["running"])
+        for item in (state["verification"]["upstream"], state["lastLock"]):
+            self.assertEqual(item["failedStage"], "secondHop")
+            self.assertEqual(item["heartbeatFailure"], "auth")
+            self.assertIn("认证", item["message"])
 
     def test_receipt_cannot_replace_a_newer_build_even_after_clock_change(self):
         c = self.c
@@ -212,10 +224,55 @@ class SnapshotTests(unittest.TestCase):
 
 
 class HeartbeatChecks(unittest.IsolatedAsyncioTestCase):
+    def proxy(self, scheme, reply):
+        config = core.Config.read({**configured(), "secondHop":dict(
+            scheme=scheme, host="8.8.8.8", port=1080, username="fixture", password="test-only")})
+        live = self.engine._session = core.Session(config)
+        live.countries = Mock(lookup=Mock(return_value="US"))
+        live.link_failure = self.engine._lost_proxy
+        self.notified = threading.Event()
+        live.guard_token = Mock(side_effect=lambda *args: self.notified.set())
+        previous = live.keep(Mock())
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"HTTP/1.1 200 OK\r\n\r\n" + reply)
+        reader.feed_eof()
+        self.enterContext(patch.object(core.asyncio, "open_connection",
+                                       return_value=(reader, Mock(drain=AsyncMock()))))
+        return live, previous
+
+    async def test_proxy_auth_revokes_existing_session_without_waiting_for_heartbeat(self):
+        for scheme, reply in [("http", b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"),
+                              ("socks5", b"\x05\xff"), ("socks5", b"\x05\x02\x01\x01")]:
+            with self.subTest(scheme=scheme, reply=reply):
+                live, previous = self.proxy(scheme, reply)
+                with self.assertRaises(core.ProxyAuthDenied) as caught:
+                    await core._tunnel(live, "1.1.1.1", 443)
+                self.assertIn("第二跳代理认证", core._probe_reason(caught.exception))
+                self.assertTrue(live.closed)
+                self.assertNotIn(previous, live.writers)
+                self.assertTrue(self.notified.wait(1))
+                live.guard_token.assert_called_once_with("secondHop", "auth")
+
+    async def test_socks_auth_failure_reaches_heartbeat_typed(self):
+        live, _ = self.proxy("socks5", b"\x05\x02\x01\x01")
+        with self.assertRaises(core.HeartbeatError) as caught:
+            await self.engine._heartbeat(live.guard_token)
+        self.assertEqual((caught.exception.code, caught.exception.failed_stage), ("auth", "secondHop"))
+        self.assertTrue(live.closed)
+
+    async def test_socks_target_failure_does_not_lock_other_connections(self):
+        live, previous = self.proxy("socks5", b"\x05\x02\x01\x00\x05\x05\x00\x01")
+        with self.assertRaises(core.Denied):
+            await core._tunnel(live, "1.1.1.1", 443)
+        self.assertFalse(live.closed)
+        self.assertIn(previous, live.writers)
+        live.guard_token.assert_not_called()
+        live.cancel()
+
     async def asyncSetUp(self):
         self.engine = core.Engine.__new__(core.Engine)
         self.engine._probes = set()
-        self.live = self.engine._session = core.Session(core.Config.read(DEFAULT))
+        self.live = self.engine._session = core.Session(core.Config.read(configured()))
         self.live.guard_token = object()
         self.live.exit_marker = b"original"
         self.live.exit_country = "US"
@@ -242,7 +299,7 @@ class HeartbeatChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine._probes)
 
     async def test_failure_of_one_target_is_not_a_proxy_failure(self):
-        live = core.Session(core.Config.read({**DEFAULT, "blockRegions":False}))
+        live = core.Session(core.Config.read({**configured(), "blockRegions":False}))
         live.link_failure = Mock()
         writer = Mock()
         with patch.object(core.asyncio, "open_connection", return_value=(Mock(),writer)), \

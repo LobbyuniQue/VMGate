@@ -1,52 +1,13 @@
 import asyncio
 import base64
 import ipaddress
-import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from strict_upstream import FixedRelayError, _read_sakuracat_hop, socks5_connect
-
-
-class ImportTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name, "prefs.json")
-        self.relay = dict(enabled=True, type="socks", server="8.8.8.8", port=3245,
-                          username="demo", password="example-secret")
-
-    def write(self, rows):
-        doc = {"flutter.custom_chain_proxies": json.dumps(rows),
-               "flutter.auth_token":"test-account-token"}
-        self.path.write_text(json.dumps(doc), encoding="utf-8-sig")
-
-    def test_unique_user_configured_enabled_hop(self):
-        self.write([{**self.relay, "enabled":False}, self.relay])
-        self.assertEqual(_read_sakuracat_hop(self.path), {
-            "scheme":"socks5", "host":"8.8.8.8", "port":3245, "username":"demo",
-            "password":"example-secret"})
-
-    def test_reject_ambiguous_and_non_public_configuration_without_spilling_secrets(self):
-        for rows in ([], [self.relay]*2, [{**self.relay, "server":"127.0.0.1"}],
-                     [{**self.relay, "server":"224.0.0.1"}], [{**self.relay, "server":"unverified.example.com"}],
-                     [{**self.relay, "password":"ü"*130}], [{**self.relay, "enabled":"true"}],
-                     [{**self.relay, "type":"invalid-secret"}]):
-            with self.subTest(case=len(rows)):
-                self.write(rows)
-                with self.assertRaises(FixedRelayError) as result:
-                    _read_sakuracat_hop(self.path)
-                self.assertNotIn("secret", str(result.exception))
-
-    def test_no_configuration_no_substitute(self):
-        with self.assertRaises(FixedRelayError): _read_sakuracat_hop(self.path)
-        self.path.write_text("invalid token example-secret", encoding="utf-8")
-        with self.assertRaises(FixedRelayError) as result: _read_sakuracat_hop(self.path)
-        self.assertNotIn("secret", str(result.exception))
+from strict_upstream import FixedRelayError, socks5_connect
 
 
 class Received:

@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory(prefix="vmgate-rules-") as temp:
                 assert ctrl.config["blockRegions"]
                 assert len(ctrl.config["customRules"]) == 2
                 assert "one.google.com" not in ctrl.config_path.read_text("utf-8")
+                assert "fixture-pass" not in ctrl.config_path.read_text("utf-8")
+                assert "fixture-user" not in ctrl.config_path.read_text("utf-8")
             finally:
                 panel.shutdown()
                 server.join(timeout=3)
@@ -52,6 +54,10 @@ with tempfile.TemporaryDirectory(prefix="vmgate-rules-") as temp:
     reopened = Controller(Path(temp), background=False)
     try:
         assert reopened.config["customRules"] == [{"domain":"static.example.com","enabled":True}]
+        assert reopened.config["upstream"]["port"] == 8888
+        assert reopened.config["secondHop"]["scheme"] == "http-basic"
+        assert reopened.config["secondHop"]["username"] == "fixture-user"
+        assert reopened.config["secondHop"]["password"] == "fixture-pass"
         assert not reopened.engine.status()["running"] and reopened.config["blockRegions"]
         assert "one.google.com" not in json.dumps(reopened.rule_history)
         print("verified", flush=True)
@@ -85,7 +91,7 @@ test('packaged Edge console edits while busy, saves with a locked gate and reloa
   const browser = await chromium.launch({headless:true,channel:'msedge'});
   t.after(()=>browser.close());
   const context = await browser.newContext({viewport:{width:1440,height:990},serviceWorkers:'block'});
-  const allowed = new Set(['/api/check-rule','/api/preview','/api/save-rules']);
+  const allowed = new Set(['/api/check-rule','/api/preview','/api/save-rules','/api/save']);
   const posted=[], refused=[], failures=[];
   await context.route('**/*',route => {
     const request=route.request(), url=new URL(request.url());
@@ -159,6 +165,35 @@ test('packaged Edge console edits while busy, saves with a locked gate and reloa
   assert.equal(await page.locator('#custom-rows tr').count(),2);
   assert.equal(await page.locator('#rule-rows input:checked').count(),0);
   assert.deepEqual(posted,['/api/check-rule','/api/check-rule','/api/preview','/api/save-rules']);
+  await page.click('nav a[href="#overview"]');
+  assert.ok(await page.isDisabled('#quick-probe'));
+  await page.click('#relay-detail > summary');
+  assert.equal(await page.innerText('#flow-upstream'),'未配置');
+  await page.click('#quick-route');
+  await page.waitForFunction(() => document.activeElement.id === 'up-port');
+  assert.equal(await page.inputValue('#up-port'),'');
+  assert.equal(await page.locator('#preset, #import-hop').count(),0);
+  await shot('04-first-hop');
+  await page.fill('#up-port','8888');
+  await page.click('#hop-toggle');
+  await page.selectOption('#hop-scheme','http-basic');
+  await page.fill('#hop-host','8.8.4.4');
+  await page.fill('#hop-port','1080');
+  await page.locator('#hop-fields').evaluate(node=>node.scrollIntoView({block:'center'}));
+  await shot('04-http-login');
+  await page.fill('#hop-user','fixture-user');
+  await page.fill('#hop-pass','fixture-pass');
+  await page.click('#save');
+  await page.waitForSelector('#confirm-dialog[open]');
+  assert.match(await page.innerText('#dialog-body'), /HTTP 账号登录/);
+  assert.doesNotMatch(await page.innerText('#dialog-body'),/fixture-pass|fixture-user/);
+  await page.click('#dialog-confirm');
+  await page.waitForFunction(()=>!pending && !dirty && state.config.secondHop?.passwordSet);
+  assert.deepEqual(posted.slice(4),['/api/preview','/api/save']);
+  assert.equal(await page.inputValue('#hop-pass'),'');
+  assert.equal(await page.inputValue('#hop-user'),'');
+  await page.click('nav a[href="#overview"]');
+  await shot('05-locked-overview');
   assert.deepEqual(refused,[]);
   assert.deepEqual(failures,[]);
   await context.close();

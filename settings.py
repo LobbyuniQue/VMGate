@@ -19,15 +19,15 @@ DEFAULT = {
     "interfaceAlias": "VMware Network Adapter VMnet1", "listenIp": "192.168.163.1",
     "listenPort": 18443, "guestIp": "192.168.163.20", "prefixLength": 24, "blockRegions": True,
     "allowedRuleIds": [], "customRules": [], "claudeEch": False, "secondHop": None,
-    "upstream": {"scheme": "http", "host": "127.0.0.1", "port": 12450,
+    "upstream": {"scheme": "http", "host": "127.0.0.1", "port": None,
                  "username": "", "password": ""},
 }
 
 
 def local_directory():
     # Keep preview defaults separate. Explicit --state-dir always wins.
-    from deploy.kit import GUEST_RELEASES
-    preview = "-rc." in GUEST_RELEASES[-1]
+    from host_version import VERSION
+    preview = "-rc." in VERSION
     if os.name == "nt":
         return Path(os.environ["LOCALAPPDATA"]) / ("VMGate-Preview" if preview else "VMGate")
     return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / ("vmgate-preview" if preview else "vmgate")
@@ -140,7 +140,7 @@ def validate(value, previous=None, *, second_hop=False):
     custom = normalize_custom(value.get("customRules", (previous or {}).get("customRules", [])))
     up = value["upstream"]
     scheme = up.get("scheme")
-    if scheme not in (("http", "https", "socks5") if second_hop else ("http", "https")):
+    if scheme not in (("http", "https", "http-basic", "socks5") if second_hop else ("http", "https")):
         raise ValueError("请选择 HTTP 或 HTTPS CONNECT 上游。")
     host = string(up.get("host"), "上游主机").strip().lower()
     try:
@@ -150,7 +150,10 @@ def validate(value, previous=None, *, second_hop=False):
     except ValueError:
         if not re.fullmatch(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host):
             raise ValueError("上游主机请填写 IP 或 DNS 主机名。") from None
-    upstream = {"scheme": scheme, "host": host, "port": port(up.get("port")),
+    # An explicit null is a not-yet-configured first hop, e.g. after a rules-only save.
+    # Never substitute a client-specific port, even for a loopback endpoint.
+    unset = not second_hop and "port" in up and up["port"] is None
+    upstream = {"scheme": scheme, "host": host, "port": None if unset else port(up.get("port")),
                 "username": string(up.get("username", ""), "上游用户名")}
     old_up = (previous or {}).get("upstream")
     if (second_hop and old_up and up.get("usernameSet") is True and not upstream["username"]
@@ -171,6 +174,8 @@ def validate(value, previous=None, *, second_hop=False):
         old = previous["upstream"]
         if all(old[k] == v for k, v in upstream.items()):
             pw = old["password"]
+    if scheme == "http-basic" and (not pw or not upstream["username"]):
+        raise ValueError("HTTP 第二跳账号登录需要用户名和密码。更换代理或账号后请重新输入凭据。")
     if pw and not upstream["username"]:
         raise ValueError("保存代理口令时需要填写用户名。")
     if scheme == "socks5" and (pw or upstream["username"]):
@@ -214,11 +219,15 @@ def display(config):
     return result
 
 
-def load(path, *, with_history=False):
-    if not path.exists():
+def load(path, *, with_history=False, require_existing=False):
+    try:
+        contents = path.read_text("utf-8")
+    except FileNotFoundError:
+        if require_existing:
+            raise ValueError("档案配置丢失，请先恢复原文件。") from None
         result = deepcopy(DEFAULT), secrets.token_urlsafe(24)
         return (*result, []) if with_history else result
-    doc = json.loads(path.read_text("utf-8"))
+    doc = json.loads(contents)
     raw = doc["config"]
     for part in ("upstream", "secondHop"):
         if raw.get(part):

@@ -6,6 +6,7 @@
 !/CHANGELOG.md
 !/THIRD-PARTY.txt
 !/app.py
+!/host_version.py
 !/controller.py
 !/changes.py
 !/docs/

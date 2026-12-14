@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,9 +26,29 @@ def load_build():
 
 
 class Distribution(unittest.TestCase):
+    def test_manifest_must_be_present_and_cannot_be_replaced_by_verification(self):
+        spec = importlib.util.spec_from_file_location("vmgate_verify", ROOT / "packaging/verify.py")
+        verifier = importlib.util.module_from_spec(spec)
+        with patch.object(sys, "path", [str(ROOT/"packaging"), *sys.path]):
+            spec.loader.exec_module(verifier)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            manifest = folder / "SHA256SUMS.txt"
+            checksums = "0" * 64 + "  VMGate-Windows-x64.zip\n"
+            with self.assertRaisesRegex(ValueError, "Missing SHA256SUMS"):
+                verifier.check_manifest(folder, checksums)
+            self.assertFalse(manifest.exists())
+            verifier.check_manifest(folder, checksums, write_checksums=True)
+            verifier.check_manifest(folder, checksums)
+            for write in (False, True):
+                with self.assertRaisesRegex(ValueError, "checksums have changed"):
+                    verifier.check_manifest(folder, "1" + checksums[1:], write_checksums=write)
+            self.assertEqual(manifest.read_bytes(), checksums.encode("ascii"))
+
     def test_workspace_default_and_pinned_file_list(self):
         build = load_build()
-        self.assertTrue(build.output_folder().is_relative_to(ROOT / "工作区" / "02-构建" / build.VERSION))
+        workspace = ROOT.parent if ROOT.name == "00-源码" and ROOT.parent.name == "工作区" else ROOT / "工作区"
+        self.assertTrue(build.output_folder().is_relative_to(workspace / "02-构建" / build.VERSION))
         for path in (ROOT, ROOT / "release", ROOT / "release" / "fake", ROOT / "备份区" / "fake"):
             with self.assertRaises(ValueError):
                 build.output_folder(path)
@@ -37,6 +58,21 @@ class Distribution(unittest.TestCase):
             self.assertNotIn(Path(file).suffix, {".json", ".png", ".log", ".zip", ".exe"})
         self.assertIn("deploy/guest-check.ps1", build.APP_FILES)
         self.assertIn("profiles.py", build.APP_FILES)
+
+    def test_managed_checkout_protects_real_backup_and_delivery_roots(self):
+        build = load_build()
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp).resolve()
+            work = project / "工作区"
+            build.ROOT = work / "00-源码"
+            target = work / "02-构建" / build.VERSION
+            self.assertEqual(build.output_folder().parent, target)
+            self.assertEqual(build.output_folder(target / "new"), target / "new")
+            for path in [project/"备份区", project/"release", work/"04-发布", build.ROOT,
+                         work/"02-构建"/"v1.3.1", target/".."/".."/".."/"备份区"]:
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    build.output_folder(path/"unused")
+            self.assertFalse(list(project.iterdir()))
 
     def test_never_overwrite_an_existing_build_or_installation(self):
         with tempfile.TemporaryDirectory() as tmp:

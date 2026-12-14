@@ -9,7 +9,7 @@ from unittest import mock
 
 from test_allowed_rules import OUTER, EXPECTED
 from test_strict_core import core, strict_session, output_stream, with_ech
-from test_control import FakeDeploy, FakeEngine
+from test_control import FakeDeploy, FakeEngine, configured
 from controller import Controller, RevisionConflict
 import claude_rules
 import settings
@@ -40,7 +40,7 @@ class Whitelist(unittest.TestCase):
         self.assertIsNone(claude_rules.match_host("api.site.com", [], ["site.com"]))
 
     def test_strict_schema_and_size_on_both_boundaries(self):
-        raw = deepcopy(settings.DEFAULT)
+        raw = configured()
         raw["customRules"] = [custom("a" + str(i) + ".org") for i in range(claude_rules.MAX_CUSTOM_RULES)]
         self.assertEqual(len(core.Config.read(raw).custom_domains), claude_rules.MAX_CUSTOM_RULES)
         for wrong in [None,{},[1],[custom("host.net",1)],[{"domain":"host.net"}],
@@ -91,7 +91,7 @@ class CustomTransport(unittest.IsolatedAsyncioTestCase):
     async def check(self, name="files.example.com", enabled=True, sni=None, ips=("8.8.8.8",),
                     packet=True, port=443):
         s = strict_session()
-        s.config = core.Config.read({**settings.DEFAULT,"customRules":[custom("files.example.com",enabled)]})
+        s.config = core.Config.read({**configured(),"customRules":[custom("files.example.com",enabled)]})
         reader = asyncio.StreamReader()
         reader.feed_data(f"CONNECT {name}:{port} HTTP/1.1\r\n\r\n".encode())
         if packet:

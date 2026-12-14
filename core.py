@@ -234,13 +234,16 @@ class Hop:
     def read(cls, value):
         if value is None:
             return None
-        if value["scheme"] not in ("http", "https", "socks5"):
+        if value["scheme"] not in ("http", "https", "http-basic", "socks5"):
             raise Denied("第二跳仅支持 HTTP、HTTPS CONNECT 或 SOCKS5 代理")
+        if value["scheme"] == "http-basic" and (not value.get("username") or not value.get("password")):
+            raise ProxyAuthDenied("HTTP 第二跳账号登录需要用户名和密码。")
         try:
             addr = str(ipaddress.ip_address(value["host"]))
         except ValueError:
             raise Denied("第二跳请填写固定公网 IP 地址") from None
-        return cls(value["scheme"], _public_ip(addr, None), _port(value["port"]), _credentials(value))
+        scheme = "http" if value["scheme"] == "http-basic" else value["scheme"]
+        return cls(scheme, _public_ip(addr, None), _port(value["port"]), _credentials(value))
 
 
 @dataclass(frozen=True)
@@ -282,6 +285,8 @@ class Config:
                                   if row["enabled"] and "expiresAt" in row)
             except ValueError as exc:
                 raise Denied(str(exc)) from None
+            if up.get("port") is None:
+                raise Denied("请先在出网链路中填写上游代理端口")
             port, up_port = _port(value["listenPort"]), _port(up["port"])
             if host == str(listen) and up_port == port:
                 raise Denied("上游不能是网关自身")
@@ -446,6 +451,8 @@ async def _tunnel(session, addr, port):
                 if second.scheme == "socks5":
                     try:
                         await strict_upstream.socks5_connect(reader, writer, addr, port, second.auth)
+                    except strict_upstream.FixedRelayAuthError as exc:
+                        raise ProxyAuthDenied(str(exc)) from None
                     except strict_upstream.FixedRelayError as exc:
                         raise Denied(str(exc)) from None
                 else:
@@ -459,7 +466,10 @@ async def _tunnel(session, addr, port):
         if (isinstance(exc, Exception) and not session.closed and session.link_failure and
                 ((stage == "firstHop" and (writer is None or second is not None)) or
                  isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)))):
-            session.link_failure(session, stage)
+            if isinstance(exc, ProxyAuthDenied):
+                session.link_failure(session, stage, "auth")
+            else:
+                session.link_failure(session, stage)
         # Keep the original exception identity for the concurrent probe timer.
         if isinstance(exc, (Exception, asyncio.CancelledError)):
             exc.gateway_stage = stage
@@ -685,6 +695,9 @@ async def _verify_exit(session):
 def _probe_reason(exc):
     if not isinstance(exc, Denied):
         return _message(exc)
+    if isinstance(exc, ProxyAuthDenied):
+        hop = "第二跳" if getattr(exc, "gateway_stage", "") == "secondHop" else "第一跳"
+        return hop + "代理认证未通过，请检查凭据"
     # Never forward arbitrary text from a nested check into a probe summary.
     detail = str(exc)
     if "拒绝 CONNECT" in detail:
@@ -1213,13 +1226,13 @@ class Engine:
     def heartbeat(self, token):
         return self._call(self._heartbeat(token))
 
-    def _lost_proxy(self, session, stage):
+    def _lost_proxy(self, session, stage, reason=None):
         if self._session is not session or session.closed or not session.guard_token:
             return
         session.cancel()
         self._snapshot()
         # The controller will call stop() on this event loop. Never wait on it here.
-        threading.Thread(target=session.guard_token, args=(stage,), daemon=True,
+        threading.Thread(target=session.guard_token, args=(stage, reason), daemon=True,
                          name="VMGate upstream loss").start()
 
     async def _start(self, raw):

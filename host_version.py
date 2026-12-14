@@ -1,0 +1,4 @@
+"""Host releases advance independently of the Guest installer generation."""
+
+HOST_RELEASES = ("v1.3", "v1.3.1", "v1.3-rc.1", "v1.3-rc.2")
+VERSION = HOST_RELEASES[-1]

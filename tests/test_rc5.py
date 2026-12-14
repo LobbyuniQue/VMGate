@@ -79,7 +79,7 @@ class ChangeTests(unittest.TestCase):
         adapter = dict(alias=c.config["interfaceAlias"], ip=c.config["listenIp"], prefixLength=23)
         c.interfaces = [adapter]
         draft = settings.display(c.config)
-        draft["upstream"]["port"] += 1
+        draft["upstream"]["port"] = 8889
         plan = self.preview(draft, "save")
         self.assertTrue(plan["rebind"])
         self.assertEqual(plan["adjustedPrefix"],23)

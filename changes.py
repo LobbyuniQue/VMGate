@@ -91,10 +91,13 @@ def rule_diff(old, new):
 def _endpoint(hop):
     if not hop:
         return "未使用"
+    if hop["port"] is None:
+        return "未配置"
     host = hop["host"]
     if ":" in host:
         host = "[" + host + "]"
-    return f'{hop["scheme"].upper()} · {host}:{hop["port"]}'
+    protocol = "HTTP 账号登录" if hop["scheme"] == "http-basic" else hop["scheme"].upper()
+    return f'{protocol} · {host}:{hop["port"]}'
 
 
 def _credentials(hop):

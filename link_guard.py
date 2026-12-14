@@ -32,6 +32,8 @@ def _ip(value):
 def sample(config):
     host = config["upstream"]["host"]
     port = config["upstream"]["port"]
+    if port is None:
+        raise Unavailable("请先在出网链路中填写上游代理端口。")
     address = _ip("127.0.0.1" if host == "localhost" else host)
     listen = _ip(config["listenIp"])
     if sys.platform == "win32":

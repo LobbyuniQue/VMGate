@@ -84,6 +84,18 @@ def verify(out, runtime):
     return "".join(f"{digest(out/name)}  {name}\n" for name in artifacts)
 
 
+def check_manifest(out, checksums, *, write_checksums=False):
+    manifest = out / "SHA256SUMS.txt"
+    if manifest.exists():
+        if manifest.read_text("ascii") != checksums:
+            raise ValueError("Package checksums have changed.")
+    elif write_checksums:
+        with manifest.open("x", encoding="ascii", newline="\n") as handle:
+            handle.write(checksums)
+    else:
+        raise ValueError("Missing SHA256SUMS.txt. Only the initial build may use --write-checksums.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
@@ -91,11 +103,5 @@ if __name__ == "__main__":
     parser.add_argument("--write-checksums", action="store_true")
     opts = parser.parse_args()
     checksums = verify(opts.out, opts.runtime)
-    manifest = opts.out / "SHA256SUMS.txt"
-    if manifest.exists():
-        if manifest.read_text("ascii") != checksums:
-            raise ValueError("Package checksums have changed.")
-    elif opts.write_checksums:
-        with manifest.open("x", encoding="ascii", newline="\n") as handle:
-            handle.write(checksums)
+    check_manifest(opts.out, checksums, write_checksums=opts.write_checksums)
     print(checksums, end="")

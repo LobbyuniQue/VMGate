@@ -63,7 +63,7 @@ class Profiles:
             path = self.location(key) / "config.json"
             if not path.is_file():
                 raise ValueError("其他档案缺少配置，请先恢复后重试。")
-            other, _ = settings.load(path)
+            other, _ = settings.load(path, require_existing=True)
             if cfg["guestIp"] == other["guestIp"]:
                 raise ValueError("该固定地址已分配给其他档案，请为每台来宾使用独立地址。")
 
@@ -102,7 +102,8 @@ class Profiles:
         path = directory / "config.json"
         if not path.is_file():
             raise ValueError("档案配置丢失，请先恢复原文件。")
-        loaded = settings.load(path, with_history=with_history)
+        loaded = settings.load(path, with_history=with_history, require_existing=True)
         self._unique(loaded[0], key)
-        self._store(self.names, key)
+        if key != self.current:
+            self._store(self.names, key)
         return directory, *loaded

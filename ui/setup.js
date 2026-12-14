@@ -46,7 +46,7 @@ const setupPanel = (() => {
     link:'interface', filter:'harden', boot:'harden', staticLease:'guestIp', listener:'port',
     ruleTCP:'harden',ruleUDP:'harden',ruleGateway:'harden'};
   const byAction = {audit:'host', harden:'host', 'undo-host':'harden', kit:'kit',
-    guest:'guest', 'removal-kit':'removal', 'import-hop':'hop', 'guest-test':'report',
+    guest:'guest', 'removal-kit':'removal', 'guest-test':'report',
     'save-rules':'rules','check-rule':'rules','select-profile':'profile','create-profile':'addProfile',
     'observer-kit':'observer','revoke-observer':'observer',checkup:'test','check-kit':'test',
     identify:'identify',bind:'identify',probe:'firstHop',save:'save',stop:'lock',region:'region'};
@@ -133,10 +133,11 @@ const setupPanel = (() => {
       if (state?.identity?.required && !state.identity.name) return state.identity.preview ? 'bind' : 'identify';
       return valid(v) ? 'guide' : 'guest';
     }
+    if (!state?.config?.upstream?.port) return 'upPort';
     return faultTarget(v?.failedStage, v?.message, v?.heartbeatFailure) || (failed(v) ? 'firstHop' : 'upstream');
   }
   function fromMessage(message = '') {
-    if (/地区库|地区数据库/.test(message)) return 'region';
+    if (/地区库|地区数据库|地区域名库/.test(message)) return 'region';
     if (/绑定|虚拟机身份/.test(message)) return 'identify';
     if (/锁网体检|来宾保护异常/.test(message)) return 'test';
     if (/回执/.test(message)) return 'guest';
@@ -197,19 +198,18 @@ const setupPanel = (() => {
       shown.title = source.title;
     }
     showGlobalLock();
-    $('quick-route').disabled = !data;
+    $('quick-route').disabled = !data || Boolean(data.profileError);
     const host = statusOf('host'), guest = statusOf('guest'), up = statusOf('upstream');
     const locked = data && !isOnline() && !data.status.running;
     const needsVm = vm?.required && !vm.name;
     const older = guest?.ok && data.guestBuild && guest.guestBuild < data.guestBuild;
     const issue = $('setup-issue');
-    const issueTarget = data && (
+    const issueTarget = data && !protectionIssue() && (
       hasConflict() ? ['confirm','草稿和当前配置有冲突'] :
       dirty ? ['save','有未保存的修改，搭建操作已暂停'] :
       data.profiles?.error ? ['profile','当前档案需要检查'] :
       data.diagnosticHold ? ['test','上次来宾保护检查异常，请保持锁网并重新体检'] :
       data.receiptReview ? ['guest','体检已通过，请重新导入来宾回执'] :
-      cfg.blockRegions && !data.country?.ready ? ['region','地区库未就绪，已禁止启动。请核对安装文件'] :
       vm?.error ? ['identify','虚拟机身份未通过复核'] :
       needsVm && valid(host) ? [vm.preview ? 'bind' : 'identify','请确认要接入的虚拟机'] :
       locked && data.lastLock?.level === 'error' && ![host,guest,up].some(failed)
@@ -259,17 +259,19 @@ const setupPanel = (() => {
     const time = guest?.checkedAt ? ' · 自检 ' + eventTime(guest.checkedAt) : '';
     $('quick-guest-time').textContent = !data ? '' : guest?.clockSkew ? '来宾时钟可能偏快，请校时后重新自检'
       : valid(guest) ? '仅反映部署时的状态' + time : '';
-    $('quick-upstream-hint').textContent = !data ? '等待核对出口。' : failed(up) ? simple(up)
+    $('quick-upstream-hint').textContent = !data ? '等待核对出口。'
+      : !cfg.upstream?.port ? '请点「设置上游」，填写并保存代理端口。' : failed(up) ? simple(up)
       : valid(up) ? (up.result?.exitCountry ? '出口地区 ' + up.result.exitCountry + ' · ' : '') + '已通过代理完成 HTTPS 验证。'
       : cfg.blockRegions && !cfg.secondHop && cfg.upstream?.scheme === 'http'
         ? '已开启地区封锁，本地代理还需要固定境外第二跳。' : '核对上游代理，测试通过后再启用网关。';
     const ready = data && readiness() && !dirty;
     $('quick-harden').classList.toggle('suggested',failed(host) && forCheck('host') === 'harden');
-    $('quick-route').classList.toggle('suggested',failed(up));
+    $('quick-route').classList.toggle('suggested',Boolean(data) && (!cfg.upstream?.port || failed(up)));
     $('quick-attest').classList.toggle('suggested',!valid(guest) && !!data?.receiptReview);
     $('setup-title').textContent = isOnline() ? '网关检查' : '搭建网关';
     if (locked && !pending && ready && !serverBusy()) $('route-summary').textContent = '检查已通过。点击启用后，将再次核对网络和出口。';
-    $('region-note').textContent = !data ? '等待核对地区策略。' : cfg.blockRegions
+    $('region-note').textContent = !data ? '等待核对地区策略。' : data.profileError ? '原档案尚未加载，无法确认地区策略。'
+      : regionProblem() ? '数据未就绪，请检查上方提示。' : cfg.blockRegions
       ? '已开启，地区未知的目标也会阻断。' : '已关闭，目标地区不受限制。';
     $('link-note').textContent = !data ? '状态暂时无法确认。' : isOnline()
       ? data.health?.linkActive && data.health.heartbeatActive ? '正在监测本机链路和出口，异常时断开所有连接。' : '网关已开启，正在复核。'
@@ -295,7 +297,7 @@ const setupPanel = (() => {
       if (!$(id).disabled) $(id).click();
     });
     $('global-lock').addEventListener('click', () => { if (canStop()) action('stop'); });
-    $('quick-route').addEventListener('click', () => go('firstHop'));
+    $('quick-route').addEventListener('click', () => go(state?.config?.upstream?.port ? 'firstHop' : 'upPort'));
     $('guest-how').addEventListener('click', () => go('guide'));
     $('setup-issue').addEventListener('click', event => go(event.currentTarget.dataset.where));
     for (const btn of document.querySelectorAll('[data-help]')) {

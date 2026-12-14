@@ -20,7 +20,7 @@ import core
 import domain_policy
 import settings
 from test_allowed_rules import OUTER
-from test_control import FakeDeploy, FakeEngine
+from test_control import FakeDeploy, FakeEngine, configured
 from test_core import hello
 from test_strict_core import output_stream, strict_session, with_ech
 from traffic import Traffic
@@ -75,9 +75,9 @@ class GrantSettings(unittest.TestCase):
             self.assertEqual([clock() for _ in range(4)], [1005,1006,2000,2001])
 
     def test_preview_default_is_separate_from_stable_and_explicit_state_directory(self):
-        with patch("deploy.kit.GUEST_RELEASES", ("v1.3.1", "v1.3-rc.1")):
+        with patch("host_version.VERSION", "v1.3-rc.3"):
             preview=settings.local_directory()
-        with patch("deploy.kit.GUEST_RELEASES", ("v1.3.1",)):
+        with patch("host_version.VERSION", "v1.4"):
             stable=settings.local_directory()
         self.assertEqual(preview.name.lower(), "vmgate-preview")
         self.assertEqual(stable.name.lower(), "vmgate")
@@ -227,7 +227,7 @@ class GrantTransport(unittest.IsolatedAsyncioTestCase):
         self.configure(self.end)
 
     def configure(self, until):
-        self.session.config = core.Config.read(dict(settings.DEFAULT, customRules=[grant(until)]))
+        self.session.config = core.Config.read(dict(configured(), customRules=[grant(until)]))
 
     async def handshake(self, packet=None, ips=("8.8.8.8",), *, resolve=None, tunnel=None, drain_error=False):
         incoming, writer = asyncio.StreamReader(), output_stream()
@@ -414,7 +414,7 @@ class HeartbeatReasons(unittest.IsolatedAsyncioTestCase):
             with self.subTest(code=code):
                 engine=core.Engine.__new__(core.Engine)
                 engine._probes=set()
-                live=engine._session=core.Session(core.Config.read(settings.DEFAULT))
+                live=engine._session=core.Session(core.Config.read(configured()))
                 live.exit_country="US"
                 live.exit_marker=b"one"
                 live.guard_token=object()

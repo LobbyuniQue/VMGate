@@ -59,6 +59,7 @@ class ExpiryIntegration(unittest.TestCase):
                 with socket.socket() as candidate:
                     candidate.bind(("127.0.0.1", 0))
                     address = candidate.getsockname()
+                c.config["upstream"]["port"] = proxy.server_address[1]
                 cfg = replace(core.Config.read(c.config), listen=address[0], guest=address[0],
                               port=address[1], regional=False, upstream="127.0.0.1",
                               upstream_port=proxy.server_address[1])
@@ -205,8 +206,8 @@ class GuardTests(unittest.TestCase):
         c.perform("save", dict(draft, allowedRuleIds=[]))
         c.perform("start", {"revision":c.revision})
         disk = c.config_path.read_bytes()
-        draft["upstream"]["port"] += 1
-        for action in ("save", "import-hop", "region"):
+        draft["upstream"]["port"] = 8889
+        for action in ("save", "region"):
             with self.assertRaises(RevisionConflict):
                 c.perform(action, draft)
         with self.assertRaises(ValueError):

@@ -15,16 +15,18 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+# File-based callers don't add the sibling icon module's directory to sys.path.
+for directory in (ROOT / "packaging", ROOT):
+    if str(directory) not in sys.path:
+        sys.path.insert(0, str(directory))
 import geodb
-from win_icon import icon
+from host_version import VERSION
 
-VERSION = "v1.3-rc.1"
 INDEX = "data/country.vmg"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
-    "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
+    "host_version.py", "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
     "diagnostics.py", "profiles.py", "deploy/identity.py", "traffic.py",
     "deploy/observer.py", "deploy/Observer.cs", "deploy/Start-Observer.cmd",
     "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/setup.js", "ui/traffic.js", "ui/changes.js", "ui/diagnose.js", "ui/rules.js",
@@ -70,26 +72,51 @@ def release_identity(versions):
     return base, f"{stable_number(base)}.{revision}"
 
 
-def checked_ledger(root, version):
-    """Validate both guest installers from source before creating any output."""
-    source = root / "deploy"
-    module = ast.parse((source / "kit.py").read_text(encoding="utf-8-sig"))
+# G1/G2 predate the stable host history. G6 is the last guest revision cut on RC.
+G6_HISTORY = ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1", "v1.3-rc.2")
+G6_FILES = {
+    "guest-windows.ps1": "15743a5075eb8cf227db1554de0344c485f9a129ed94419f822ad0966eb60fcf",
+    "linux-setup.sh": "c60c52b576352609ff5d78bf9c20732b933c1c0ca15e3e58b4392975cad35cce",
+    "Windows-Setup.cmd": "12ba641027f89981b9e1722b0e7cdcda0269dc7e153fb95f378ce66ff721dd98",
+    "guest-check.ps1": "74f11a34bd79b1bf48d875300d8126289a557c140bd58c52ea1a6882fc54e0c0",
+    "Observer.cs": "5f469fc2fe3ac95226cdc85ca4078a46dab673a7763578b0e0c16e06c2a1204e",
+    "Start-Observer.cmd": "d27873e13d6cad0071969a6697ea6b66de3aed50b4acf825ac018d1c5cf8536d",
+    "README.txt": "70e1b029a3297ccbd4eba5212a1cf07c793190f25a574b0fd0403e52203ea9e9",
+}
+
+
+def _history(path, name):
+    module = ast.parse(path.read_text(encoding="utf-8-sig"))
     rows = [ast.literal_eval(node.value) for node in module.body
-            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == "GUEST_RELEASES"
-                                                   for t in node.targets)]
-    ledger = rows[0] if len(rows) == 1 else None
-    if (not isinstance(ledger, tuple) or ledger[:5] != ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1")
-            or any(not isinstance(item, str) or not item.strip() for item in ledger)
-            or len(set(ledger)) != len(ledger) or ledger[-1] != version):
-        raise ValueError("Append this host version to the existing Guest release history.")
-    number = len(ledger)
+            if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name for t in node.targets)]
+    if (len(rows) != 1 or not isinstance(rows[0], tuple)
+            or any(not isinstance(v, str) or not v.strip() for v in rows[0])):
+        raise ValueError(f"Invalid {name} history in {path.name}.")
+    return rows[0]
+
+
+def checked_ledger(root, version):
+    """An RC advances only the host and must reuse the preceding Guest."""
+    source = root / "deploy"
+    hosts = _history(root / "host_version.py", "HOST_RELEASES")
+    baseline = G6_HISTORY[2:]
+    if hosts[:len(baseline)] != baseline or hosts[-1] != version:
+        raise ValueError("Host version does not match the host release history.")
+    base, numeric = release_identity(hosts)
+    guests = _history(source / "kit.py", "GUEST_RELEASES")
+    stable = tuple(tag for tag in hosts[len(baseline):] if "-rc." not in tag)
+    if guests != G6_HISTORY + stable:
+        raise ValueError("Keep the Guest generation unchanged on RC. Advance it only on a stable release.")
+    number = len(guests)
     for filename, prefix in (("guest-windows.ps1", "$guestBuild="),
                              ("linux-setup.sh", "GUEST_BUILD = ")):
         lines = (source / filename).read_text(encoding="utf-8-sig").splitlines()
         if [line for line in lines if line.startswith(prefix)] != [prefix + str(number)]:
             raise ValueError(f"{filename} must use Guest G{number} for {version}.")
-    # G1 and G2 predate the first stable entry in the shared ledger.
-    base, numeric = release_identity(ledger[2:])
+    if number == 6:
+        for filename, digest in G6_FILES.items():
+            if hashlib.sha256((source / filename).read_bytes()).hexdigest() != digest:
+                raise ValueError(f"{filename} differs from the frozen G6 files.")
     return number, base, numeric
 
 
@@ -112,14 +139,23 @@ def check_release(root, version):
 
 
 def output_folder(out=None):
-    # Never put a new build into the original installation by default.
+    # The managed checkout lives two levels below the deployment and backups.
+    managed = ROOT.name == "00-源码" and ROOT.parent.name == "工作区"
+    project = ROOT.parent.parent if managed else ROOT
+    workspace = project / "工作区"
+    builds = workspace / "02-构建"
     if out is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        out = ROOT / "工作区" / "02-构建" / VERSION / stamp
+        out = builds / VERSION / stamp
     out = Path(out).resolve()
-    if (out == ROOT or out.is_relative_to((ROOT / "release").resolve())
-            or out.is_relative_to((ROOT / "备份区").resolve())):
-        raise ValueError("Use a new build folder outside the installation and backup folders.")
+    protected = [project / "release", project / "备份区", project / "00-常用入口",
+                 ROOT / "release", ROOT / "备份区", workspace / "04-发布"]
+    if managed:
+        protected.append(ROOT)
+    if (out in (project, ROOT, workspace, builds, builds / VERSION)
+            or any(out.is_relative_to(p.resolve()) for p in protected)
+            or (out.is_relative_to(project) and not out.is_relative_to(builds / VERSION))):
+        raise ValueError("Use a fresh versioned build folder outside the source, releases and backups.")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise FileExistsError("Choose a new or empty build folder.")
     return out
@@ -132,6 +168,7 @@ def build(runtime, out):
     with runtime.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != RUNTIME_HASH:
             raise ValueError("Unexpected Python 3.14.11 x64 embedded ZIP.")
+    from win_icon import icon
     dest = out / "VMGate-Windows-x64"
     runtime_dir = dest / "runtime"
     app = dest / "app"

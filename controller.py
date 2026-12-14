@@ -21,7 +21,6 @@ from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
 from claude_rules import (catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids,
                           permanent, TEMPORARY_MINUTES)
-from strict_upstream import load_sakuracat_hop
 from core import ANTHROPIC_INGRESS, Engine, HeartbeatError
 from deploy import identity, kit, observer
 from deploy.history import DeploymentHistory
@@ -33,7 +32,7 @@ VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
-VERSIONED_ACTIONS = {"removal-kit", "preview", "rule-history", "clear-rule-history", "save", "save-rules", "import-hop", "region", "harden", "undo-host", "start",
+VERSIONED_ACTIONS = {"recheck-data", "removal-kit", "preview", "rule-history", "clear-rule-history", "save", "save-rules", "region", "harden", "undo-host", "start",
                      "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test",
                      "observer-kit", "revoke-observer"}
 PROFILE_ACTIONS = {"kit", "guest", "audit", "probe"}
@@ -140,14 +139,20 @@ class Controller:
         self.engine.admit_gate = self._admit
         self.engine.peer_gate = self._peer_gate
         try:
-            if self.profiles.path.exists() and not self.config_path.is_file():
-                raise ValueError("档案配置缺失。")
-            self.config, self.pairing, records = settings.load(self.config_path, with_history=True)
+            existing = self.profiles.path.exists() or self.receipt_path.exists() or self._vm_path.exists()
+            self.config, self.pairing, records = settings.load(
+                self.config_path, with_history=True, require_existing=existing)
             self.profiles.ensure_available(self.config)
             self.rule_history, self.history_invalid = changes.load_history(records)
-        except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+            # A display placeholder is never a candidate for saving or pairing.
             self.config, self.pairing = deepcopy(settings.DEFAULT), secrets.token_urlsafe(24)
-            self.profile_error = "保存的配置无法读取。请重新核对并保存配置。"
+            if isinstance(exc, domain_policy.DomainPolicyError) and not self.domain_info["ready"]:
+                self.profile_error = "地区域名库无法校验，原档案已保护。请恢复同版本的域名库后重新加载。"
+            elif isinstance(exc, domain_policy.DomainPolicyError):
+                self.profile_error = "原档案中的域名未通过当前策略校验。请核对原档案与数据版本。"
+            else:
+                self.profile_error = "无法读取原档案，已禁止覆盖。请恢复原配置文件后重新加载。"
             self.log("error", self.profile_error)
         try:
             self.accept_receipt(json.loads(self.receipt_path.read_text("utf-8")), persist=False)
@@ -186,7 +191,8 @@ class Controller:
                 self.revision = secrets.token_hex(16)
             return "新档案已创建，当前档案保持不变。请切换后单独配置并部署。"
         with self.mutex:
-            directory, cfg, pairing, records = self.profiles.select(payload.get("id"), with_history=True)
+            key = self.profiles.current if action == "recheck-data" else payload.get("id")
+            directory, cfg, pairing, records = self.profiles.select(key, with_history=True)
             self.rule_history, self.history_invalid = changes.load_history(records)
             self.directory = directory
             self.config_path, self.receipt_path = directory / "config.json", directory / "receipt.json"
@@ -589,6 +595,12 @@ class Controller:
             self.country["ready"] = False
         return self.country["ready"] and self.domain_info["ready"]
 
+    def _require_region_data(self):
+        if not self.verify_country():
+            failed = [name for name, data in (("IP 地区库", self.country), ("地区域名库", self.domain_info))
+                      if not data["ready"]]
+            raise ValueError("、".join(failed) + "未通过完整性校验，网关保持锁定。请恢复同版本数据后重新检查。")
+
     def refresh_interfaces(self):
         try:
             result = self.deploy.host_inventory()
@@ -637,7 +649,8 @@ class Controller:
                                  ruleHistory=dict(count=len(self.rule_history), limit=changes.HISTORY_LIMIT,
                                                   invalid=self.history_invalid),
                                  customLimit=MAX_CUSTOM_RULES, observerIssued=bool(observer.load(self.directory, self.pairing)),
-                                 profiles=self.profiles.info(), identity=self._vm_info(), metrics=self.metrics.snapshot(),
+                                 profiles=self.profiles.info(), profileError=self.profiles.error or self.profile_error,
+                                 identity=self._vm_info(), metrics=self.metrics.snapshot(),
                                  checkup=self._check_state(), guestTest=self.guest_test,
                                  diagnosticHold=self._hold_path.exists(), receiptReview=self._receipt_review_path.exists(),
                                  revision=self.revision, health=self._health(),
@@ -798,8 +811,8 @@ class Controller:
     def probe(self, cfg):
         epoch = self.epoch
         try:
-            if cfg["blockRegions"] and not self.verify_country():
-                raise ValueError("地区库未通过完整性校验，监听端口保持关闭。")
+            if cfg["blockRegions"]:
+                self._require_region_data()
             result = self.engine.probe(cfg)
             if not result.get("ok"):
                 raise ValueError("上游代理未通过 HTTPS 探测。")
@@ -828,16 +841,22 @@ class Controller:
             raise ValueError("宿主隔离未通过，查看检查详情。")
         self._confirm_vm(cfg, epoch)
         try:
-            if cfg["blockRegions"] and not self.verify_country():
-                raise ValueError("地区库未通过完整性校验。")
+            if cfg["blockRegions"]:
+                self._require_region_data()
             with self.mutex:
                 if self.epoch != epoch:
                     raise ValueError("启动已取消。")
             if hasattr(self.engine, "set_observer_key"):
                 self.engine.set_observer_key(observer.load(self.directory, self.pairing))
             first = self._sample_link(cfg)
-            self.engine.link_failure = lambda stage: self._link_failed(
-                epoch, "上游代理连接中断，已锁网。请确认代理服务及地址。", stage)
+            def on_proxy_loss(stage, reason=None):
+                if reason == "auth":
+                    hop = "第二跳" if stage == "secondHop" else "第一跳"
+                    self._link_failed(epoch, f"{hop}代理认证未通过，已锁网。请核对凭据。",
+                                      stage, heartbeatFailure="auth")
+                else:
+                    self._link_failed(epoch, "上游代理连接中断，已锁网。请确认代理服务及地址。", stage)
+            self.engine.link_failure = on_proxy_loss
             result = self.engine.start(cfg) or {}
             verified_at = self.clock()
         except Exception as exc:
@@ -1056,9 +1075,19 @@ class Controller:
                 if (action in VERSIONED_ACTIONS or scoped) and payload.get("revision") != self.revision:
                     raise RevisionConflict("配置版本已变化，请核对最新配置后重新提交。")
                 cfg = deepcopy(self.config)
-            recovery = action == "preview" and payload.get("target") == "save"
-            if self.profiles.error or (self.profile_error and not recovery and action not in ("save","select-profile","refresh")):
+            if self.profiles.error or (self.profile_error and action not in ("recheck-data","select-profile","refresh")):
                 raise ValueError(self.profiles.error or self.profile_error)
+            if action == "recheck-data":
+                if set(payload) != {"revision"} or self.online or self.engine.status().get("running"):
+                    raise ValueError("请先锁定网关，再检查数据和原档案。")
+                self._require_region_data()
+                if self.profile_error:
+                    try:
+                        self._profile(action, cfg, payload)
+                    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                        raise ValueError("原档案仍无法读取，已保持锁定。请核对配置文件、白名单和本机账户。") from None
+                    return "已重新加载原档案。请复核后手动启用网关。"
+                return "IP 地区库和地区域名库校验通过，网关保持锁定。"
             if action == "preview":
                 return self._preview(cfg, payload)
             if action in ("rule-history", "clear-rule-history"):
@@ -1077,18 +1106,15 @@ class Controller:
                 message = self._bind(action, cfg, payload, epoch)
             elif action in ("create-profile", "select-profile"):
                 message = self._profile(action, cfg, payload)
-            elif action in ("save", "save-rules", "import-hop"):
-                if action == "import-hop":
-                    payload = {**cfg, "secondHop": load_sakuracat_hop()}
-                target = "save" if action == "import-hop" else action
-                new = self._candidate(target, cfg, payload)
-                if review is None and action != "import-hop":
+            elif action in ("save", "save-rules"):
+                new = self._candidate(action, cfg, payload)
+                if review is None:
                     # An older console can drop the deadline field on round trip.
                     # Never silently promote an expiring grant into a permanent one.
                     before = {r["domain"]: r.get("expiresAt") for r in cfg["customRules"]}
                     if any(r.get("expiresAt") != before.get(r["domain"]) for r in new["customRules"]):
                         raise ValueError("临时规则或有效期已变化，请在新版控制台核对并确认。")
-                if review is not None and not changes.matches(review, self._review_key, target, self.revision, payload, new):
+                if review is not None and not changes.matches(review, self._review_key, action, self.revision, payload, new):
                     raise ValueError("草稿或实际网卡参数已变化，请重新核对后保存。")
                 if action == "save-rules":
                     return self._save_rules(new)
@@ -1112,8 +1138,7 @@ class Controller:
                 if changed:
                     self.receipt_path.unlink(missing_ok=True)
                     self._vm_path.unlink(missing_ok=True)
-                message = ("已导入固定第二跳，网关已锁定。请验证出网链路。"
-                           if action == "import-hop" else "配置已保存，网关已锁定。")
+                message = "配置已保存，网关已锁定。"
             elif action == "removal-kit":
                 if self.online or self.engine.status().get("running"):
                     raise ValueError("请先锁定网关，再下载来宾卸载包。")

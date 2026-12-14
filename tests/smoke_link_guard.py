@@ -1,5 +1,6 @@
 """Use real loopback TCP, OS listener metadata and the production transport. No public traffic."""
 import argparse
+import base64
 import contextlib
 from dataclasses import replace
 import json
@@ -19,20 +20,47 @@ def check(mode):
     failure = threading.Event()
     close = threading.Event()
     samples = []
+    relay = {"socks-auth":"socks5", "http-auth":"http-basic"}.get(mode)
+    accepted = b"HTTP/1.1 200 OK\r\n\r\n"
+    auth = b"Proxy-Authorization: Basic " + base64.b64encode(b"demo:sample")
 
     class Proxy(socketserver.StreamRequestHandler):
         def handle(self):
             with contextlib.suppress(OSError):
                 self.connection.settimeout(20)
-                if not read_head(self.connection):
+                first = read_head(self.connection)
+                if not first:
                     return
-                if failure.is_set():
+                if relay:
+                    # The first and second proxies are both simulated within this
+                    # one loopback socket. Never open a connection to the target.
+                    assert first.startswith(b"CONNECT 8.8.4.4:1080 ") and auth not in first
+                    self.connection.sendall(accepted)
+                    if relay == "socks5":
+                        assert self.rfile.read(3) == b"\x05\x01\x02"
+                        self.connection.sendall(b"\x05\x02")
+                        assert self.rfile.read(13) == b"\x01\x04demo\x06sample"
+                        if failure.is_set():
+                            self.connection.sendall(b"\x01\x01")
+                            return
+                        self.connection.sendall(b"\x01\x00")
+                        assert self.rfile.read(10) == b"\x05\x01\x00\x01\x08\x08\x08\x08\x01\xbb"
+                        self.connection.sendall(b"\x05\x00\x00\x01" + bytes(6))
+                    else:
+                        second = read_head(self.connection)
+                        assert second.startswith(b"CONNECT 8.8.8.8:443 ") and auth in second
+                        if failure.is_set():
+                            self.connection.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                            return
+                        self.connection.sendall(accepted)
+                elif failure.is_set():
                     if mode == "auth":
                         self.connection.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
                     else:
                         close.wait(20)  # The listener still exists. No reply at all.
                     return
-                self.connection.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                else:
+                    self.connection.sendall(accepted)
                 self.connection.recv(4096)
                 self.connection.sendall(b"ACK")
                 self.connection.recv(1)
@@ -54,8 +82,11 @@ def check(mode):
             with socket.socket() as candidate:
                 candidate.bind(("127.0.0.1", 0))
                 address = candidate.getsockname()
+            if relay:
+                c.config["secondHop"] = dict(scheme=relay,host="8.8.4.4",port=1080,
+                                             username="demo",password="sample")
             cfg = replace(core.Config.read(c.config), listen=address[0], guest=address[0],
-                          port=address[1], regional=False, second=None)
+                          port=address[1], regional=False)
             with patch.object(core.Config, "read", return_value=cfg), \
                     patch.object(core, "_probe", AsyncMock(return_value={"ok": True})):
                 c.perform("start", {"revision": c.revision})
@@ -73,7 +104,7 @@ def check(mode):
                 failure.set()
                 if mode == "listener":
                     proxy.server_close()
-                elif mode == "auth":
+                elif mode == "auth" or relay:
                     fresh = others.enter_context(socket.create_connection(address, 2))
                     fresh.sendall(b"CONNECT 8.8.8.8:443 HTTP/1.1\r\n\r\n")
                 try:
@@ -88,6 +119,9 @@ def check(mode):
                 assert not c._admit() and not c.engine.status()["running"]
                 assert not c.state()["verification"]["upstream"]["ok"]
                 assert c.last_lock["level"] == "error"
+                if relay:
+                    assert c.last_lock.get("failedStage") == "secondHop"
+                    assert c.last_lock.get("heartbeatFailure") == "auth"
                 if mode == "silent":
                     assert elapsed >= link_guard.HEARTBEAT_TIMEOUT
                     assert elapsed < link_guard.HEARTBEAT_LEASE + 1
@@ -112,7 +146,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     results = []
-    for mode in ["listener"] * args.repeat + ["auth", "silent"]:
+    for mode in ["listener"] * args.repeat + ["auth", "silent", "http-auth", "socks-auth"]:
         results.append(check(mode))
         print(json.dumps(results[-1]), flush=True)
     if args.output:

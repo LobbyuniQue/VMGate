@@ -5,12 +5,18 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 import zipfile
 
+SOURCE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE / "packaging"))
+from build import VERSION, check_guest_release
 
-def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
+
+def smoke(root, *, rules_only=False):
+    expected_guest = check_guest_release(SOURCE, VERSION)
     with tempfile.TemporaryDirectory() as userdir:
         p = subprocess.Popen([str(root/"runtime/python.exe"), "-B", str(root/"app/app.py"),
                               "--no-browser","--emit-entry","--state-dir", userdir],
@@ -34,6 +40,9 @@ def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
             assert status == 200 and not state["status"]["running"] and state["country"]["ready"]
             assert state["config"]["guestIp"].endswith(".20")
             credentials.update({"X-VMGate-Token":state["token"], "Content-Type":"application/json"})
+            assert state["config"]["upstream"]["port"] is None
+            assert req("POST", "/api/import-hop", credentials,
+                       json.dumps({"revision":state["revision"]}).encode())[0] == 404
             for path in ["/","/style.css","/setup.js","/app.js","/traffic.js","/changes.js","/diagnose.js","/rules.js"]:
                 status, _, content = req("GET", path, credentials)
                 assert status == 200 and len(content) > 1000
@@ -74,7 +83,8 @@ def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
             status, _, data = req("POST","/api/rule-history",credentials,current)
             records=json.loads(data)
             assert status==200 and len(records["items"])==1 and records["items"][0]["customRules"]==[]
-            assert state["guestBuild"]==5 and state["health"]["linkIntervalMs"] <= 200
+            assert state["guestBuild"] == expected_guest, f"Guest build differs from {VERSION}"
+            assert state["health"]["linkIntervalMs"] <= 200
             assert not state["health"]["linkActive"] and not state["health"]["heartbeatActive"]
             status, _, data=req("POST","/api/removal-kit",credentials,current)
             assert status==200
@@ -106,19 +116,9 @@ def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
             assert status == 400 and not json.loads(data)["state"]["status"]["running"]
             status, _, data = req("POST","/api/probe", credentials,b"{}")
             result = json.loads(data)
-            assert status == 400, "Strict mode accepted a local mixed proxy with no fixed exit."
+            assert status == 400 and "端口" in result["message"]
             assert not result["state"]["status"]["running"]
-            print("Default local mixed proxy correctly refused while strict mode is active.")
-            if with_sakuracat_hop:
-                status, _, data = req("POST","/api/import-hop", credentials,
-                                      json.dumps({"revision":state["revision"]}).encode())
-                assert status == 200, json.loads(data).get("message")
-                status, _, data = req("POST","/api/probe", credentials,b"{}")
-                result = json.loads(data)
-                assert status == 200, result.get("message")
-                upstream = result["state"]["verification"]["upstream"]["result"]
-                assert upstream["exitCountry"] and not result["state"]["status"]["running"]
-                print("Fixed relay exit verified while the guest listener stayed closed.")
+            print("Unconfigured first hop correctly refused. No fallback proxy used.")
             status, _, data = req("POST","/api/audit", credentials,b"{}")
             inspected = json.loads(data)["state"]
             print("Host audit:", [(v["id"],v["ok"]) for v in inspected["verification"]["host"]["checks"]])
@@ -135,8 +135,6 @@ def smoke(root, with_sakuracat_hop=False, *, rules_only=False):
 if __name__ == "__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("release",type=Path)
-    mode=parser.add_mutually_exclusive_group()
-    mode.add_argument("--with-sakuracat-hop", action="store_true")
-    mode.add_argument("--rules-only",action="store_true")
+    parser.add_argument("--rules-only",action="store_true")
     args = parser.parse_args()
-    smoke(args.release.resolve(),args.with_sakuracat_hop,rules_only=args.rules_only)
+    smoke(args.release.resolve(),rules_only=args.rules_only)

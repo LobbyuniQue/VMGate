@@ -22,7 +22,7 @@ const icons = {
   checklist: '<path d="m2.5 6.5 1.8 1.9L7.5 5m3 2h10m-18 9.5 1.8 1.9 3.2-3.4m3 2h10"/>',
   save: '<path d="M4 3h13l3 3v14H4zM7 3v6h9V3M8 20v-6h8v6"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8.5v.5"/>',
-  spark: '<path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5z"/>',
+
   search: '<circle cx="10" cy="10" r="6.5"/><path d="m15 15 5.5 5.5"/>',
   download: '<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>',
   upload: '<path d="M12 16V4m-4 4 4-4 4 4M4 16v4h16v-4"/>',
@@ -82,17 +82,17 @@ let lastSync = '';
 let unresolvedAction = '';
 let lockOutstanding = '';
 const operations = {
-  save:'正在保存并锁定网关', 'save-rules':'正在单独保存白名单并锁定网关', 'import-hop':'正在导入第二跳', region:'正在切换地区策略',
+  save:'正在保存并锁定网关', 'save-rules':'正在单独保存白名单并锁定网关', region:'正在切换地区策略',
   harden:'正在配置宿主机隔离', 'undo-host':'正在撤销宿主机隔离',
   start:'正在检查并开启网关', stop:'正在锁定网关', quit:'正在锁定并退出',
   audit:'正在检查宿主机', probe:'正在验证上游出口', kit:'正在生成部署包',
   refresh:'正在读取网卡', guest:'正在核对来宾回执', identify:'正在识别运行中的来宾', bind:'正在复核绑定对象',
   'clear-rule-history':'正在清空白名单历史',
-  'select-profile':'正在切换档案', 'create-profile':'正在创建档案', checkup:'正在复核隔离、来宾和链路',
+  'select-profile':'正在切换档案', 'create-profile':'正在创建档案', 'recheck-data':'正在核验本机数据和原档案', checkup:'正在复核隔离、来宾和链路',
   'observer-kit':'正在生成应用识别包', 'revoke-observer':'正在撤销应用识别',
   'check-kit':'正在生成只读检查包', 'guest-test':'正在核实来宾报告'
 };
-const changesGateway = new Set(['save','save-rules','import-hop','region','harden','undo-host','start','stop','quit']);
+const changesGateway = new Set(['save','save-rules','region','harden','undo-host','start','stop','quit']);
 const deferPolling = new Set(['save','save-rules','stop','quit']);
 const reopenHint = '请在宿主机重新打开 VMGate.exe，Linux 使用 start-linux.py。';
 const stageNames = {firstHop:'第一跳', secondHop:'第二跳', exit:'出口核验', dns:'DNS 解析', targetTls:'目标 TLS', total:'总耗时'};
@@ -417,7 +417,7 @@ function readForm() {
     guestIp: $('guest-ip').value.trim(),
     prefixLength: Number($('prefix').value),
     upstream: {
-      scheme: $('up-scheme').value, host: $('up-host').value.trim(), port: Number($('up-port').value),
+      scheme: $('up-scheme').value, host: $('up-host').value.trim(), port: $('up-port').value ? Number($('up-port').value) : null,
       username: $('up-user').value, password: $('up-pass').value, clearPassword: $('clear-pass').checked
     },
     secondHop: $('hop-toggle').getAttribute('aria-checked') === 'true' ? {
@@ -443,7 +443,11 @@ function showHopFields(on) {
   $('hop-fields').hidden = !on;
   $('hop-host').required = on;
   $('hop-port').required = on;
-  $('hop-hint').textContent = $('hop-scheme').value === 'https' ? 'HTTPS 证书必须包含所填的公网 IP。'
+  const login = $('hop-scheme').value === 'http-basic';
+  $('hop-auth-label').textContent = login ? '用户名和密码必填' : '可选';
+  if (on && login) $('hop-auth').open = true;
+  $('hop-hint').textContent = login ? '使用 HTTP CONNECT 和 Basic 认证。第一跳可见代理凭据，请只使用可信第一跳。'
+    : $('hop-scheme').value === 'https' ? 'HTTPS 证书必须包含所填的公网 IP。'
     : 'HTTP 和 SOCKS5 的代理认证在第一跳内以明文传输，请使用可信的第一跳。';
 }
 function fillForm() {
@@ -497,7 +501,8 @@ function fillForm() {
   $('clear-pass-row').hidden = !up.passwordSet;
   $('hop-user').placeholder = cfg.secondHop?.usernameSet ? '已保存，可填写新用户名' : '未填写';
   $('hop-pass').placeholder = cfg.secondHop?.passwordSet ? '留空以保留已存密码' : '未填写';
-  $('clear-hop-pass-row').hidden = !cfg.secondHop?.passwordSet && !cfg.secondHop?.usernameSet;
+  $('clear-hop-pass-row').hidden = $('hop-scheme').value === 'http-basic' ||
+    (!cfg.secondHop?.passwordSet && !cfg.secondHop?.usernameSet);
 }
 function ruleFields(cfg) {
   return {allowedRuleIds:cfg.allowedRuleIds || [], customRules:cfg.customRules || []};
@@ -527,7 +532,11 @@ function failed(value) {
   if (value.pending === true || value.message === '尚未检查') return false;
   return value.ok === false && Boolean(value.message || value.checks?.length || value.error);
 }
-function statusOf(key) { return connected ? state?.verification?.[key] : undefined; }
+function statusOf(key) {
+  const result = connected ? state?.verification?.[key] : undefined;
+  if (key === 'upstream' && result?.ok && !savedConfig().upstream?.port) return undefined;
+  return result;
+}
 function isOnline() { return connected && state?.status?.online === true; }
 function serverBusy() { return connected && state?.status?.busy === true; }
 function canStop() {
@@ -550,22 +559,34 @@ function renderOperation() {
   }
   document.querySelector('.topology').classList.toggle('online', active && !transition);
   const closing = connected && !active && state?.status?.running;
+  $('state-badge').dataset.state = !connected && !closed ? 'unknown' : transition ? 'pending'
+    : active ? 'online' : closing || protectionIssue() || state?.lastLock?.level === 'error' ? 'error' : 'locked';
   $('state-badge').querySelector('b').textContent = closed ? '网关已锁定' : !connected ? '状态未知'
     : transition ? '操作中' : active ? '网关在线' : closing ? '入口待确认' : '网关已锁定';
   $('route-summary').textContent = closed ? '网关已锁定。重新运行 VMGate 可打开控制台。'
     : !connected ? '等待本地控制服务确认当前链路和网关状态。'
     : transition ? description + '，请等待操作结果。'
+    : state?.profileError ? '原档案未加载。网关保持锁定，已暂停配置写入。'
     : closing ? '监听仍在运行，尚未确认入口关闭。可以立即锁定。'
     : active ? '代理入口已打开，仅允许指定来宾使用此链路。' : '代理入口已关闭。完成检查并启用后，来宾才可出网。';
   $('deploy-progress').textContent = !connected ? '当前检查结果待确认'
-    : transition ? description : active ? '网关在线' : state?.diagnosticHold ? '来宾保护待复核'
+    : transition ? description : active ? '网关在线' : protectionIssue() ? '数据待复核' : state?.diagnosticHold ? '来宾保护待复核'
     : state?.identity?.required && !state.identity.name ? '等待绑定来宾'
     : '已完成 ' + checks.filter(item => valid(statusOf(item.key))).length + ' 项检查，共 3 项';
 }
+function regionProblem() {
+  if (!connected || !savedConfig().blockRegions) return '';
+  const missing = [];
+  if (state?.country?.ready !== true) missing.push('IP 地区库');
+  if (state?.ruleSources?.domains?.ready !== true) missing.push('地区域名库');
+  return missing.length ? missing.join('、') + '未就绪，已禁止启动。请恢复同版本数据文件后重新校验。' : '';
+}
+function protectionIssue() {
+  return connected ? state?.profileError || regionProblem() : '';
+}
 function readiness() {
   return !state?.diagnosticHold && !state?.receiptReview && !state?.profiles?.error && (!state?.identity?.required || Boolean(state.identity.name))
-    && checks.every(item => valid(statusOf(item.key))) && (!savedConfig().blockRegions ||
-      (state?.country?.ready === true && state?.ruleSources?.domains?.ready !== false));
+    && connected && Boolean(savedConfig().upstream?.port) && !protectionIssue() && checks.every(item => valid(statusOf(item.key)));
 }
 let guestMode = '', guestModeKey = '';
 function guestGuide() {
@@ -614,7 +635,14 @@ function controls() {
   const busy = Boolean(pending) || serverBusy();
   const active = isOnline();
   const ok = connected && Boolean(state);
-  const writable = ok && hasRevision();
+  const readOnly = ok && Boolean(state.profileError);
+  const writable = ok && hasRevision() && !readOnly;
+  const issue = protectionIssue();
+  $('data-guard').hidden = !issue;
+  $('data-guard-note').textContent = issue;
+  $('recheck-data').textContent = readOnly ? '重新加载原档案' : '重新校验数据';
+  $('recheck-data').hidden = Boolean(state?.profiles?.error);
+  $('recheck-data').disabled = !issue || busy || dirty || active || Boolean(state?.status?.running) || !hasRevision();
   const conflict = hasConflict();
   renderConflict();
   renderOperation();
@@ -654,31 +682,36 @@ function controls() {
   $('save-bottom').disabled = $('save').disabled = !writable || conflict || !rulesReady || !changed || busy;
   $('undo').disabled = !ok || (!changed && !conflict) || Boolean(pending) || (conflict && $('reload-config').disabled);
   $('undo').textContent = conflict ? '放弃草稿并载入新版' : onlyRules ? '撤销白名单编辑' : '撤销未保存编辑';
-  $('preset').disabled = !writable || Boolean(pending);
   $('hop-toggle').disabled = !writable || Boolean(pending);
   $('refresh-ifaces').disabled = !ok || busy;
   $('quit').disabled = !ok || pending === 'quit';
   $('region-toggle').disabled = !writable || busy || dirty;
   $('region-toggle').title = dirty ? '请先保存或撤销链路编辑'
     : (savedConfig().blockRegions ? '关闭地区封锁' : '开启地区封锁') + (active ? '。将关闭现有连接，通过复核后自动恢复出网。' : '。网关将保持锁定。');
-  for (const id of ['import-hop','audit','harden','undo-host','kit','attest','probe']) {
-    $(id).disabled = !ok || busy || dirty || (['import-hop','harden','undo-host'].includes(id) && !writable);
+  for (const id of ['audit','harden','undo-host','kit','attest','probe']) {
+    $(id).disabled = !ok || readOnly || busy || dirty || (['harden','undo-host'].includes(id) && !writable);
     $(id).title = dirty ? '请先保存或撤销链路编辑' : '';
   }
+  if (ok && !savedConfig().upstream?.port) {
+    $('probe').disabled = true;
+    $('probe').title = '请先在出网链路填写并保存上游代理端口';
+  }
   const hostReady = valid(statusOf('host'));
-  $('kit').disabled = !ok || busy || dirty || !hostReady;
+  $('kit').disabled = !ok || readOnly || busy || dirty || !hostReady;
   $('kit-gate').textContent = !ok ? '宿主隔离检查结果待确认。' : dirty ? '请先保存或撤销链路编辑，再检查宿主隔离。'
     : hostReady ? '导出时会再次检查宿主机隔离，确认专属网关端口受保护。'
       : '请先应用宿主机隔离规则并通过上一步检查，再下载来宾部署包。';
   guestGuide();
+  if (readOnly) $('removal-kit').disabled = true;
   $('form-message').textContent = !ok ? '连接本地控制台后可核对和编辑当前配置。'
+    : readOnly ? '档案未加载，表单仅显示默认值。请到网关总览恢复原档案。'
     : !writable ? '服务未提供配置版本。请重新打开新版 VMGate 控制台。'
     : conflict ? '配置有冲突，草稿已保留。请先核对页面顶部的变更。'
     : onlyRules && diffs.route ? '出网链路另有草稿。本页只保存白名单，保留链路编辑。'
     : onlyRules && diffs.rules ? '仅更新域名规则。保存后网关将锁定。'
     : diffs.rebind ? '网卡或地址有改动。保存会使原回执失效，请核对后再提交。'
     : dirty ? '有未保存的修改。保存链路后，网关将锁定并要求重新检查。' : '配置已同步。修改并保存后需重新检查链路。';
-  $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。';
+  $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : issue || (busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。');
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
   for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
   // A background audit owns the write lock, but check-rule is stateless.
@@ -827,7 +860,7 @@ function renderLab() {
   examRow(guest,'来宾时钟', skew === null ? null : !skew, '未见明显偏差', '请校时');
   const note = $('exam-note');
   note.classList.toggle('attention', Boolean(data?.diagnosticHold || report?.passed === false));
-  note.classList.toggle('caution', Boolean(!data?.diagnosticHold && (data?.receiptReview || (report?.passed && report?.clockSkew))));
+  note.classList.toggle('caution', !data || Boolean(!data.diagnosticHold && (data.receiptReview || (report?.passed && report?.clockSkew))));
   note.textContent = !data ? '控制台未连接，无法核实当前保护状态。' :
     data.diagnosticHold ? '上次保护检查未通过。请修复后保持锁网，重新运行体检并导入通过的报告。' :
     data.receiptReview && !run?.pending ? '锁网体检已通过。请在来宾重新自检，然后到“部署与检查”导入新回执。' :
@@ -988,7 +1021,7 @@ function renderLogs() {
 }
 function render() {
   const cfg = savedConfig(), up = cfg.upstream || {};
-  document.querySelector('.flow').hidden = !connected;
+  document.querySelector('.flow').hidden = !connected || Boolean(state?.profileError);
   $('flow-guest').textContent = cfg.guestIp || '未指定';
   $('flow-listen').textContent = cfg.listenIp && cfg.listenPort ? cfg.listenIp + ':' + cfg.listenPort : '未配置';
   $('flow-upstream').textContent = up.host && up.port ? up.host + ':' + up.port : '未配置';
@@ -997,25 +1030,32 @@ function render() {
   document.querySelector('.flow').classList.toggle('with-hop',Boolean(hop));
   $('hop-wire').hidden = $('hop-node').hidden = !hop;
   $('flow-up-name').textContent = hop ? '第一跳代理' : '上游出口';
-  $('flow-hop-protocol').textContent = hop ? hop.scheme.toUpperCase() + ' 代理' : '第二跳';
+  $('flow-hop-protocol').textContent = hop?.scheme === 'http-basic' ? 'HTTP 账号登录' : hop ? hop.scheme.toUpperCase() + ' 代理' : '第二跳';
   $('flow-hop').textContent = hop ? hop.host + ':' + hop.port : '—';
   $('region-toggle').setAttribute('aria-checked', String(Boolean(cfg.blockRegions)));
-  $('region-toggle').hidden = !connected;
+  $('region-toggle').hidden = !connected || Boolean(state?.profileError);
   const db = state?.country || {};
   const domains = state?.ruleSources?.domains || {};
-  $('database-status').textContent = !connected ? '地区策略待确认' : db.ready ? '地区库就绪' + (db.version ? ' · ' + db.version : '') : '地区库未就绪';
+  $('database-status').textContent = !connected ? '地区策略待确认' :
+    (db.ready === true ? 'IP 地区库就绪' + (db.version ? ' · ' + db.version : '') : 'IP 地区库未就绪') +
+    (domains.ready === true ? ' · 地区域名库就绪' : ' · 地区域名库未就绪');
   const dbVersion = /^(\d{4})-(0[1-9]|1[012])$/.exec(typeof db.version === 'string' ? db.version : '');
   const domainsVersion = /^v2fly-(\d{4})(0[1-9]|1[012])\d{8}(?:\+|$)/.exec(typeof domains.version === 'string' ? domains.version : '');
   const now = new Date();
+  renderedMonth = utcMonth(now);
   const monthDelta = match => match ? (now.getUTCFullYear() - Number(match[1])) * 12 + now.getUTCMonth() + 1 - Number(match[2]) : 0;
   const dbStale = Boolean(connected && db.ready === true && monthDelta(dbVersion) >= 3);
   const domainsStale = Boolean(connected && domains.ready === true && monthDelta(domainsVersion) >= 3);
   const age = $('database-age');
   age.hidden = !(dbStale || domainsStale);
-  age.textContent = dbStale && domainsStale
-    ? '地区库和地区域名库均已超过两个自然月，部分归属或收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。'
-    : dbStale ? '地区库已超过两个自然月，部分归属可能有变化。请核对新版数据包，当前封锁规则继续生效。'
-    : domainsStale ? '地区域名库已超过两个自然月，部分收录范围可能有变化。请核对新版数据包，当前封锁规则继续生效。' : '';
+  const detail = dbStale && domainsStale
+    ? '地区库和地区域名库均已超过两个自然月，部分归属或收录范围可能有变化。'
+    : dbStale ? '地区库已超过两个自然月，部分归属可能有变化。'
+    : '地区域名库已超过两个自然月，部分收录范围可能有变化。';
+  const protection = protectionIssue() ? '，当前保护状态请以检查结果为准。'
+    : !cfg.blockRegions ? '，地区封锁当前已关闭。'
+    : isOnline() ? '，当前封锁规则继续生效。' : '，网关尚未启用。';
+  age.textContent = age.hidden ? '' : detail + '请核对新版数据包' + protection;
   const probe = statusOf('upstream');
   $('exit-check-summary').textContent = probe?.message && probe.message !== '尚未检查'
     ? probe.message : connected ? '尚无出口验证结果。' : '当前出口待确认。';
@@ -1041,10 +1081,12 @@ function render() {
     $('health-policy').textContent = fast + '每 ' + h.interval + ' 秒启动宿主与上游完整复核。任一结果超过 ' + h.validFor + ' 秒未更新，网关自动锁定。';
   }
   updateHealth();
-  $('checks-count').textContent = (connected ? count : '—') + ' / 3';
+  $('checks-count').textContent = protectionIssue() ? '待复核' : (connected ? count : '—') + ' / 3';
   if (connected) fillForm();
   renderLab(); renderMigration(); renderLogs(); controls();
 }
+let renderedMonth;
+const utcMonth = date => date.getUTCFullYear() * 12 + date.getUTCMonth();
 function renderKey(data) {
   // Countdown nodes have their own timer. Keep diagnostics, fingerprints,
   // revision checks, token changes and the emergency lock fully live.
@@ -1060,7 +1102,7 @@ function accept(data) {
     $('log-query').value = $('log-action').value = $('log-level').value = '';
   }
   const stable = connected && !pending && !lockOutstanding && !connectionNotice && !sessionExpired &&
-    state && renderKey(data) === renderKey(state);
+    state && renderedMonth === utcMonth(new Date()) && renderKey(data) === renderKey(state);
   state = data;
   healthReceivedAt = performance.now();
   token = data.token || token;
@@ -1183,7 +1225,7 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
           } else resetDraft();
         } else draftRejected = true;
       }
-      if (name === 'select-profile') resetDraft();
+      if (name === 'select-profile' || name === 'recheck-data' && state?.profileError) resetDraft();
       if (data.state && token && !sessionExpired) accept(data.state);
       if (name === 'guest-test' && data.state?.guestTest?.passed === false) {
         notice(data.message || '体检未通过，网关已锁定。请核对来宾保护。','failure',true,'checkup');
@@ -1258,6 +1300,18 @@ function submitForm() {
   }
   if (!$('config-form').reportValidity()) return;
   const cfg = readForm();
+  if (cfg.secondHop?.scheme === 'http-basic') {
+    const prior = formConfig().secondHop, next = cfg.secondHop;
+    const retain = prior?.scheme === next.scheme && prior.host === next.host && prior.port === next.port;
+    const needUser = !next.username && !(retain && prior.usernameSet);
+    const needPass = !next.password && !(retain && prior.passwordSet && !next.username);
+    if (needUser || needPass) {
+      $('hop-auth').open = true;
+      notice('HTTP 第二跳账号登录需要用户名和密码。更换地址或账号后请重新输入凭据。','warning');
+      $(needUser ? 'hop-user' : 'hop-pass').focus();
+      return;
+    }
+  }
   if (cfg.upstream.clearPassword && cfg.upstream.password) {
     notice('请输入新密码或选择移除已存密码。', 'warning');
     $('up-pass').focus();
@@ -1344,27 +1398,21 @@ $('config-form').addEventListener('input',draftChanged);
 $('config-form').addEventListener('change',draftChanged);
 $('config-form').addEventListener('submit',event => { event.preventDefault(); submitForm(); });
 $('refresh-ifaces').addEventListener('click',() => action('refresh',{},'网卡列表已更新。'));
+$('recheck-data').addEventListener('click', () => {
+  if (connected && !$('recheck-data').disabled) action('recheck-data', {revision:state.revision});
+});
 $('hop-toggle').addEventListener('click',() => { showHopFields($('hop-toggle').getAttribute('aria-checked') !== 'true'); markDirty(); });
-$('hop-scheme').addEventListener('change',() => showHopFields(true));
-$('import-hop').addEventListener('click',() => {
-  if (dirty || pending || !hasRevision()) return;
-  const revision = state.revision;
-  confirmAction('导入 SakuraCat 的固定第二跳',
-    '将读取本机 SakuraCat 中唯一启用的自配链式代理，保存为 VMGate 的第二跳，并立即锁定网关。其他链路设置保留。',
-    ['在“部署与检查”测试出网链路，查看实测出口地区。', '重新启用后，来宾联网和定期出口检测都会使用该代理的流量。'],
-    '导入并锁定', () => { if (!dirty && !pending) action('import-hop', {revision}, '已导入固定第二跳，网关已锁定。'); });
+$('hop-scheme').addEventListener('change',() => {
+  if ($('hop-scheme').value === 'http-basic') $('clear-hop-pass').checked = false;
+  showHopFields(true);
+  const old = formConfig().secondHop;
+  $('clear-hop-pass-row').hidden = $('hop-scheme').value === 'http-basic' || !(old?.usernameSet || old?.passwordSet);
 });
 $('interface').addEventListener('change',() => {
   const iface = state?.interfaces?.find(obj => obj.alias === $('interface').value);
   if (iface?.ip) $('listen-ip').value = iface.ip;
   if (iface?.prefixLength) $('prefix').value = iface.prefixLength;
   markDirty();
-});
-$('preset').addEventListener('click',() => {
-  $('up-scheme').value='http'; $('up-host').value='127.0.0.1'; $('up-port').value='12450'; $('up-user').value=''; $('up-pass').value='';
-  $('clear-pass').checked = Boolean(formConfig().upstream?.passwordSet);
-  markDirty();
-  notice('已填写 SakuraCat 的本地 HTTP 代理，保存后生效。');
 });
 function undoDraft() {
   const discard = () => {

@@ -145,8 +145,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject_post(403)
         action = self.path.removeprefix("/api/")
         if not self.path.startswith("/api/") or action not in {
-                "preview","rule-history","clear-rule-history",
-                "save","save-rules","import-hop","region","audit","harden","undo-host","probe","guest","start","stop","kit","removal-kit","refresh","quit",
+                "preview","rule-history","clear-rule-history","recheck-data",
+                "save","save-rules","region","audit","harden","undo-host","probe","guest","start","stop","kit","removal-kit","refresh","quit",
                 "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule"}:
             return self.reject_post(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
