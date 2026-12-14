@@ -58,6 +58,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(c._admit())
         self.assertTrue(c.expire_if_due())
         self.assertFalse(c.state()["verification"]["guest"]["ok"])
+        self.assertEqual(c.state()["lastLock"]["lockReason"], "receiptExpired")
         self.assertFalse(c.online)
 
     def test_classic_operations_and_wrong_receipts_are_denied(self):

@@ -194,7 +194,8 @@ class G7Controller(Controller):
             if not self.online or (epoch is not None and epoch != self.epoch) or self._fresh():
                 return False
             self._revoke()
-            self.log("warning", "G7 回执时效已到，已断网。请在来宾重新核验。", "lock")
+            self.log("warning", "G7 回执时效已到，已断网。请在来宾重新核验。",
+                     "lock", lockReason="receiptExpired")
         self._stop_engine()
         return True
 

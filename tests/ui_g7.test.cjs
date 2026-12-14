@@ -73,5 +73,34 @@ test('G7 reports the failed step and opens only the matching controls',async t=>
   await page.locator('#quickStart').waitFor();
   assert.equal(await jump.count(),0);
   assert(!await page.locator('#setupProxy').isVisible());
+  state=locked();
+  state.remaining=0;
+  state.verification.guest.ok=false;
+  state.verification.upstream={ok:true,message:'上一次出口验证成功'};
+  state.lastLock={message:'回执已到期，已断网。',action:'lock',level:'warning',lockReason:'receiptExpired'};
+  for(const width of [1280,375]){
+    await page.setViewportSize({width,height:740});
+    await page.reload();
+    await page.locator('#showReceiptSteps').click();
+    assert.equal(await page.innerText('#upstreamBadge'),'上次通过');
+    assert.match(await page.innerText('#guestHint'),/Check \/ export/);
+    assert(await page.locator('#receiptHelp[open] summary').evaluate(e=>{
+      const r=e.getBoundingClientRect();
+      return document.activeElement===e && r.top>0 && r.bottom<innerHeight &&
+        document.documentElement.scrollWidth<=innerWidth;
+    }));
+    assert(await page.locator('#upload').isEnabled());
+    assert(await page.locator('[data-action=start]').isDisabled());
+    assert(await page.locator('#quickStart').isHidden());
+  }
+  // A receipt accepted in another tab clears the obsolete recovery link.
+  state.verification.guest.ok=true;
+  state.remaining=180;
+  await page.locator('#quickStart').waitFor();
+  assert.equal(await jump.count(),0);
+  await page.reload();
+  await page.locator('#quickStart').waitFor();
+  assert(await page.locator('#notice').isHidden());
+  assert.deepEqual(posts,[['/api/start','current']]);
   assert.deepEqual(errors,[]);
 });

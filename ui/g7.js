@@ -43,7 +43,12 @@ function openIssue(stage) {
     input.closest('fieldset').scrollIntoView({block:'center'});
   }
 }
-function notice(message, bad=false, stage=null) {
+function canGuideReceipt() {
+  const v=state?.verification;
+  return connected && !closed && !pending && !state?.status.busy && !state?.status.online &&
+    !state?.status.running && v?.host.ok && !v.guest.ok;
+}
+function notice(message, bad=false, stage=null, guideReceipt=false) {
   clearTimeout(noticeTimer);
   el('notice').hidden = !message;
   el('notice').className = bad ? 'bad' : '';
@@ -55,6 +60,20 @@ function notice(message, bad=false, stage=null) {
     button.textContent=issue.button+'　›';
     button.onclick=()=>openIssue(stage);
     el('notice').replaceChildren(issue.text,button);
+  }else if(guideReceipt && !stage && !state.verification.guest.ok){
+    const button=document.createElement('button');
+    button.type='button';
+    button.id='showReceiptSteps';
+    button.setAttribute('aria-controls','receiptHelp');
+    button.textContent='查看回执步骤　›';
+    button.onclick=()=>{
+      if(!canGuideReceipt())return;
+      const help=el('receiptHelp');
+      help.open=true;
+      help.querySelector('summary').focus({preventScroll:true});
+      help.scrollIntoView({block:'center'});
+    };
+    el('notice').replaceChildren(message,button);
   }else el('notice').textContent=message;
   if(message && !bad && !pending)noticeTimer=setTimeout(()=>notice(''),6000);
 }
@@ -137,7 +156,7 @@ function controls() {
   el('setupProxy').hidden=!needsProxy() && !issue;
   put('setupProxy',issue?.button || '设置上游代理');
   const fix=el('notice').querySelector('button');
-  if(fix)fix.disabled=!issue || !!pending;
+  if(fix)fix.disabled=fix.id==='showReceiptSteps' ? !canGuideReceipt() : !issue || !!pending;
   modeControls();
   connectionView();
   for(const b of document.querySelectorAll('.proxy-open')) b.disabled = !connected || !state?.proxy || closed;
@@ -150,20 +169,26 @@ function render(s) {
   const v=s.verification, live=s.status.online;
   if ((!old || wasLive) && !live && !pending) {
     const reason=s.lastLock || s.events.find(e=>e.action==='lock');
-    if(reason && ['warning','error'].includes(reason.level))notice(reason.message,true,reason.failedStage);
+    const expired=reason?.lockReason==='receiptExpired';
+    if(reason && ['warning','error'].includes(reason.level) && !(expired && v.guest.ok)){
+      notice(reason.message,true,reason.failedStage,expired || (!reason.lockReason && v.host.ok));
+    }
     else if(wasLive)notice('网关已锁定，请重新核对链路状态。',true);
   }
-  if(!pending && live && (!wasLive || old?.modeSwitch?.paused!==s.modeSwitch?.paused))notice('');
+  if(!pending && ((live && (!wasLive || old?.modeSwitch?.paused!==s.modeSwitch?.paused)) ||
+    (v.guest.ok && el('showReceiptSteps'))))notice('');
   put('vm',s.vm); put('guest',s.guest); put('gateway',s.gateway);
   el('hops').firstElementChild.textContent = needsProxy()?'待设置':s.second ? '双跳代理' : '单跳代理';
   put('link','●　控制台已连接');
   for (const key of ['host','guest','upstream']) {
-    put(key+'Badge',v[key].ok?'已通过':'待验证');
+    const past=key==='upstream' && !live && !v.guest.ok;
+    put(key+'Badge',v[key].ok?(past?'上次通过':'已通过'):'待验证');
     el(key+'Badge').className = v[key].ok?'pass':'';
   }
   put('hostHint',v.host.ok?'VMnet1 隔离和 G7 专用入站规则已通过检查。':'已有 G7 规则请点「重新检查」。首次配置前请断开虚拟网线。');
-  put('guestHint',v.guest.ok?'G7 已配对，回执剩余 '+Math.floor(s.remaining/60)+' 分 '+s.remaining%60+' 秒。到期自动锁网。':
-    s.modeSwitch?.paired?'锁网后等 G7Switch 还原系统代理，再核验来宾。助手中途退出请重开原助手。':
+  const left=s.remaining>0?'剩余 '+Math.floor(s.remaining/60)+' 分 '+s.remaining%60+' 秒':'将在 1 秒内到期';
+  put('guestHint',v.guest.ok?'G7 已配对，回执'+left+'。到期自动锁网。':
+    s.modeSwitch?.paired?'锁网后等 G7Switch 还原系统代理。在来宾点 Check / export，再导入新回执。':
     '首次部署请离线安装，无需助手。已有 G7 点击 Check / export，再导入新回执。');
   put('upstreamHint',needsProxy()?'先设置单跳或双跳代理。两种接入方式共用这条链路。':
     upstreamIssue(s)?.text || (v.upstream.ok||v.upstream.failedStage?v.upstream.message:'按已保存的链路检查出口，验证失败时保持断网。'));

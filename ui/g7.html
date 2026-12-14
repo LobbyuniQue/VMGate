@@ -45,11 +45,11 @@
 <article><div class="row"><small>02</small><span id="guestBadge">待确认</span></div><h2>部署来宾并核对回执</h2><p id="guestHint">首次部署请离线安装。已有 G7 可直接导入回执。</p>
 <input id="file" type="file" accept=".json" hidden>
 <div class="guest-actions"><button id="guestKit" class="secondary" data-action="g7-kit" disabled>下载 G7 来宾包</button><button id="upload" disabled>导入回执</button></div>
-<details><summary>如何安装或重新导出</summary>
-<p>断开虚拟网线，将来宾包离线传入对应虚拟机并解压。升级时请保留原防火墙恢复信息。</p>
-<p>运行 Windows-Setup.cmd，点击「1. Offline lock」。成功后仅接回 VMnet1，点击「2. Finish setup」。</p>
-<p>首次部署无需助手。使用过系统代理时，请先锁网，等 G7Switch 还原系统代理后再在来宾核验。若助手中途退出，请重新打开原助手。</p>
-<p>已部署 G7 时，点击「Check / export」，将 VMGate-Receipt.json 导入这里。回执从检查起有效 15 分钟，到期自动锁网。</p></details></article>
+<details id="receiptHelp"><summary>如何重新导出或首次安装</summary>
+<p><b>已装 G7，无需重装。</b>先锁网，等 G7Switch 还原系统代理。若助手中途退出，请重新打开原助手。</p>
+<p>在来宾运行 Windows-Setup.cmd，点「Check / export」。回到这里点「导入回执」，选择新的 VMGate-Receipt.json。回执从来宾检查起最多有效 15 分钟。</p>
+<p><b>首次安装或升级</b>　断开虚拟网线，将来宾包离线传入对应虚拟机并解压。升级时保留原防火墙恢复信息。</p>
+<p>运行 Windows-Setup.cmd，点「1. Offline lock」。成功后仅接回 VMnet1，点「2. Finish setup」。首次部署无需助手。</p></details></article>
 <article><div class="row"><small>03</small><span id="upstreamBadge">待确认</span></div><h2>验证并出网</h2><p id="upstreamHint">按已保存的链路检查出口。验证失败时保持断网。</p>
 <button id="setupProxy" class="proxy-open" aria-haspopup="dialog" hidden>设置上游代理</button><button data-action="start">验证并开启</button><button class="flat" data-action="probe">只测链路</button>
 <details><summary>流量范围</summary><p>仅支持按域名访问的网页流量。拒绝未知地区、加密主机名、直连 IP、QUIC 和 IPv6。经典代理的白名单不在这里生效。</p></details></article>
