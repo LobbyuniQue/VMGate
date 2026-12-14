@@ -64,3 +64,11 @@
 **/*.png
 **/.env*
 /release/
+
+# RC.3 lab sources only. No runtime state, binaries or network profiles.
+!/experimental/
+/experimental/*
+!/experimental/*.py
+!/experimental/report.html
+!/experimental/run-lab.cmd
+!/docs/transparent-lab.md

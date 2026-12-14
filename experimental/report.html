@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>VMGate · 透明网关实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6f4;color:#173530;font:15px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif}
+main,nav{margin:auto;width:min(1130px,92%)}header{background:#102c29;color:white}nav,.row,.brand,.actions,.stage,.summary{display:flex;align-items:center;justify-content:space-between;gap:15px}
+nav{min-height:78px}.brand{font-size:25px;font-weight:700;gap:11px}.brand svg{width:39px}nav small{font:14px Consolas,monospace;color:#afcec4}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:20px}
+.sub,small,.explain{color:#55716b}.intro{margin:32px 0 22px}.intro .row{flex-wrap:wrap}.intro small{font-size:14px}
+.hero{background:radial-gradient(ellipse at 75% 30%,#205848,transparent 80%),#0b342e;color:#effff9;border-radius:19px;overflow:hidden}
+.summary{padding:23px 33px;border-bottom:1px solid #ffffff21}.summary strong{font-size:35px;color:#98f6cd}.summary small{color:#c5e0d8;font-size:15px;margin-left:7px}.summary span{border-radius:30px;font-size:15px;padding:5px 15px}
+.stage{padding:32px 42px;gap:18px}.node{display:grid;text-align:center;justify-items:center;gap:6px;min-width:145px;font-size:18px}.node small{font-size:14px;color:#c0dcd3}.node svg{width:52px;height:52px;padding:11px;border-radius:14px;background:#f1fff610;border:1px solid #a4e3ce55;color:#a3f4d2;margin-bottom:4px}.node.middle svg{background:#9beec9;color:#123c33}
+.wire{flex:1;text-align:center;font:14px Consolas,monospace;color:#bee6d6;margin-top:-42px}.wire div{height:1px;background:#7dbca2;position:relative;margin-top:9px}.wire div:after{position:absolute;content:"";right:0;top:-3px;transform:rotate(45deg);width:6px;height:6px;border-top:1px solid;border-right:1px solid}
+.note{padding:15px 30px;background:#041e1a66;color:#d0ece0;text-align:center}.grid{display:grid;grid-template-columns:minmax(0,1fr) 305px;gap:19px;align-items:start;margin:20px 0 44px}
+section,aside{border:1px solid #d9e5df;background:white;border-radius:17px;overflow:hidden}section .row{padding:21px 23px;flex-wrap:wrap}
+.actions{gap:4px}button{font:inherit;font-size:14px;cursor:pointer;border-radius:8px;color:#35544c;padding:6px 13px;border:0;background:#eef4f1}button[aria-pressed=true]{background:#086a56;color:white}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:14px}th,td{padding:12px 10px;border-top:1px solid #e8eeeb}th{background:#f7f9f8;font-size:13px;color:#49685f;font-weight:500}
+td:first-child,th:first-child{padding-left:21px;color:#637972;font-family:Consolas,monospace}td:nth-child(2){font-weight:600;white-space:nowrap}td:nth-child(4){color:#57756d;white-space:nowrap}td:last-child{padding-right:19px;white-space:nowrap;text-align:right}th:last-child{text-align:right;padding-right:25px}
+.ok,.warn{color:#00604b;background:#dff7eb;border-radius:7px;padding:4px 10px;font-size:13px;font-weight:600}.warn{background:#ffefdc;color:#8a4212}
+aside{padding:23px}aside h2{margin-bottom:15px}aside p{font-size:14px;color:#475f5a;margin:7px 0 20px}aside p:last-child{margin-bottom:0}
+hr{border:0;border-top:1px solid #dce7e1;margin:20px 0}.hint{font-size:13px;color:#667e75;padding:14px 22px;border-top:1px solid #e5ece7}#empty{padding:26px;text-align:center}
+@media(max-width:960px){.grid{grid-template-columns:1fr}.node{min-width:110px}.stage{padding:22px 18px}aside{grid-row:2}}
+@media(max-width:650px){.node{min-width:0;flex:1;font-size:14px}.node small{font-size:12px}.node svg{width:42px;height:42px}.stage{gap:2px;padding:21px 5px}.wire{flex:0 0 16px;font-size:0}.intro h1{font-size:26px}.summary{padding:14px 18px}.summary strong{font-size:27px}.note{font-size:13px;padding:12px 18px}.summary span{font-size:13px}.row{gap:8px}td:first-child,th:first-child,td:nth-child(4),th:nth-child(4){display:none}td,th{padding:12px 8px}td:nth-child(2),th:nth-child(2){padding-left:14px}td:last-child{padding-right:12px}section .row{padding:15px}.sub{font-size:14px}.brand{font-size:21px}nav small{font-size:12px}}
+</style>
+<header><nav><div class="brand"><svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="15" fill="#93f1c9"/><path fill="#103831" d="M13 18h7l7 17h-7zm21 0h7L31 46h-7zm11 0h7l-6 17h-7z"/></svg>VMGate</div><small>v1.3-rc.3 / LAB 01</small></nav></header>
+<main><div class="intro"><div class="row"><h1>透明网关实验</h1><small>{{TIME}}</small></div>
+<p class="sub">本机回环记录 · 实验结束后监听端口已释放。虚拟机尚未接入。</p></div>
+<div class="hero">
+<div class="summary"><div><strong>{{PASS}} / {{COUNT}}</strong><small>项通过</small></div><span class="{{CLASS}}">{{STATUS}}</span></div>
+<div class="stage">
+<div class="node"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4M7 21h10"/></svg><b>测试客户端</b><small>普通网页请求</small></div>
+<div class="wire">DNS · HTTP/S<div></div></div>
+<div class="node middle"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="1.8"><path d="M12 2 3 6v5q0 7 9 11 9-4 9-11V6zM8 12l3 3 5-6"/></svg><b>透明入口</b><small>域名和地区核验</small></div>
+<div class="wire">CONNECT<div></div></div>
+<div class="node"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg><b>模拟两跳</b><small>本机测试服务</small></div>
+</div><div class="note">使用真实 TCP、UDP 套接字和本地测试证书。解析结果、地区样本、来宾身份与上游均由实验环境提供。</div>
+</div>
+<div class="grid"><section>
+<div class="row"><h2>检查明细</h2><div class="actions" role="group" aria-label="筛选检查"><button aria-pressed="true">全部</button><button aria-pressed="false">地区与域名</button><button aria-pressed="false">断线保护</button><button aria-pressed="false">需复查</button></div></div>
+<table><thead><tr><th>#</th><th>类型</th><th>检查项目</th><th>用例耗时</th><th>结果</th></tr></thead><tbody>{{ROWS}}</tbody></table>
+<p id="empty" hidden role="status">没有符合条件的记录</p>
+<div class="hint">耗时包含测试环境的创建和清理，不能用来衡量网络延迟或锁网速度。</div>
+</section>
+<aside><h2>使用范围</h2><b>仅在本机运行</b><p>不改变系统代理、虚拟网卡或防火墙，不读取日用档案。经典模式仍使用原启动器。</p>
+<b>遇到未知目标会怎样？</b><p>拒绝地区未知、域名不明和无法核对的加密握手。经典模式的 ECH 例外暂不迁移。</p>
+<b>还需要验证什么？</b><p>真实来宾部署、网络切换、DNS 旁路、休眠和重启后的保护。暂不接管任意 TCP、UDP 或 IPv6 流量。</p>
+<hr><b>重新运行</b><p>双击实验包中的 run-lab.cmd。若 HTTPS 项跳过，请查看本机是否有 OpenSSL。报告只记录最近一次完成的测试。</p></aside></div></main>
+<script>
+const buttons=document.querySelectorAll('button'),rows=document.querySelectorAll('tbody tr')
+buttons.forEach((button,i)=>button.addEventListener('click',()=>{
+  buttons.forEach(b=>b.setAttribute('aria-pressed',String(button===b)))
+  let total=0
+  rows.forEach(row=>{
+    const name=row.cells[1].textContent
+    const visible=[true,['地区','DNS','域名','TLS'].includes(name),['断线','身份','启动'].includes(name),row.dataset.state!=='通过'][i]
+    row.hidden=!visible
+    if(visible)total++
+  })
+  document.querySelector('#empty').hidden=total>0
+}))
+</script>
+</html>

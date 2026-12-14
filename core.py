@@ -974,7 +974,7 @@ def _server_name(body, region_filter=False, allow_ech=False):
     return name, 0xfe0d in seen
 
 
-async def _secure_hello(reader, session, host, addr):
+async def _read_hello(reader):
     encoded, handshake = bytearray(), bytearray()
     length = None
     while length is None or len(handshake) < length:
@@ -993,10 +993,15 @@ async def _secure_hello(reader, session, host, addr):
                 raise Denied("TLS 握手过大")
     if len(handshake) != length:
         raise Denied("TLS 握手包含未验证的附加消息")
+    return encoded, handshake[4:]
+
+
+async def _secure_hello(reader, session, host, addr):
+    encoded, body = await _read_hello(reader)
     cfg = session.config
     rule = claude_rules.match_host(host, cfg.allowed_rule_ids, cfg.custom_domains,
                                    dict(cfg.custom_deadlines) if cfg.custom_deadlines else None) if cfg.regional else None
-    sni, has_ech = _server_name(handshake[4:], session.config.regional, rule is not None)
+    sni, has_ech = _server_name(body, session.config.regional, rule is not None)
     if sni:
         sni = _hostname(sni, session.config.regional)
     if host != addr:
@@ -1235,6 +1240,28 @@ class Engine:
         threading.Thread(target=session.guard_token, args=(stage, reason), daemon=True,
                          name="VMGate upstream loss").start()
 
+    async def _bind(self, session):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            if sys.platform.startswith("linux") and self.admit_gate is not None:
+                from deploy.linux_host import LISTENER_MARK
+                mark_option = getattr(socket, "SO_MARK", None)
+                if mark_option is None:
+                    raise Denied("Linux 宿主缺少受保护监听所需的 SO_MARK。")
+                sock.setsockopt(socket.SOL_SOCKET, mark_option, LISTENER_MARK)
+                if sock.getsockopt(socket.SOL_SOCKET, mark_option) != LISTENER_MARK:
+                    raise Denied("Linux 网关监听标记未生效。")
+            sock.bind((session.config.listen, session.config.port))
+            sock.setblocking(False)
+            server = await asyncio.start_server(lambda r, w: self._accept(session, r, w),
+                sock=sock, limit=HEADER_LIMIT, backlog=32, start_serving=False)
+        except BaseException:
+            sock.close()
+            raise
+        return server
+
     async def _start(self, raw):
         self._lock()
         epoch = self._epoch
@@ -1246,25 +1273,7 @@ class Engine:
             result = await self._verify(session)
             if self._epoch != epoch or session.closed:
                 raise Denied("启动已取消")
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                if sys.platform.startswith("linux") and self.admit_gate is not None:
-                    from deploy.linux_host import LISTENER_MARK
-                    mark_option = getattr(socket, "SO_MARK", None)
-                    if mark_option is None:
-                        raise Denied("Linux 宿主缺少受保护监听所需的 SO_MARK。")
-                    sock.setsockopt(socket.SOL_SOCKET, mark_option, LISTENER_MARK)
-                    if sock.getsockopt(socket.SOL_SOCKET, mark_option) != LISTENER_MARK:
-                        raise Denied("Linux 网关监听标记未生效。")
-                sock.bind((session.config.listen, session.config.port))
-                sock.setblocking(False)
-                server = await asyncio.start_server(lambda r, w: self._accept(session, r, w),
-                    sock=sock, limit=HEADER_LIMIT, backlog=32, start_serving=False)
-            except BaseException:
-                sock.close()
-                raise
+            server = await self._bind(session)
             session.server = server
             if self._epoch != epoch or session.closed:
                 server.close()
@@ -1310,6 +1319,26 @@ class Engine:
             self._snapshot()
         task.add_done_callback(finished)
 
+    def _http_errors(self, session, writer):
+        return True
+
+    async def _incoming(self, session, reader, writer):
+        head, headers = await asyncio.wait_for(_headers(reader), 8)
+        if head == HELLO:
+            if session.observers >= 2:
+                return
+            session.observers += 1
+            self._snapshot()
+            try:
+                # The observer is a local protocol. Its input never reaches
+                # the proxy request parser, event log or upstream sockets.
+                with contextlib.suppress(ValueError, OSError, asyncio.TimeoutError, EOFError):
+                    await session.traffic.observe(reader, writer, headers)
+            finally:
+                session.observers -= 1
+            return
+        return _request(head, headers)
+
     async def _client(self, session, reader, writer):
         upstream = None
         host = None
@@ -1317,21 +1346,10 @@ class Engine:
         flow, outcome, reason, suggest = None, "closed", "", False
         phase, failed_stage = "request", None
         try:
-            head, headers = await asyncio.wait_for(_headers(reader), 8)
-            if head == HELLO:
-                if session.observers >= 2:
-                    return
-                session.observers += 1
-                self._snapshot()
-                try:
-                    # The observer is a local protocol. Its input never reaches
-                    # the proxy request parser, event log or upstream sockets.
-                    with contextlib.suppress(ValueError, OSError, asyncio.TimeoutError, EOFError):
-                        await session.traffic.observe(reader, writer, headers)
-                finally:
-                    session.observers -= 1
+            incoming = await self._incoming(session, reader, writer)
+            if incoming is None:
                 return
-            method, host, port, request, count = _request(head, headers)
+            method, host, port, request, count = incoming
             peer = writer.get_extra_info("peername")
             source = peer[1] if isinstance(peer, tuple) and len(peer) >= 2 else None
             flow = session.traffic.begin(source, host, port)
@@ -1409,7 +1427,9 @@ class Engine:
                 source = "自定义" if rule.id in session.config.custom_domains else "Claude"
                 message = f"{source} ECH 规则 {rule.id}，{check}"
             self._emit("allow", message, host=host, address=addr)
-            if method == "CONNECT":
+            # TLS_STREAM is internal to the web adapter. It is never accepted
+            # as a request method by the explicit proxy parser.
+            if method in ("CONNECT", "TLS_STREAM"):
                 if rule and rule.expires_at is not None:
                     await _relay(reader, writer, remote, upstream, flow=flow, expires_at=rule.expires_at)
                 else:
@@ -1439,7 +1459,7 @@ class Engine:
             if (flow is not None and outcome == "blocked" and not isinstance(exc, GrantExpired)
                     and not session.closed and not reader.at_eof()):
                 await session.traffic.identify_denial(flow)
-            if not committed and not session.closed:
+            if not committed and not session.closed and self._http_errors(session, writer):
                 with contextlib.suppress(OSError, RuntimeError, asyncio.TimeoutError):
                     writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     await asyncio.wait_for(writer.drain(), 1)
