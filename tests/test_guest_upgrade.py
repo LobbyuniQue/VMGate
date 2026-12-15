@@ -92,6 +92,14 @@ class GuestPackages(unittest.TestCase):
                 write(previews + (tag,), guests + (tag,))
                 with self.assertRaises(ValueError):
                     check(root, tag)
+            patched = previews + ("v1.4.0", "v1.4.1")
+            write(patched)
+            self.assertEqual(check(root, "v1.4.1"), (6, "v1.4.1", "1.4.1.0"))
+            write(patched + ("v1.4-rc.1",))
+            self.assertEqual(check(root, "v1.4-rc.1"), (6, "v1.4.1", "1.4.1.1"))
+            write(patched, guests + ("v1.4.1",))
+            with self.assertRaises(ValueError):
+                check(root, "v1.4.1")
             # Simulate a future classic Guest advance, then a host-only RC.
             for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.5", "v1.5-rc.1")):
                 write(previews + (stable,), guests + (stable,))

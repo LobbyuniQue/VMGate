@@ -14,7 +14,6 @@ from experimental import g7, g7_switch
 from experimental.dual_gateway import DualEngine
 from experimental.g7_control import MODES
 import core
-import link_guard
 import settings
 
 
@@ -167,12 +166,6 @@ class G7Controller(Controller):
         self.engine.switch_key = key
         self.engine.desired_mode = mode
         self._require_config()
-
-    def _heartbeat_lead(self):
-        if (self.config.get("secondHop") or {}).get("scheme") != "socks5":
-            return 0
-        # One new probe per cycle. Leave a short idle gap after the previous one.
-        return max(0, link_guard.HEARTBEAT - 0.25)
 
     def _require_config(self):
         cfg, t = self.config, self.target

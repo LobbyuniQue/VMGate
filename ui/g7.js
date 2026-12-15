@@ -155,7 +155,8 @@ function connectionView() {
     waiting || (!known && !closed)?'状态待确认':'已断网');
   const v=state.verification;
   put('guard',closed?'来宾已断网。':paused?'来宾已暂停 · 出口仍在复核，回执到期自动锁网。':
-    live ? '本地链路每 '+h.linkIntervalMs+' ms 检查　·　出口每 '+h.heartbeat+' 秒复核　·　身份或链路失效即锁网' :
+    live ? '本机约每 '+h.linkIntervalMs+' ms 检查　·　出口通过 '+h.heartbeat+' 秒后复核'+
+      (h.heartbeatValidFor?'，有效期最长 '+h.heartbeatValidFor+' 秒':'')+'　·　失效即锁网' :
     !known && !closed?'请核实宿主机服务状态，必要时断开虚拟网线。':
     stopping()?'正在关闭来宾连接。':applying?(targetPause?'正在清空来宾连接和授权。':'正在核验当前会话。'):
     waiting?'正在确认来宾接入状态，请稍候。':

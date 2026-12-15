@@ -1076,8 +1076,9 @@ function render() {
   if (connected && state.health) {
     const h = state.health;
     const fast = h.linkIntervalMs && h.heartbeat
-      ? '在线时每 ' + h.linkIntervalMs + ' 毫秒复核本机链路，每轮成功后约 ' + h.heartbeat +
-        ' 秒再次沿配置的代理发送出口心跳，会使用代理流量。' : '';
+      ? '在线时约每 ' + h.linkIntervalMs + ' 毫秒检查本机链路。出口核验通过约 ' + h.heartbeat +
+        ' 秒后再次复核，会使用代理流量。' +
+        (h.heartbeatValidFor ? '上次结果最多有效 ' + h.heartbeatValidFor + ' 秒。' : '') : '';
     $('health-policy').textContent = fast + '每 ' + h.interval + ' 秒启动宿主与上游完整复核。任一结果超过 ' + h.validFor + ' 秒未更新，网关自动锁定。';
   }
   updateHealth();

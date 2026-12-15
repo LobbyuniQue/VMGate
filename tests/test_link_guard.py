@@ -146,7 +146,8 @@ class SafetyTests(unittest.TestCase):
 
     def test_heartbeat_thread_locks_with_same_safe_reason_in_status_and_event(self):
         c = self.c
-        def reject(token):
+        def reject(token, *, due):
+            self.assertEqual(due, self.now)
             c.done.set()  # Exit after the controller handles this one response.
             raise core.HeartbeatError("auth", "secondHop")
         c.engine.heartbeat = Mock(side_effect=reject)
@@ -161,6 +162,35 @@ class SafetyTests(unittest.TestCase):
             self.assertEqual(status["failedStage"], "secondHop")
             self.assertEqual(status["heartbeatFailure"], "auth")
             self.assertEqual(status["message"], core.HeartbeatError.REASONS["auth"])
+
+    def test_late_success_cannot_renew_between_deadline_and_expiry_guard(self):
+        c = self.c
+        def late(token, *, due):
+            self.now = due + link_guard.HEARTBEAT_TIMEOUT
+            self.assertLess(self.now, c.pulse_until)
+            c.done.set()
+        c.engine.heartbeat = Mock(side_effect=late)
+        self.start()
+        self.now = c.pulse_due
+        c._heartbeat()
+        self.assertEqual(c.last_lock["heartbeatFailure"], "timeout")
+        self.assertFalse(c._admit())
+        self.assertFalse(c.engine.live)
+
+    def test_late_success_cannot_extend_replacement_session(self):
+        c = self.c
+        def replace(token, *, due):
+            c.lock_gateway("test")
+            self.start()
+            self.new_lease = c.pulse_until
+            self.now += .25
+            c.done.set()
+        c.engine.heartbeat = Mock(side_effect=replace)
+        self.start()
+        self.now = c.pulse_due
+        c._heartbeat()
+        self.assertEqual(c.pulse_until, self.new_lease)
+        self.assertTrue(c._admit())
 
     def test_stale_sampler_cannot_close_the_replacement_session(self):
         self.start()
@@ -224,6 +254,63 @@ class SnapshotTests(unittest.TestCase):
 
 
 class HeartbeatChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_late_classic_dns_probe_never_opens_a_fresh_socket(self):
+        from time import monotonic
+        self.live.config = core.Config.read({**configured(), "blockRegions":False})
+        with patch.object(core, "_dns") as dns, self.assertRaises(core.HeartbeatError) as caught:
+            await self.engine._heartbeat(self.live.guard_token, monotonic()-link_guard.HEARTBEAT_TIMEOUT-.1)
+        dns.assert_not_called()
+        self.assertTrue(self.live.closed)
+        self.assertEqual((caught.exception.code, caught.exception.failed_stage), ("timeout", "dns"))
+
+    async def test_expired_hop_preempts_new_tunnel_and_revokes_held_stream(self):
+        from time import monotonic
+        self.live.config = core.Config.read({**configured(), "blockRegions":False})
+        old = self.live.keep(Mock())
+        self.live.pulse_hops = dict(firstHop=monotonic()-link_guard.HOP_SILENCE-.1)
+        with patch.object(core.asyncio, "open_connection") as connect, \
+                self.assertRaises(core.HeartbeatError) as caught:
+            await self.engine._heartbeat(self.live.guard_token)
+        connect.assert_not_called()
+        self.assertEqual((caught.exception.code, caught.exception.failed_stage), ("timeout", "firstHop"))
+        self.assertTrue(self.live.closed)
+        old.transport.abort.assert_called_once()
+
+    async def test_partial_heartbeat_cannot_commit_either_hop(self):
+        from time import monotonic
+        prior = dict(firstHop=monotonic()-.3, secondHop=monotonic()-.2)
+        self.live.pulse_hops = prior.copy()
+        async def changed(session):
+            async with core._hop_window(session, "firstHop"):
+                pass
+            async with core._hop_window(session, "secondHop"):
+                pass
+            self.assertNotEqual(session.pulse_hops, prior)
+            session.exit_marker = b"changed"
+            return "US"
+        with patch.object(core, "_check_chain"), patch.object(core, "_verify_exit", changed), \
+                self.assertRaises(core.HeartbeatError) as caught:
+            await self.engine._heartbeat(self.live.guard_token)
+        self.assertEqual(caught.exception.code, "changed")
+        self.assertEqual(self.live.pulse_hops, prior)
+        self.assertTrue(self.live.closed)
+
+    async def test_overdue_reply_cannot_win_a_delayed_timer(self):
+        s = self.live
+        s.pulse_due = 22
+        s.pulse_hops = dict(firstHop=20, secondHop=21)
+        with patch.object(core, "monotonic_ns", side_effect=[24_000_000_000, 24_500_000_000]), \
+                self.assertRaises(TimeoutError):
+            async with core._hop_window(s, "firstHop"):
+                pass
+        self.assertEqual(s.pulse_hops, dict(firstHop=20, secondHop=21))
+
+    async def test_regular_traffic_does_not_touch_hop_deadlines(self):
+        self.live.pulse_hops = dict(firstHop=1)
+        async with core._hop_window(self.live, "firstHop"):
+            pass
+        self.assertEqual(self.live.pulse_hops, dict(firstHop=1))
+
     def proxy(self, scheme, reply):
         config = core.Config.read({**configured(), "secondHop":dict(
             scheme=scheme, host="8.8.8.8", port=1080, username="fixture", password="test-only")})

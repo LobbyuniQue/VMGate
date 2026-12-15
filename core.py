@@ -351,6 +351,7 @@ class Session:
         self.dns_idle = None
         self.dns_reused = 0
         self.pulse_due = None
+        self.pulse_hops = None
         self.probe_timings = None
         self.writers = set()
         self.server = None
@@ -441,15 +442,40 @@ def _check_chain(session):
             raise Denied("HTTPS 单跳上游必须是固定境外公网 IP：" + str(exc)) from None
 
 
+@contextlib.asynccontextmanager
+async def _hop_window(session, stage):
+    # Only a heartbeat probe has a pulse_due. Regular requests and the parallel
+    # preflight tunnels neither consume nor refresh the heartbeat's clocks.
+    if session.pulse_due is None:
+        timer = session.probe_timings
+        with timer.stage(stage) if timer else contextlib.nullcontext():
+            yield
+        return
+
+    previous = session.pulse_hops.get(stage)
+    deadline = session.pulse_due + link_guard.HEARTBEAT_TIMEOUT
+    if previous is not None:
+        deadline = min(deadline, previous + link_guard.HOP_SILENCE)
+    left = deadline - monotonic_ns() / 1e9
+    if left <= 0:
+        raise TimeoutError
+    async with asyncio.timeout(left):
+        yield
+    # A busy event loop can deliver the reply before the overdue timer runs.
+    finished = monotonic_ns() / 1e9
+    if finished >= deadline:
+        raise TimeoutError
+    session.pulse_hops[stage] = finished
+
+
 async def _tunnel(session, addr, port):
     _check_chain(session)
     cfg = session.config
     second = cfg.second
-    timer = session.probe_timings
     writer = None
     stage = "firstHop"
     try:
-        with timer.stage("firstHop") if timer else contextlib.nullcontext():
+        async with _hop_window(session, stage):
             # This is the only call that opens a network socket. Its peer is always the upstream.
             kwargs = {}
             if cfg.scheme == "https":
@@ -460,7 +486,7 @@ async def _tunnel(session, addr, port):
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
         if second:
             stage = "secondHop"
-            with timer.stage("secondHop") if timer else contextlib.nullcontext():
+            async with _hop_window(session, stage):
                 if second.scheme == "https":
                     await _upgrade_tls(writer, second.address)
                 if second.scheme == "socks5":
@@ -1265,26 +1291,28 @@ class Engine:
         stage = "exit" if live.config.regional else "dns"
         try:
             _check_chain(session)
+            # The deadline starts at the scheduled time even if the worker
+            # wakes late. Use a private copy until the entire chain passes.
+            now = monotonic_ns() / 1e9
+            session.pulse_due = due if due is not None else now
+            session.pulse_hops = dict(live.pulse_hops or {})
+            deadline = session.pulse_due + link_guard.HEARTBEAT_TIMEOUT
+            timeout = deadline - now
+            if timeout <= 0:
+                raise TimeoutError
             if live.config.regional:
-                timeout = link_guard.HEARTBEAT_TIMEOUT
-                if due is not None:
-                    # The G7 worker may negotiate SOCKS during the idle period.
-                    # A late worker never receives a new four-second budget.
-                    session.pulse_due = due
-                    timeout += due - monotonic_ns() / 1e9
-                    if timeout <= 0:
-                        raise TimeoutError
                 country = await asyncio.wait_for(_verify_exit(session), timeout)
-                if due is not None and monotonic_ns() / 1e9 >= due + link_guard.HEARTBEAT_TIMEOUT:
-                    raise TimeoutError
                 if not (live.exit_marker and session.exit_marker and country and live.exit_country):
                     raise HeartbeatError("unverified", stage)
                 if live.exit_marker != session.exit_marker or country != live.exit_country:
                     raise HeartbeatError("changed", stage)
-            elif not await asyncio.wait_for(_dns(session, "example.com", "A"), link_guard.HEARTBEAT_TIMEOUT):
+            elif not await asyncio.wait_for(_dns(session, "example.com", "A"), timeout):
                 raise Denied("出口心跳未返回有效地址")
+            if monotonic_ns() / 1e9 >= deadline:
+                raise TimeoutError
             if self._session is not live or live.closed:
                 raise Denied("网关会话已结束")
+            live.pulse_hops = session.pulse_hops
         except Exception as exc:
             if self._session is live:
                 # Revoke transport immediately, even if the controller thread is busy.

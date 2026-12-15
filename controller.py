@@ -434,6 +434,10 @@ class Controller:
                 self._link_failed(epoch, "链路监测异常，已锁网。")
 
     def _heartbeat_lead(self):
+        if (self.config.get("secondHop") or {}).get("scheme") == "socks5":
+            # Only negotiate the proxy before the due time. Leave an idle gap
+            # after the last check and use one probe for the entire chain.
+            return max(0, link_guard.HEARTBEAT - 0.25)
         return 0
 
     def _heartbeat(self):
@@ -453,10 +457,7 @@ class Controller:
                     continue
                 token = self.engine.link_failure
             try:
-                if lead:
-                    self.engine.heartbeat(token, due=due)
-                else:
-                    self.engine.heartbeat(token)
+                self.engine.heartbeat(token, due=due)
             except Exception as exc:
                 stage = getattr(exc, "failed_stage", "exit")
                 code = exc.code if isinstance(exc, HeartbeatError) else "unverified"
@@ -467,7 +468,7 @@ class Controller:
                 if epoch != self.epoch or not self.online:
                     continue
                 now = self.clock()
-                if now < self.pulse_until:
+                if now < min(self.pulse_until, due + link_guard.HEARTBEAT_TIMEOUT):
                     self.pulse_until = now + link_guard.HEARTBEAT_LEASE
                     self.pulse_due = now + link_guard.HEARTBEAT
                     continue
@@ -507,7 +508,8 @@ class Controller:
         now = self.clock()
         return dict(interval=CHECK_INTERVAL, validFor=VALID_FOR,
                     linkIntervalMs=round(link_guard.INTERVAL * 1000), linkActive=bool(self.link_mark),
-                    heartbeat=link_guard.HEARTBEAT, heartbeatActive=bool(self.pulse_until), **{
+                    heartbeat=link_guard.HEARTBEAT, heartbeatActive=bool(self.pulse_until),
+                    heartbeatValidFor=link_guard.HEARTBEAT_LEASE, **{
             key: dict(lastSuccessAt=self.last_check.get(key),
                       remaining=max(0, math.ceil(self.deadlines[key] - now))
                       if key in self.deadlines else None)

@@ -132,6 +132,8 @@ def release_identity(versions):
 
 # G1/G2 predate the stable host history. G6 is the last guest revision cut on RC.
 G6_HISTORY = ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1", "v1.3-rc.2")
+# G7 ships separately. Only these specific stable releases reuse classic G6.
+HOST_ONLY_STABLE = frozenset({"1.4.0", "1.4.1"})
 G6_FILES = {
     "guest-windows.ps1": "15743a5075eb8cf227db1554de0344c485f9a129ed94419f822ad0966eb60fcf",
     "linux-setup.sh": "c60c52b576352609ff5d78bf9c20732b933c1c0ca15e3e58b4392975cad35cce",
@@ -154,7 +156,7 @@ def _history(path, name):
 
 
 def checked_ledger(root, version):
-    """RCs and the first dual-mode release reuse their classic Guest."""
+    """RCs and explicitly host-only updates reuse their classic Guest."""
     source = root / "deploy"
     hosts = _history(root / "host_version.py", "HOST_RELEASES")
     baseline = G6_HISTORY[2:]
@@ -162,12 +164,10 @@ def checked_ledger(root, version):
         raise ValueError("Host version does not match the host release history.")
     base, numeric = release_identity(hosts)
     guests = _history(source / "kit.py", "GUEST_RELEASES")
-    # v1.4.0 promotes the *separate* G7 Windows kit. Its classic installer
-    # remains the exact G6 payload on both platforms, including on v1.4 RCs.
     advances = tuple(tag for tag in hosts[len(baseline):]
-                     if "-rc." not in tag and stable_number(tag) != "1.4.0")
+                     if "-rc." not in tag and stable_number(tag) not in HOST_ONLY_STABLE)
     if guests != G6_HISTORY + advances:
-        raise ValueError("The classic Guest ledger must stay frozen on RCs and v1.4.0.")
+        raise ValueError("The classic Guest ledger must stay frozen on RCs and host-only releases.")
     number = len(guests)
     for filename, prefix in (("guest-windows.ps1", "$guestBuild="),
                              ("linux-setup.sh", "GUEST_BUILD = ")):

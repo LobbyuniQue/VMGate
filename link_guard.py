@@ -10,11 +10,15 @@ import socket
 import struct
 import sys
 
-INTERVAL = 0.1
+INTERVAL = 0.05
 LEASE = 1.5
-HEARTBEAT = 3
-HEARTBEAT_TIMEOUT = 4
-HEARTBEAT_LEASE = HEARTBEAT + HEARTBEAT_TIMEOUT + 1
+HEARTBEAT = 2
+# Absolute budgets, in seconds. A prepared SOCKS stream may finish after
+# the proxy has stopped answering new connections. Its exit reply must not
+# reset the clock for a CONNECT or SOCKS acknowledgement received earlier.
+HEARTBEAT_TIMEOUT = 2.75
+HOP_SILENCE = 4.5
+HEARTBEAT_LEASE = 5  # also enforced by admission and an independent worker
 
 
 class Unavailable(ValueError):

@@ -650,11 +650,12 @@ test('region and second-hop writes pin the version shown at the time of intent',
 
 test('health is timestamped and clears when disconnected, guest receipt is a snapshot', async t => {
   const {open, state} = await mock(t);
+  Object.assign(state.health,{linkIntervalMs:50, heartbeat:2, heartbeatValidFor:5});
   const page = await open();
   await page.click('nav a[href="#overview"]');
   assert.ok(await page.isHidden('#health-policy'));
   await page.click('#relay-detail > summary');
-  assert.match(await page.innerText('#health-policy'), /20 秒.*75 秒/);
+  assert.match(await page.innerText('#health-policy'), /50 毫秒.*2 秒.*5 秒.*20 秒.*75 秒/);
   assert.match(await page.innerText('#overview-checks'), /09:12:10.*剩余/);
   assert.match(await page.innerText('#overview-checks'), /部署时的状态/);
   state.verification.guest.clockSkew = true;

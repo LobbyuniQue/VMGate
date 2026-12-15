@@ -61,6 +61,28 @@ async function panel(t,read,post,setup=false){
   return page;
 }
 
+test('G7 displays the current heartbeat limits while online and clears them on lock',async t=>{
+  let s=locked('firstHop','timeout');
+  s.lastLock=null;
+  s.verification.upstream={ok:true};
+  Object.assign(s.status,{online:true,running:true,active:1,pulses:2,pulseAfterDueMs:940,
+    pulseMs:2690,dnsReused:1,exitCountry:'SG'});
+  Object.assign(s.modeSwitch,{active:'transparent',helperActive:true,canPause:true});
+  s.health={linkIntervalMs:50,heartbeat:2,heartbeatValidFor:5};
+  const page=await panel(t,()=>s,()=>assert.fail('no action expected'));
+  await page.waitForFunction(()=>document.querySelector('#guard').textContent.includes('50 ms'));
+  assert.match(await page.innerText('#guard'),/50 ms.*2 秒.*5 秒/);
+  assert.match(await page.innerText('#active'),/940 ms.*2690 ms/);
+  await page.setViewportSize({width:375,height:760});
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  s=locked('firstHop','timeout');
+  await page.reload();
+  await page.locator('#notice button').waitFor();
+  assert.doesNotMatch(await page.innerText('#guard'),/50 ms|5 秒/);
+  await page.click('#notice button');
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'first-host');
+});
+
 test('G7 reports the failed step and opens only the matching controls',async t=>{
   let state=locked('secondHop','timeout');
   const posts=[];

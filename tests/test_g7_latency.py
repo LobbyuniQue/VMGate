@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core
 import strict_upstream
+from controller import Controller
 from experimental.g7_console import G7Controller
 from test_strict_core import strict_session, output_stream
 
@@ -111,16 +112,18 @@ class ExpiryTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.IsolatedAsyncioTestCase):
-    def test_preparation_only_for_g7_socks(self):
-        controller = Mock(config={})
-        self.assertEqual(G7Controller._heartbeat_lead(controller), 0)
-        controller.config["secondHop"] = {"scheme": "https"}
-        self.assertEqual(G7Controller._heartbeat_lead(controller), 0)
-        controller.config["secondHop"]["scheme"] = "socks5"
-        lead = G7Controller._heartbeat_lead(controller)
-        self.assertGreater(lead, 0)
-        self.assertLess(lead, core.link_guard.HEARTBEAT)
-        self.assertEqual(core.link_guard.HEARTBEAT - lead, 0.25)
+    def test_both_consoles_prepare_only_socks_double_hops(self):
+        for cls in (Controller, G7Controller):
+            with self.subTest(console=cls.__name__):
+                controller = Mock(config={})
+                self.assertEqual(cls._heartbeat_lead(controller), 0)
+                controller.config["secondHop"] = {"scheme": "https"}
+                self.assertEqual(cls._heartbeat_lead(controller), 0)
+                controller.config["secondHop"]["scheme"] = "socks5"
+                lead = cls._heartbeat_lead(controller)
+                self.assertGreater(lead, 0)
+                self.assertLess(lead, core.link_guard.HEARTBEAT)
+                self.assertEqual(core.link_guard.HEARTBEAT - lead, 0.25)
 
     async def test_auth_only_before_due(self):
         reader, writer = asyncio.StreamReader(), output_stream()
