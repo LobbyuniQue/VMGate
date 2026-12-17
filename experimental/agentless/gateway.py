@@ -64,7 +64,7 @@ class Gateway:
         self.probes = 0
         self.engine = SwitchEngine(binding, binary, on_event)
         self.engine.admit_gate = self.allowed
-        self.engine.peer_gate = self.allowed
+        self.engine.peer_gate = self.peer_allowed
         self.engine.link_failure = self.stop
 
     def allowed(self):
@@ -72,7 +72,10 @@ class Gateway:
             return self.active and not self.stopped.is_set() and time.monotonic() < min(
                 self.host_until, self.vm_until, self.pulse_until)
 
-    def start(self):
+    def peer_allowed(self):
+        return not self.engine.cable_pending and self.allowed()
+
+    def start(self, *, connect=None):
         with self.lock:
             if self.started or self.stopped.is_set():
                 raise IsolationError("本次会话已结束，请重新检查。")
@@ -91,6 +94,7 @@ class Gateway:
             self._spawn(self._inventory)
             if self.stopped.is_set():
                 raise IsolationError("开启已中止，请复核宿主和虚拟机。")
+            self.engine.cable_pending = connect is not None
             preflight = self.engine.start(self.config)
             with self.lock:
                 now = time.monotonic()
@@ -99,6 +103,18 @@ class Gateway:
                 self.pulse_until = now + link_guard.HEARTBEAT_LEASE
                 self.active = True
             self._spawn(self._pulses, now)
+            if connect is not None:
+                # Check the live VMware inventory while a fresh heartbeat proves
+                # that the verified exit survived startup. No H permit yet.
+                self.target.confirm()
+                while not self.probes and self.allowed():
+                    self.stopped.wait(link_guard.INTERVAL)
+                if not self.allowed():
+                    raise IsolationError("首次心跳未通过，已取消接线。请检查代理链路。")
+                connect(self.target, self.allowed)
+                if not self.allowed():
+                    raise IsolationError("接线期间保护状态变化，已撤销本次开启。")
+                self.engine.cable_pending = False
             return preflight
         except BaseException:
             self.stop("startup")
@@ -174,7 +190,7 @@ class Gateway:
 
     def status(self):
         state = self.engine.status()
-        online = bool(state["running"] and self.allowed())
+        online = bool(state["running"] and self.peer_allowed())
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
                     locked=self.stopped.is_set(), cause=self.reason, probes=self.probes,
                     active=state["active"], country=state["exitCountry"] if online else None,

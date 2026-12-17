@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.3")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.4")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -62,20 +62,24 @@ internal sealed class Lifetime : IDisposable {
 }
 
 public sealed class Agentless : Form {
-    const string Version = "v1.4-rc.3";
+    const string Version = "v1.4-rc.4";
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
         Muted = Color.FromArgb(78,103,99), Dark = Color.FromArgb(20,54,49),
         Mint = Color.FromArgb(155,236,205), Tint = Color.FromArgb(229,244,238),
         Danger = Color.FromArgb(177,54,42);
     readonly TextBox vmx = new TextBox(), profile = new TextBox(), port = new TextBox();
     readonly ComboBox network = new ComboBox(), mode = new ComboBox();
+    readonly CheckBox autoConnect = new CheckBox { Text="验证后自动接线", Checked=true,
+        AccessibleName="验证后自动接线", AccessibleDescription="仅操作本机自动部署的网卡。已连接时会先断开再连接。取消勾选可手动接线。"};
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16384 };
     readonly string root = AppDomain.CurrentDomain.BaseDirectory;
     readonly float scale;
     readonly Panel sheet = new Panel();
     Panel vmBox, linkBox;
     Button pickProfile, configure, inspect, start, deploy, restore;
-    Label manualHint;
+    Label manualHint, cableHint;
     object fixedHop;
     Label headline, details, metrics, note;
     Lifetime lifetime;
@@ -141,7 +145,7 @@ public sealed class Agentless : Form {
         deploy=Btn(vmBox,"自动部署",555,10,117,34,delegate {EditNetwork(false);});
         deploy.BackColor=Green;
         deploy.ForeColor=Color.White;
-        Txt(vmBox,"首次请关机、退出 VMware 后选文件。自动部署会跳过占用的网络。来宾 IP 和 DNS 需自动获取。",18,46,666,25,14,Muted);
+        Txt(vmBox,"首次部署前请关机并退出 VMware。已部署过可直接选文件，保持网卡断开并启动来宾。",18,46,666,25,14,Muted);
         FileRow(vmBox,vmx,"测试虚拟机配置文件",18,88,360);
         Btn(vmBox,"选择 .vmx",388,82,108,37,delegate {Browse(true);});
         Txt(vmBox,"网络",504,84,48,30,14,Muted);
@@ -170,7 +174,12 @@ public sealed class Agentless : Form {
         details=Txt(status,"",18,46,655,45,14,Ink);
         metrics=Txt(status,"",265,11,406,30,14,Green,true);
         metrics.TextAlign=ContentAlignment.MiddleRight;
-        Txt(sheet,"仅限独立测试网络。请勿添加第二张网卡或切换至 NAT、桥接。",22,514,686,28,14,Muted);
+        autoConnect.ForeColor=Green;
+        autoConnect.Cursor=Cursors.Hand;
+        Place(sheet,autoConnect,22,512,164,32);
+        cableHint=Txt(sheet,"",190,513,525,30,14,Muted);
+        autoConnect.CheckedChanged += delegate {CableHint();ResetHint();};
+        CableHint();
         inspect=Btn(sheet,"只检查隔离",20,551,215,48,delegate {Launch(true);});
         start=Btn(sheet,"验证并开启",249,551,463,48,delegate {
             if (worker == null) Launch(false);
@@ -189,10 +198,15 @@ public sealed class Agentless : Form {
             Halt(false);
         };
     }
+    void CableHint() {
+        cableHint.Text=autoConnect.Checked ?
+            "请在 VMware 显示目标来宾。已接线会重新连接，不改开机设置。" :
+            "看到“请连接网卡”后，在 VMware 手动连接独立网卡。不要切到 NAT。";
+    }
     void ResetHint() {
         if (worker == null) ShowState("idle",vmx.Tag==null ?
-            "选择测试机的 .vmx，点击“自动部署”。已部署的测试机可直接启动并检查隔离。" :
-            "已选虚拟机。首次使用请点击“自动部署”。已接入独立网络的来宾请启动后检查隔离。","");
+            "先选 .vmx，首次使用请点“自动部署”。来宾 IPv4 和 DNS 需自动获取。" :
+            "选择链路，点击“验证并开启”。请只运行目标来宾，不要添加网卡或切换到 NAT、桥接。","");
     }
     void ChangeRoute() {
         bool saved = mode.SelectedIndex == 0, dual = mode.SelectedIndex == 1;
@@ -291,6 +305,8 @@ public sealed class Agentless : Form {
             case "restored": headline.Text = "已恢复 · 未连接"; break;
             case "checked": headline.Text = "隔离通过 · 未开启"; break;
             case "starting": headline.Text = "正在验证链路"; break;
+            case "connecting": headline.Text = "正在自动接线"; break;
+            case "leasing": headline.Text = "等待来宾获取地址"; break;
             case "waiting": headline.Text = "等待地址 · 请连接网卡"; break;
             case "online": headline.Text = "网关已开启"; break;
             case "locked": headline.Text = "已锁网"; break;
@@ -302,7 +318,7 @@ public sealed class Agentless : Form {
         metrics.Text=stats;
     }
     void Buttons(bool running) {
-        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = !running;
+        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
         start.Enabled = !(running && editing);
         start.Text = running ? (editing?"正在处理网卡…":checking?"取消检查":"立即锁网"):"验证并开启";
         start.BackColor = running && !editing ? Danger : Green;
@@ -318,7 +334,7 @@ public sealed class Agentless : Form {
         if(old!=null) old.Dispose();
         editing=false;
         Buttons(false);
-        if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"本次通行已撤销。再次开启前会重新检查隔离和上游。","");
+        if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"已停止转发。虚拟网卡可能仍显示连接，重新开启前会再次验证。","");
     }
     int? PreferredNetwork() {
         return network.SelectedIndex==0 ? (int?)null : int.Parse(network.Text.Substring(5));
@@ -354,6 +370,7 @@ public sealed class Agentless : Form {
         }
         checking=checkOnly;
         var request=new {action=checkOnly?"check":"open", vmx=(string)vmx.Tag,
+            autoConnect=!checkOnly && autoConnect.Checked,
             vmnet=PreferredNetwork(),proxy=new string[]{"profile","dual","https"}[mode.SelectedIndex],
             port=p, @fixed=checkOnly?null:fixedHop, profile=(!checkOnly && mode.SelectedIndex==0)?(string)profile.Tag:null};
         RunWorker(request);
@@ -374,6 +391,8 @@ public sealed class Agentless : Form {
             created=process.Start();
             if(!created) throw new InvalidOperationException();
             lifetime.Add(process);
+            if(!checking && !editing && autoConnect.Checked)
+                AllowSetForegroundWindow(process.Id);
             process.ErrorDataReceived += delegate { /* no raw paths or credentials in the UI */ };
             process.BeginErrorReadLine();
             byte[] line=Encoding.UTF8.GetBytes(json.Serialize(request)+"\n");
@@ -415,7 +434,7 @@ public sealed class Agentless : Form {
         try {
             var message=json.Deserialize<Dictionary<string,object>>(line);
             string state=(string)message["phase"];
-            if(state=="deployed" || state=="checked" || state=="waiting")
+            if(state=="deployed" || state=="checked" || state=="waiting" || state=="connecting" || state=="leasing")
                 network.SelectedItem="VMnet"+Convert.ToString(message["vmnet"]);
             if(state=="restored") network.SelectedIndex=0;
             string info=state=="online" ? String.Format("心跳  {0}      DNS 应答  {1}      活动连接  {2}",

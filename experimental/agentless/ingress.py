@@ -14,6 +14,7 @@ FRAME_LIMIT = 32768
 MAX_QUEUE = 1 << 20
 ACK_WINDOW = 1.5
 PRIME_WAIT = 1.15
+CABLE_WAIT = 7  # No permit during this phase. The adapter exits independently at 10 s.
 
 
 async def read_frame(reader):
@@ -117,6 +118,7 @@ class PipeIngress(web.Ingress):
     async def start_serving(self):
         self.ready = True
         self.bound_at = self.ack = time.monotonic()
+        self.first_deadline = self.bound_at + (CABLE_WAIT if self.engine.cable_pending else 1)
         self.reader = asyncio.create_task(self._pump())
         self.watchdog()
 
@@ -128,7 +130,12 @@ class PipeIngress(web.Ingress):
             if (not self.is_serving() or self.lease and now >= self.lease
                     or not self.lease and now - self.bound_at > 90):
                 return self.fail()
-            if self.engine.admit_gate():
+            if self.engine.cable_pending:
+                if self.counter or now >= self.first_deadline:
+                    return self.fail()
+            elif self.engine.admit_gate():
+                if not self.counter:
+                    self.ack = now
                 self.active_once = True
                 self.counter += 1
                 self.send(b"H", self.counter)
@@ -140,7 +147,7 @@ class PipeIngress(web.Ingress):
 
     def is_serving(self):
         return (self.ready and self.process.returncode is None and not self.reader.done()
-                and time.monotonic() - self.ack < ACK_WINDOW)
+                and time.monotonic() < (self.ack + ACK_WINDOW if self.counter else self.first_deadline))
 
     def valid(self, peer):
         return self.is_serving() and time.monotonic() < self.lease and super().valid(peer)
@@ -191,7 +198,7 @@ class PipeIngress(web.Ingress):
             while self.ready:
                 op, number, body = await read_frame(self.process.stdout)
                 now = time.monotonic()
-                if now - self.ack >= ACK_WINDOW or (self.lease and now >= self.lease):
+                if not self.counter or now - self.ack >= ACK_WINDOW or (self.lease and now >= self.lease):
                     raise TimeoutError("expired switch or DHCP lease")
                 if op == b"K" and previous_ack < number <= self.counter and len(body) == 16:
                     previous_ack = number
@@ -248,6 +255,7 @@ class PipeIngress(web.Ingress):
 
 class SwitchEngine(web.WebEngine):
     ingress_type = PipeIngress
+    cable_pending = False
 
     def __init__(self, binding, binary, on_event=None):
         self.binding = binding
@@ -260,9 +268,11 @@ class SwitchEngine(web.WebEngine):
                 not cfg.regional or cfg.allowed_rule_ids or cfg.custom_domains or cfg.custom_deadlines):
             raise core.Denied("免安装入口要求匹配专用地址、严格地区检查及空例外表。")
 
-    async def _bind(self, session):
+    async def _verify(self, session):
+        # Reuse only this session's clean, authenticated DoH connections from
+        # preflight. There is no shared pool or cached result across starts.
         session.dns_idle = {}
-        return await super()._bind(session)
+        return await super()._verify(session)
 
     def _snapshot(self):
         super()._snapshot()

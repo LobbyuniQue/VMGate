@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_agentless import SWITCHES, VMX
+from deploy import identity
 from experimental.agentless import binding, offline
 from experimental.agentless import __main__ as ui
 from experimental.agentless.binding import IsolationError
@@ -38,6 +39,27 @@ class Deployment(unittest.TestCase):
 
     def change(self, restore=False, n=19):
         return offline.configure(self.path, n, self.probe, restore=restore)
+
+    def test_only_deployed_card_can_be_connected_live(self):
+        self.change()
+        target = binding.Binding.inspect(self.path, 19)
+        actual = self.path.read_bytes()
+        self.assertEqual(offline.managed_card(target), ("ethernet0", "Test"))
+        self.path.write_bytes(actual.replace(b'ethernet0.displayName = "VMnet19"\r\n', b""))
+        self.assertEqual(offline.managed_card(target)[0], "ethernet0")
+        for changed in (actual.replace(b"FALSE", b"TRUE"),
+                        actual.replace(b"ethernet0", b"ethernet1"),
+                        actual.replace(b"VMnet19", b"VMnet17"),
+                        actual.replace(b"22:33", b"22:34"),
+                        actual+b'ethernet1.present = "TRUE"\r\n'):
+            self.path.write_bytes(changed)
+            with self.assertRaises((IsolationError, identity.IdentityError)):
+                offline.managed_card(target)
+        self.path.write_bytes(actual)
+        self.change(True)
+        self.path.write_bytes(actual)  # Manually copying an identical VMX is insufficient.
+        with self.assertRaisesRegex(IsolationError, "部署记录"):
+            offline.managed_card(target)
 
     def test_roundtrip_repeated_deploy_and_protected_minimal_record(self):
         self.assertEqual(self.change(), 19)

@@ -92,6 +92,30 @@ def _managed(number):
                 startconnected="FALSE", displayname=f"VMnet{number}")
 
 
+def _matches_deployment(current, number):
+    # Workstation can omit a redundant display label on shutdown.
+    expected = _managed(number)
+    if "displayname" not in current:
+        del expected["displayname"]
+    return current == expected
+
+
+def managed_card(target):
+    """Return a live switch identity only for a matching, locally deployed NIC."""
+    path = local_file(target.path, ".vmx")
+    raw = path.read_bytes()
+    nic, current = _fields(raw)
+    if not _matches_deployment(current, target.number):
+        raise IsolationError("自动接线要求独立网卡且关闭“启动时连接”。请关机核对自动部署。")
+    vm = identity.parse_vmx(raw, os.path.normcase(str(path)), target.device, require_custom=True)
+    if (vm["vm"], vm["mac"]) != (target.machine, target.mac):
+        raise IsolationError("虚拟机身份或网卡发生变化，已取消接线。")
+    record = _load(_journal(path), _identity(path, raw, nic), nic)
+    if not record or record["vmnet"] != target.number:
+        raise IsolationError("此网卡没有匹配的本机部署记录。请先自动部署，或取消勾选自动接线。")
+    return nic, vm["name"]
+
+
 def _identity(path, raw, nic):
     # Normalize only the network fields to bind the journal across a switch change.
     canonical = _edit(raw, nic, _managed(19))
@@ -237,12 +261,8 @@ def configure(vmx, preferred, probe, *, restore=False):
         record = _load(journal, machine, nic)
         if record:
             original, number = record["original"], record["vmnet"]
-            deployed = _managed(number)
             restored = dict(original, startconnected="FALSE")
-            # Workstation can omit a redundant display label on shutdown.
-            active = (current == deployed or
-                      current == {k:v for k,v in deployed.items() if k != "displayname"})
-            if not active and current not in (original, restored):
+            if not _matches_deployment(current, number) and current not in (original, restored):
                 raise IsolationError("网卡已被其他程序修改，拒绝覆盖。请核对自定义网络和开机断开设置。")
         elif restore:
             raise IsolationError("未找到这台虚拟机的本机回退记录。")

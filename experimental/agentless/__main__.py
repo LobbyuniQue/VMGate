@@ -13,7 +13,7 @@ import geodb
 import link_guard
 import settings
 
-from . import VERSION, offline
+from . import VERSION, cable, offline
 from .binding import Binding, IsolationError, local_file
 from .gateway import Gateway, verify_adapter
 
@@ -94,7 +94,7 @@ def run(request, binary, digest):
         if number is None:
             send("restored", "网卡已恢复原网络，开机仍断开。确认原有保护后再手动连接。")
         else:
-            send("deployed", f"已设置 VMnet{number}。先让来宾断线启动，选择链路，点击“验证并开启”。提示等待地址时再连接网卡。",
+            send("deployed", f"已部署到 VMnet{number}。保持网卡断开，启动这台来宾，选择链路后点击“验证并开启”。",
                  vmnet=number)
         return
     if action not in ("check", "open"):
@@ -108,14 +108,31 @@ def run(request, binary, digest):
         target.confirm(first=True)
         verify_adapter(binary, digest)
         probe_port(binary, target.number)
-        send("checked", f"VMnet{number} 隔离检查通过。点击“验证并开启”，等提示后再连接虚拟网卡。",
+        send("checked", f"VMnet{number} 隔离检查通过。没有接线或开放出网。选择链路后点击“验证并开启”。",
              vmnet=number)
         return
+    auto = request.get("autoConnect", False)
+    if type(auto) is not bool:
+        raise IsolationError("请选择自动接线或手动接线。")
+    if auto:
+        offline.managed_card(target)
+
+    def connect(machine, allowed):
+        send("connecting", f"正在通过 VMware 操作 VMnet{number}。请保持测试机窗口打开，暂勿切换标签页。",
+             vmnet=number)
+        cable.connect(machine, allowed)
+
     gate = Gateway(target, route(request, target), binary, digest)
     try:
         threading.Thread(target=watch_owner, args=(gate,), daemon=True).start()
         send("starting", "正在复核隔离和上游出口。验证通过前不转发。")
-        gate.start()
+        try:
+            gate.start(connect=connect if auto else None)
+        except IsolationError:
+            if gate.reason and gate.reason != "startup":
+                send("locked", explain(gate.reason))
+                return
+            raise
         previous = None
         while not gate.stopped.is_set():
             state = gate.status()
@@ -125,6 +142,9 @@ def run(request, binary, digest):
                     send("online", f"来宾 {target.guest}    DNS {target.service}    出口 {state['country']}",
                          probes=state["probes"], active=state["active"],
                          dns=state["frames"][2])
+                elif state["waiting"] and auto:
+                    send("leasing", f"已请求接通 VMnet{number}，等待来宾自动获取 IPv4 地址和 DNS。90 秒内无租约将锁网。",
+                         vmnet=number)
                 elif state["waiting"]:
                     send("waiting", f"现在请在 VMware 连接 VMnet{number} 网卡。若已连接，请重新接线或在来宾运行 ipconfig /renew。限时 90 秒。",
                          vmnet=number)
@@ -157,6 +177,10 @@ def main():
         return 0
     except (identity.IdentityError, IsolationError, link_guard.Unavailable) as exc:
         send("error", str(exc))
+    except core.ProbeError as exc:
+        step = {"firstHop": "第一跳代理", "secondHop": "固定第二跳", "exit": "出口地区",
+                "dns": "加密 DNS", "targetTls": "目标 HTTPS"}.get(exc.failed_stage, "上游")
+        send("error", f"{step}验证失败，本次未操作网卡。{exc}。请检查链路后重新开启。")
     except core.Denied:
         send("error", "网关开启失败。请检查代理、出口地区和网卡占用。")
     except (ValueError, KeyError, TypeError, AttributeError):
