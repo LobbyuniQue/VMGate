@@ -13,6 +13,7 @@ PORTS = {"dns": 53, "http": 80, "tls": 443}
 FRAME_LIMIT = 32768
 MAX_QUEUE = 1 << 20
 ACK_WINDOW = 1.5
+PRIME_WAIT = 1.15
 
 
 async def read_frame(reader):
@@ -78,6 +79,7 @@ class PipeIngress(web.Ingress):
         super().__init__(engine, session)
         self.streams = {}
         self.process = self.reader = None
+        self.priming = None
         self.counter = self.ack = self.lease = 0
         self.counters = (0, 0, 0, 0)
         self.tcp = {name: None for name in ("dns", "http", "tls")}
@@ -149,6 +151,40 @@ class PipeIngress(web.Ingress):
     def sendto(self, response, peer):
         self.send(b"Q", peer[1], response)
 
+    async def _prime_resolver(self):
+        # Windows checks its new address before using it. During that gap open
+        # the two authenticated DoH streams via the normal A + AAAA pipeline.
+        # This control lookup creates neither a guest lease nor a cached answer.
+        if not self.valid((self.session.config.guest, 53)):
+            return
+        try:
+            async with asyncio.timeout(7):
+                await core._resolve(self.session, core.RESOLVER_NAME)
+        except (ValueError, OSError, EOFError, TimeoutError):
+            # Proxy loss still revokes the session in _tunnel. A failed
+            # optimization never allows a direct lookup or an unchecked name.
+            self.engine._emit("state", "加密 DNS 连接未就绪，首次解析仍需完成全部检查。")
+        except Exception:
+            self.fail()
+
+    async def answer(self, data, peer):
+        # A first query can race the two in-flight DoH connections. Wait
+        # briefly without cancelling the shared preparation on client timeout.
+        # The regular answer path checks admission again after this await.
+        if self.priming is not None and not self.priming.done() and self.valid(peer):
+            await asyncio.wait((self.priming,), timeout=PRIME_WAIT)
+        return await super().answer(data, peer)
+
+    def _lease_ack(self, now):
+        first = not self.lease
+        self.lease = now + 60
+        if first:
+            self.engine._emit("state", "已确认本次独立 DHCP 租约。")
+            self.engine._snapshot()
+            self.priming = asyncio.create_task(self._prime_resolver())
+            self.session.tasks.add(self.priming)
+            self.priming.add_done_callback(self.session.tasks.discard)
+
     async def _pump(self):
         try:
             previous_ack = 0
@@ -162,11 +198,7 @@ class PipeIngress(web.Ingress):
                     self.ack = now
                     self.counters = struct.unpack("!4I", body)
                 elif op == b"L" and not number and not body:
-                    first = not self.lease
-                    self.lease = now + 60
-                    if first:
-                        self.engine._emit("state", "已确认本次独立 DHCP 租约。")
-                        self.engine._snapshot()
+                    self._lease_ack(now)
                 elif op == b"Q" and 0 < number <= 65535 and 12 <= len(body) <= 1232:
                     self.udp = self
                     self.submit((self.session.config.guest, number), body)

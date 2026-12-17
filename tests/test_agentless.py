@@ -170,6 +170,75 @@ class Isolation(unittest.TestCase):
 
 
 class PipeFraming(unittest.IsolatedAsyncioTestCase):
+    async def test_early_request_joins_preparation_and_rechecks_after_lock(self):
+        from unittest.mock import AsyncMock, Mock
+        session = core.Session(Mock())
+        group = ingress.PipeIngress(Mock(), session)
+        done = asyncio.Event()
+        group.priming = asyncio.create_task(done.wait())
+        with (patch.object(group, "valid", side_effect=[True, False]),
+              patch.object(core, "_resolve", new_callable=AsyncMock) as lookup):
+            op = asyncio.create_task(group.answer(b"data", ("guest", 1053)))
+            await asyncio.sleep(0)
+            self.assertFalse(op.done())
+            done.set()
+            self.assertIsNone(await op)
+            lookup.assert_not_awaited()
+            self.assertFalse(group.leases)
+
+    async def test_client_timeout_does_not_cancel_shared_preparation(self):
+        from unittest.mock import Mock, AsyncMock
+        session = core.Session(Mock())
+        group = ingress.PipeIngress(Mock(), session)
+        done = asyncio.Event()
+        group.priming = asyncio.create_task(done.wait())
+        with (patch.object(group, "valid", return_value=True),
+              patch.object(ingress, "PRIME_WAIT", .002),
+              patch.object(ingress.web.Ingress, "answer", new_callable=AsyncMock) as respond):
+            await asyncio.wait_for(group.answer(b"request", ("guest", 1053)), 1)
+            respond.assert_awaited_once_with(b"request", ("guest", 1053))
+            self.assertFalse(group.priming.done())
+            done.set()
+            await group.priming
+
+    async def test_first_lease_primes_only_the_strict_resolver_and_grants_no_name(self):
+        from unittest.mock import AsyncMock, Mock
+        session = core.Session(Mock())
+        self.addCleanup(session.cancel)
+        group = ingress.PipeIngress(Mock(), session)
+        with (patch.object(group, "valid", return_value=True),
+              patch.object(core, "_resolve", new_callable=AsyncMock) as lookup):
+            group._lease_ack(time.monotonic())
+            group._lease_ack(time.monotonic())
+            self.assertEqual(len(session.tasks), 1)
+            await asyncio.gather(*session.tasks)
+            lookup.assert_awaited_once_with(session, core.RESOLVER_NAME)
+            self.assertFalse(group.leases)
+            self.assertFalse(session.tasks)
+            lookup.side_effect = core.PolicyDenied("blocked")
+            await group._prime_resolver()
+            self.assertFalse(group.leases)
+            group.engine._emit.assert_called_with("state", "加密 DNS 连接未就绪，首次解析仍需完成全部检查。")
+
+    async def test_priming_never_outlives_or_reopens_its_permission(self):
+        from unittest.mock import AsyncMock, Mock
+        session = core.Session(Mock())
+        group = ingress.PipeIngress(Mock(), session)
+        with patch.object(core, "_resolve", new_callable=AsyncMock) as lookup:
+            await group._prime_resolver()
+            lookup.assert_not_awaited()
+            with patch.object(group, "valid", return_value=True):
+                async def wait(*args):
+                    await asyncio.Event().wait()
+                lookup.side_effect = wait
+                group._lease_ack(time.monotonic())
+                await asyncio.sleep(0)
+                task, = session.tasks
+                session.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                self.assertFalse(group.leases)
+
     async def test_late_frames_cannot_revive_leases(self):
         for op, number, length in ((b"K", 1, 16), (b"L", 0, 0)):
             from types import SimpleNamespace

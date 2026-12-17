@@ -114,24 +114,55 @@ def _service_state(number):
     check_services(number, nat.decode("latin1"), dhcp.decode("latin1"))
 
 
-def _host_check(number):
-    """Check interfaces (including hidden ones) and conflicting IPv4 links once before attach."""
-    net = private_net(number)
+def host_inventory():
+    """Return one strictly parsed view of all host interfaces and IPv4 links."""
     ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
     code = r"""
 $ErrorActionPreference='Stop'
-@(Get-NetAdapter -IncludeHidden | Where-Object InterfaceDescription -match '(?i)\bVMnetNN\b').Count
+$cards = @(Get-NetAdapter -IncludeHidden)
+if (!$cards.Count) { throw 'Empty adapter list' }
+foreach ($card in $cards) {
+    foreach ($s in @($card.InterfaceDescription, $card.Name)) {
+        if ($s -match '(?i)\bVMnet([0-9]+)\b') { "nic:$($Matches[1])" }
+    }
+}
 Get-NetRoute -AddressFamily IPv4 | Select-Object -ExpandProperty DestinationPrefix -Unique
-""".replace("NN", str(number))
+"""
     result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command", code],
                             timeout=18, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    lines = result.stdout.decode("ascii").strip().splitlines()
-    if result.returncode or len(lines) < 2 or lines[0] != "0":
+    adapters, routes = set(), []
+    for line in result.stdout.decode("ascii").strip().splitlines():
+        if re.fullmatch(r"nic:[0-9]+", line):
+            adapters.add(int(line[4:]))
+        else:
+            routes.append(ipaddress.IPv4Network(line.strip()))
+    if result.returncode or not routes:
+        raise IsolationError("无法核对宿主网卡及路由。")
+    return adapters, routes
+
+
+def check_host(number, snapshot):
+    net = private_net(number)
+    adapters, routes = snapshot
+    if number in adapters:
         raise IsolationError("无法排除宿主网卡接入专用 VMnet。")
-    for prefix in lines[1:]:
-        route = ipaddress.IPv4Network(prefix.strip())
+    for route in routes:
         if route.prefixlen > 1 and net.overlaps(route):
             raise IsolationError("专用网段与宿主路由有重叠。")
+
+
+def network_inventory():
+    inventory = subprocess.run([str(identity._vmrun()), "-T", "ws", "listHostNetworks"],
+                               timeout=4, capture_output=True, check=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+    return identity.decode(inventory.stdout)
+
+
+def check_switch(number, inventory, host=None):
+    check_inventory(inventory, number)
+    if host is not None:
+        check_host(number, host)
+    _service_state(number)
 
 
 @dataclass(frozen=True)
@@ -164,13 +195,7 @@ class Binding:
     def confirm(self, *, first=False):
         if sys.platform != "win32" or self != Binding.inspect(self.path, self.number):
             raise IsolationError("运行平台或虚拟机绑定已变化。")
-        if first:
-            _host_check(self.number)
         vm = identity.running_machine(self.device)
         if (vm["vm"], vm["mac"]) != (self.machine, self.mac):
             raise IsolationError("VMware 当前运行的来宾不是所选目标。")
-        inventory = subprocess.run([str(identity._vmrun()), "-T", "ws", "listHostNetworks"],
-                                   timeout=4, capture_output=True, check=True,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-        check_inventory(identity.decode(inventory.stdout), self.number)
-        _service_state(self.number)
+        check_switch(self.number, network_inventory(), host_inventory() if first else None)

@@ -13,7 +13,7 @@ import geodb
 import link_guard
 import settings
 
-from . import VERSION
+from . import VERSION, offline
 from .binding import Binding, IsolationError, local_file
 from .gateway import Gateway, verify_adapter
 
@@ -75,25 +75,41 @@ def watch_owner(gate):
         gate.stop()
 
 
-def inspect_switch(target, binary, digest):
-    target.confirm(first=True)
-    verify_adapter(binary, digest)
-    result = subprocess.run([str(binary), "-probe", "-vmnet", str(target.number)],
+def probe_port(binary, number):
+    result = subprocess.run([str(binary), "-probe", "-vmnet", str(number)],
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
                             creationflags=subprocess.CREATE_NO_WINDOW)
-    if result.returncode or result.stdout.strip() != f"VMnet{target.number} attach/close OK".encode():
+    if result.returncode or result.stdout.strip() != f"VMnet{number} attach/close OK".encode():
         raise IsolationError("专用 VMnet 无法独占，请检查 VMware 驱动、权限和其他网关。")
 
 
 def run(request, binary, digest):
     action = request["action"]
+    if action in ("deploy", "restore"):
+        send("editing", "正在检查关机状态、网卡和本机回退记录。请勿启动 VMware。")
+        if action == "deploy":
+            verify_adapter(binary, digest)
+        number = offline.configure(request["vmx"], request["vmnet"],
+                                   lambda n: probe_port(binary, n), restore=action == "restore")
+        if number is None:
+            send("restored", "网卡已恢复原网络，开机仍断开。确认原有保护后再手动连接。")
+        else:
+            send("deployed", f"已设置 VMnet{number}。先让来宾断线启动，选择链路，点击“验证并开启”。提示等待地址时再连接网卡。",
+                 vmnet=number)
+        return
     if action not in ("check", "open"):
         raise IsolationError("无法识别操作。")
     send("checking", "正在核对唯一网卡、路由、NAT 及 DHCP 归属。")
-    target = Binding.inspect(request["vmx"], request["vmnet"])
+    number = request["vmnet"]
+    if number is None:
+        number = offline.detected_network(request["vmx"])
+    target = Binding.inspect(request["vmx"], number)
     if action == "check":
-        inspect_switch(target, binary, digest)
-        send("checked", "隔离检查通过，端口已释放。启动时将重新核验并测试上游。")
+        target.confirm(first=True)
+        verify_adapter(binary, digest)
+        probe_port(binary, target.number)
+        send("checked", f"VMnet{number} 隔离检查通过。点击“验证并开启”，等提示后再连接虚拟网卡。",
+             vmnet=number)
         return
     gate = Gateway(target, route(request, target), binary, digest)
     try:
@@ -110,7 +126,8 @@ def run(request, binary, digest):
                          probes=state["probes"], active=state["active"],
                          dns=state["frames"][2])
                 elif state["waiting"]:
-                    send("waiting", "请确认虚拟网卡已连接并自动获取 IP 和 DNS，最长等待 90 秒。")
+                    send("waiting", f"现在请在 VMware 连接 VMnet{number} 网卡。若已连接，请重新接线或在来宾运行 ipconfig /renew。限时 90 秒。",
+                         vmnet=number)
                 else:
                     send("checking", "正在复核通行条件。")
             gate.stopped.wait(.20)

@@ -20,7 +20,8 @@ SOURCES = (
     "geodb.py", "traffic.py", "link_guard.py", "claude_rules.py", "deploy/__init__.py",
     "deploy/identity.py", "data/cn-services.txt", "data/cn-services-LICENSE.txt",
     "experimental/__init__.py", "experimental/web_gateway.py",
-    *(BASE + "/" + n for n in ("__init__.py", "__main__.py", "binding.py", "gateway.py", "ingress.py")),
+    *(BASE + "/" + n for n in ("__init__.py", "__main__.py", "binding.py", "gateway.py",
+                               "ingress.py", "offline.py")),
 )
 
 

@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.2")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.3")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -62,7 +62,7 @@ internal sealed class Lifetime : IDisposable {
 }
 
 public sealed class Agentless : Form {
-    const string Version = "v1.4-rc.2";
+    const string Version = "v1.4-rc.3";
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
         Muted = Color.FromArgb(78,103,99), Dark = Color.FromArgb(20,54,49),
         Mint = Color.FromArgb(155,236,205), Tint = Color.FromArgb(229,244,238),
@@ -74,13 +74,13 @@ public sealed class Agentless : Form {
     readonly float scale;
     readonly Panel sheet = new Panel();
     Panel vmBox, linkBox;
-    Button pickProfile, configure, inspect, start;
+    Button pickProfile, configure, inspect, start, deploy, restore;
     Label manualHint;
     object fixedHop;
     Label headline, details, metrics, note;
     Lifetime lifetime;
     Process worker;
-    bool checking;
+    bool checking, editing;
     string phase = "idle";
 
     int Px(int units) { return (int)Math.Round(units * scale); }
@@ -136,14 +136,20 @@ public sealed class Agentless : Form {
         var badge=Txt(title,"地区封锁  ·  断线保护",480,18,224,28,14,Mint,true);
         badge.TextAlign = ContentAlignment.MiddleRight;
         vmBox = Place(sheet, new Panel {BackColor=Color.White},20,115,692,137);
-        Txt(vmBox,"1   选择测试虚拟机",18,11,410,32,18,Ink,true);
-        Txt(vmBox,"请仅启动一台来宾，唯一网卡接到未被占用的自定义 VMnet，IP 和 DNS 均设为自动。",18,46,666,25,14,Muted);
-        FileRow(vmBox,vmx,"测试虚拟机配置文件",18,88,406);
-        Btn(vmBox,"选择 .vmx",434,82,110,37,delegate {Browse(true);});
-        network.AccessibleName = "独立 VMnet 编号";
+        Txt(vmBox,"1   部署测试机网卡",18,11,326,32,18,Ink,true);
+        restore=Btn(vmBox,"恢复网卡",442,10,104,34,delegate {EditNetwork(true);});
+        deploy=Btn(vmBox,"自动部署",555,10,117,34,delegate {EditNetwork(false);});
+        deploy.BackColor=Green;
+        deploy.ForeColor=Color.White;
+        Txt(vmBox,"首次请关机、退出 VMware 后选文件。自动部署会跳过占用的网络。来宾 IP 和 DNS 需自动获取。",18,46,666,25,14,Muted);
+        FileRow(vmBox,vmx,"测试虚拟机配置文件",18,88,360);
+        Btn(vmBox,"选择 .vmx",388,82,108,37,delegate {Browse(true);});
+        Txt(vmBox,"网络",504,84,48,30,14,Muted);
+        network.AccessibleName = "部署优先选择或手动核对的独立 VMnet";
         network.DropDownStyle = ComboBoxStyle.DropDownList;
+        network.Items.Add("自动");
         for(int i=3;i<=19;i++) if(i!=8) network.Items.Add("VMnet"+i);
-        network.SelectedIndex = network.Items.Count-1;
+        network.SelectedIndex = 0;
         Place(vmBox,network,555,87,117,30);
         linkBox = Place(sheet,new Panel {BackColor=Color.White},20,264,692,129);
         Txt(linkBox,"2   设置出网链路",18,10,480,32,18,Ink,true);
@@ -176,10 +182,17 @@ public sealed class Agentless : Form {
         network.SelectedIndexChanged += delegate {ResetHint();};
         port.TextChanged += delegate {ResetHint();};
         mode.SelectedIndex=0;
-        FormClosing += delegate {Halt(false);};
+        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+            if(editing && worker!=null && e.CloseReason==CloseReason.UserClosing) {
+                e.Cancel=true;return;
+            }
+            Halt(false);
+        };
     }
     void ResetHint() {
-        if (worker == null) ShowState("idle","请先检查网络隔离。代理链路仅在点击“验证并开启”后使用。","");
+        if (worker == null) ShowState("idle",vmx.Tag==null ?
+            "选择测试机的 .vmx，点击“自动部署”。已部署的测试机可直接启动并检查隔离。" :
+            "已选虚拟机。首次使用请点击“自动部署”。已接入独立网络的来宾请启动后检查隔离。","");
     }
     void ChangeRoute() {
         bool saved = mode.SelectedIndex == 0, dual = mode.SelectedIndex == 1;
@@ -261,6 +274,7 @@ public sealed class Agentless : Form {
     }
     void Choose(bool guest,string path) {
         var input = guest ? vmx : profile;
+        if(guest) network.SelectedIndex=0;
         input.Tag=path;
         input.Text=guest ? Path.GetFileName(path) :
             Path.GetFileName(Path.GetDirectoryName(path)) + "  /  " + Path.GetFileName(path);
@@ -272,9 +286,12 @@ public sealed class Agentless : Form {
         phase=state;
         switch(state) {
             case "checking": headline.Text = "正在检查隔离"; break;
+            case "editing": headline.Text = "正在处理网卡"; break;
+            case "deployed": headline.Text = "部署成功 · 未连接"; break;
+            case "restored": headline.Text = "已恢复 · 未连接"; break;
             case "checked": headline.Text = "隔离通过 · 未开启"; break;
             case "starting": headline.Text = "正在验证链路"; break;
-            case "waiting": headline.Text = "等待 DHCP 租约"; break;
+            case "waiting": headline.Text = "等待地址 · 请连接网卡"; break;
             case "online": headline.Text = "网关已开启"; break;
             case "locked": headline.Text = "已锁网"; break;
             case "error": headline.Text = "未开启 · 需要检查"; break;
@@ -286,8 +303,9 @@ public sealed class Agentless : Form {
     }
     void Buttons(bool running) {
         vmBox.Enabled = linkBox.Enabled = inspect.Enabled = !running;
-        start.Text = running ? (checking?"取消检查":"立即锁网"):"验证并开启";
-        start.BackColor = running ? Danger : Green;
+        start.Enabled = !(running && editing);
+        start.Text = running ? (editing?"正在处理网卡…":checking?"取消检查":"立即锁网"):"验证并开启";
+        start.BackColor = running && !editing ? Danger : Green;
     }
     void Halt(bool notify) {
         // Revoke the whole process tree, even if a DNS or handshake is blocked.
@@ -298,8 +316,26 @@ public sealed class Agentless : Form {
             lifetime=null;
         }
         if(old!=null) old.Dispose();
+        editing=false;
         Buttons(false);
         if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"本次通行已撤销。再次开启前会重新检查隔离和上游。","");
+    }
+    int? PreferredNetwork() {
+        return network.SelectedIndex==0 ? (int?)null : int.Parse(network.Text.Substring(5));
+    }
+    void EditNetwork(bool undo) {
+        if(worker!=null) return;
+        if(vmx.Tag==null) Browse(true);
+        if(vmx.Tag==null) return;
+        string title=undo?"恢复原网卡":"自动部署网卡";
+        string body=undo?"仅恢复原网络类型和网络编号，保持开机断开。原网络可能允许直连。":
+            "将唯一网卡改接空闲的独立 VMnet，关闭开机自动连接。原网络配置将加密保存在本机。"+
+            (PreferredNetwork().HasValue?"首次部署优先使用 "+network.Text+"。":"");
+        if(MessageBox.Show(this,body+"\n\n"+(string)vmx.Tag+"\n\n请确认测试机已关机，且已退出 VMware。是否继续？",
+            title,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+        checking=false;
+        editing=true;
+        RunWorker(new {action=undo?"restore":"deploy", vmx=(string)vmx.Tag,vmnet=PreferredNetwork()});
     }
     void Launch(bool checkOnly) {
         if(worker!=null) return;
@@ -318,8 +354,11 @@ public sealed class Agentless : Form {
         }
         checking=checkOnly;
         var request=new {action=checkOnly?"check":"open", vmx=(string)vmx.Tag,
-            vmnet=int.Parse(network.Text.Substring(5)),proxy=new string[]{"profile","dual","https"}[mode.SelectedIndex],
+            vmnet=PreferredNetwork(),proxy=new string[]{"profile","dual","https"}[mode.SelectedIndex],
             port=p, @fixed=checkOnly?null:fixedHop, profile=(!checkOnly && mode.SelectedIndex==0)?(string)profile.Tag:null};
+        RunWorker(request);
+    }
+    void RunWorker(object request) {
         var process = new Process();
         process.StartInfo=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"),
             "-I -B -m experimental.agentless --pipe") {
@@ -331,7 +370,7 @@ public sealed class Agentless : Form {
             lifetime=new Lifetime();
             worker=process;
             Buttons(true);
-            ShowState("checking","正在启动本次独立检查。","");
+            ShowState(editing?"editing":"checking","正在启动本次独立检查。","");
             created=process.Start();
             if(!created) throw new InvalidOperationException();
             lifetime.Add(process);
@@ -362,8 +401,11 @@ public sealed class Agentless : Form {
             try {
                 BeginInvoke((Action)delegate {
                     if(child!=worker) return;
+                    bool wasEditing=editing;
                     Halt(false);
-                    if(phase!="error" && phase!="locked" && phase!="checked")
+                    if(wasEditing && phase!="error" && phase!="deployed" && phase!="restored")
+                        ShowState("error","网卡操作中断。请保持关机，重新执行相同操作或恢复网卡。","");
+                    else if(!wasEditing && phase!="error" && phase!="locked" && phase!="checked")
                         ShowState("locked","控制进程已退出，网关已关闭。请重新检查。","");
                 });
             } catch(InvalidOperationException) {}
@@ -373,6 +415,9 @@ public sealed class Agentless : Form {
         try {
             var message=json.Deserialize<Dictionary<string,object>>(line);
             string state=(string)message["phase"];
+            if(state=="deployed" || state=="checked" || state=="waiting")
+                network.SelectedItem="VMnet"+Convert.ToString(message["vmnet"]);
+            if(state=="restored") network.SelectedIndex=0;
             string info=state=="online" ? String.Format("心跳  {0}      DNS 应答  {1}      活动连接  {2}",
                 message["probes"],message["dns"],message["active"]) : "";
             ShowState(state,(string)message["detail"],info);
