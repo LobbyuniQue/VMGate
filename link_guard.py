@@ -34,6 +34,17 @@ def _ip(value):
 
 
 def sample(config):
+    return _sample(config, virtual=False)
+
+
+def sample_private_switch(config):
+    """Only for the agentless adapter. Its IP must NOT belong to Windows."""
+    if sys.platform != "win32":
+        raise Unavailable("专用虚拟交换机仅支持 Windows。")
+    return _sample(config, virtual=True)
+
+
+def _sample(config, *, virtual):
     host = config["upstream"]["host"]
     port = config["upstream"]["port"]
     if port is None:
@@ -41,14 +52,21 @@ def sample(config):
     address = _ip("127.0.0.1" if host == "localhost" else host)
     listen = _ip(config["listenIp"])
     if sys.platform == "win32":
-        routes, local = _windows_network(address, listen)
+        if virtual:
+            if not isinstance(listen, ipaddress.IPv4Address):
+                raise Unavailable("专用 VMnet 需要独立的 IPv4 地址。")
+            routes, local = _windows_network(address, listen, private_switch=True)
+        else:
+            routes, local = _windows_network(address, listen)
         listeners = _windows_listeners
     elif sys.platform.startswith("linux"):
         routes, local = _linux_network(address, listen)
         listeners = _linux_listeners
     else:
         raise Unavailable("当前系统不支持链路复核。")
-    if not local.get(listen):
+    if virtual and listen in local:
+        raise Unavailable("专用网关地址已被宿主网卡占用。")
+    if not virtual and not local.get(listen):
         raise Unavailable("宿主监听地址已失效，请检查隔离网卡。")
     # Do not resolve a name outside the proxy. Remote endpoints have an active
     # through-chain check. Local endpoints additionally pin the listener owner.
@@ -65,7 +83,7 @@ def sample(config):
             owners = tuple(sorted(listeners(mapped, port)))
         if not owners:
             raise Unavailable("本机上游代理已停止监听，请先启动代理并核对端口。")
-    return tuple(sorted(routes)), local[listen], local.get(address), owners
+    return tuple(sorted(routes)), local.get(listen), local.get(address), owners
 
 
 # Windows IP Helper. Use native alignment and fixed-width fields on both x64
@@ -143,7 +161,7 @@ def _buffer(read, initial):
     raise Unavailable("无法读取当前网络状态，请检查网卡和本机代理。")
 
 
-def _windows_network(address, listen):
+def _windows_network(address, listen, *, private_switch=False):
     lib = _iphlp()
     # GAA_FLAG_SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
     buf = _buffer(lambda b, n: lib.GetAdaptersAddresses(0, 14, None, b, n), 32768)
@@ -163,6 +181,8 @@ def _windows_network(address, listen):
                 raw = ct.string_at(uni.address + offset, size)
                 if size == 4:
                     ipv4.append(raw)
+                    if private_switch and _covers(raw, 24, listen):
+                        raise Unavailable("宿主地址占用了专用 VMnet 网段。")
                 if raw in wanted:
                     addr = ipaddress.ip_address(raw)
                     if addr in local and local[addr] != (dev.luid, dev.index):
@@ -182,6 +202,8 @@ def _windows_network(address, listen):
         for row in rows:
             # Includes split defaults used by TUNs and specific routes to the first hop.
             prefix = row.destination.packed()
+            if private_switch and row.length > 1 and _covers(prefix, min(24, row.length), listen):
+                raise Unavailable("专用 VMnet 网段有新的宿主路由。")
             if row.length > 1 and not _covers(prefix, row.length, address):
                 continue
             routes.append((row.luid, row.index, prefix, row.length, row.hop.packed(),

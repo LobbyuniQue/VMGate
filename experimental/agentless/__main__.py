@@ -1,0 +1,155 @@
+"""Private child of the Windows preview. No HTTP control port or saved VM state."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+import core
+from deploy import identity
+import domain_policy
+import geodb
+import link_guard
+import settings
+
+from . import VERSION
+from .binding import Binding, IsolationError, local_file
+from .gateway import Gateway, verify_adapter
+
+
+def route(request, target):
+    """Use only the explicit source. No automatic discovery or fallback."""
+    if request["proxy"] in ("dual", "https"):
+        data = request["fixed"]
+        remote = dict(scheme=data["scheme"], host=data["host"], port=data["port"],
+                      username=data["username"], password=data["password"])
+        if request["proxy"] == "https":
+            if remote["scheme"] != "https":
+                raise IsolationError("固定单跳必须使用 HTTPS。")
+            return dict(settings.DEFAULT, upstream=remote)
+        port = request["port"]
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise IsolationError("请填写宿主机 HTTP 代理端口。")
+        return dict(settings.DEFAULT, upstream=dict(settings.DEFAULT["upstream"], port=port),
+                    secondHop=remote)
+    if request["proxy"] != "profile":
+        raise IsolationError("请选择本机代理或已保存的链路。")
+    path = local_file(request["profile"], ".json")
+    if path.name.lower() != "config.json":
+        raise IsolationError("请从测试档案选择 config.json。")
+    cfg, pair = settings.load(path, require_existing=True)
+    metadata = path.with_name("g7.json")
+    if metadata.exists():
+        pin = json.loads(local_file(metadata, ".json").read_bytes())["target"]
+        if (pin.get("mac"), pin.get("pairingId")) != (target.mac, pair):
+            raise IsolationError("G7 档案与所选网卡不匹配。请选择该测试机的档案。")
+    return cfg
+
+
+def send(phase, detail, **data):
+    record = dict(phase=phase, detail=detail, **data)
+    sys.stdout.buffer.write(json.dumps(record, ensure_ascii=True).encode("ascii") + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def explain(cause):
+    stage = cause.split(".", 1)[0]
+    return {
+        "vm": "虚拟机或网络清单变化，请检查唯一网卡与 VMnet。",
+        "host": "宿主路由或本机代理发生变化，请复核第一跳。",
+        "switch": "网卡组件退出、控制超时或未拿到租约，请检查网卡和 DHCP。",
+        "guard": "隔离信息过期或无法核验，请重新检查宿主机。",
+        "firstHop": "第一跳失联，请检查本机代理。",
+        "secondHop": "第二跳失联，请检查代理链路。",
+        "exit": "出口变化或心跳失效，请重新验证出网链路。",
+        "manual": "已结束本次会话。"
+    }.get(stage, "链路或隔离检查失败，请检查后重新开启。")
+
+
+def watch_owner(gate):
+    # EOF, stop, or an unexpected control byte all revoke the session.
+    try:
+        os.read(sys.stdin.fileno(), 1)
+    finally:
+        gate.stop()
+
+
+def inspect_switch(target, binary, digest):
+    target.confirm(first=True)
+    verify_adapter(binary, digest)
+    result = subprocess.run([str(binary), "-probe", "-vmnet", str(target.number)],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode or result.stdout.strip() != f"VMnet{target.number} attach/close OK".encode():
+        raise IsolationError("专用 VMnet 无法独占，请检查 VMware 驱动、权限和其他网关。")
+
+
+def run(request, binary, digest):
+    action = request["action"]
+    if action not in ("check", "open"):
+        raise IsolationError("无法识别操作。")
+    send("checking", "正在核对唯一网卡、路由、NAT 及 DHCP 归属。")
+    target = Binding.inspect(request["vmx"], request["vmnet"])
+    if action == "check":
+        inspect_switch(target, binary, digest)
+        send("checked", "隔离检查通过，端口已释放。启动时将重新核验并测试上游。")
+        return
+    gate = Gateway(target, route(request, target), binary, digest)
+    try:
+        threading.Thread(target=watch_owner, args=(gate,), daemon=True).start()
+        send("starting", "正在复核隔离和上游出口。验证通过前不转发。")
+        gate.start()
+        previous = None
+        while not gate.stopped.is_set():
+            state = gate.status()
+            if state != previous:
+                previous = state
+                if state["open"]:
+                    send("online", f"来宾 {target.guest}    DNS {target.service}    出口 {state['country']}",
+                         probes=state["probes"], active=state["active"],
+                         dns=state["frames"][2])
+                elif state["waiting"]:
+                    send("waiting", "请确认虚拟网卡已连接并自动获取 IP 和 DNS，最长等待 90 秒。")
+                else:
+                    send("checking", "正在复核通行条件。")
+            gate.stopped.wait(.20)
+        send("locked", explain(gate.reason))
+    finally:
+        gate.close()
+
+
+def main():
+    from ._adapter_build import DIGEST
+    binary = Path(__file__).resolve().with_name("vmgate-vmnet.exe")
+    if sys.argv[1:] == ["--verify"]:
+        verify_adapter(binary, DIGEST)
+        domain_policy.verify_policy()
+        countries = core.Countries(geodb.path_for(Path(core.__file__).parent))
+        if not core.BLOCKED_COUNTRIES <= countries.country_codes:
+            raise IsolationError("地区数据库不完整。")
+        send("verified", VERSION)
+        return 0
+    if sys.argv[1:] != ["--pipe"]:
+        return 2
+    try:
+        data = sys.stdin.buffer.readline(16385)
+        if not data.endswith(b"\n") or len(data) > 16384:
+            raise ValueError()
+        run(json.loads(data), binary, DIGEST)
+        return 0
+    except (identity.IdentityError, IsolationError, link_guard.Unavailable) as exc:
+        send("error", str(exc))
+    except core.Denied:
+        send("error", "网关开启失败。请检查代理、出口地区和网卡占用。")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        send("error", "档案不可用。请选择本机同一用户保存的有效代理配置。")
+    except (OSError, subprocess.SubprocessError):
+        send("error", "读取失败。请检查本地文件、VMware 运行状态和访问权限。")
+    except Exception:
+        send("error", "未能完成核验，已取消开启。")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

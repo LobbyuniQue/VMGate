@@ -42,7 +42,7 @@ def decode(raw):
     raise IdentityError("无法读取 VMware 运行列表。")
 
 
-def parse_vmx(raw, path, device):
+def parse_vmx(raw, path, device, *, require_custom=False):
     fields = {}
     for line in decode(raw).splitlines():
         m = re.fullmatch(r'\s*([^=\s]+)\s*=\s*"([^"]*)"\s*', line)
@@ -66,6 +66,8 @@ def parse_vmx(raw, path, device):
     nic = adapters[0]
     connection = fields.get(nic + "connectiontype", "").lower()
     network = fields.get(nic + "vnet", "").lower()
+    if require_custom and (connection != "custom" or network != device.lower()):
+        raise IdentityError("请核对 VMnet 编号。唯一网卡必须明确选择相同的自定义网络。")
     if connection == "hostonly" and not network:
         network = "vmnet1"
     if (connection not in ("custom", "hostonly") or network != device.lower()

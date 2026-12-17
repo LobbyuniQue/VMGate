@@ -1,0 +1,389 @@
+// Isolated Windows host preview. Only anonymous pipes to a single disposable worker.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+[assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
+[assembly: System.Reflection.AssemblyProduct("VMGate")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.2")]
+
+internal sealed class Lifetime : IDisposable {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Basic {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr Min, Max;
+        public uint Count;
+        public UIntPtr Affinity;
+        public uint Priority, Schedule;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Extended {
+        public Basic Basic;
+        public ulong ReadCount, WriteCount, OtherCount, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessLimit, JobLimit, ProcessPeak, JobPeak;
+    }
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr CreateJobObject(IntPtr acl, string name);
+    [DllImport("kernel32.dll")]
+    static extern bool SetInformationJobObject(IntPtr job, int kind, ref Extended data, uint length);
+    [DllImport("kernel32.dll")]
+    static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    IntPtr handle;
+    public Lifetime() {
+        var info = new Extended();
+        info.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        handle = CreateJobObject(IntPtr.Zero, null);
+        if (handle == IntPtr.Zero || !SetInformationJobObject(handle, 9, ref info,
+            (uint)Marshal.SizeOf(typeof(Extended)))) {
+            Dispose();
+            throw new InvalidOperationException();
+        }
+    }
+    public void Add(Process p) {
+        if (!AssignProcessToJobObject(handle, p.Handle)) throw new InvalidOperationException();
+    }
+    public void Dispose() {
+        if (handle != IntPtr.Zero) {
+            CloseHandle(handle);
+            handle = IntPtr.Zero;
+        }
+    }
+}
+
+public sealed class Agentless : Form {
+    const string Version = "v1.4-rc.2";
+    static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
+        Muted = Color.FromArgb(78,103,99), Dark = Color.FromArgb(20,54,49),
+        Mint = Color.FromArgb(155,236,205), Tint = Color.FromArgb(229,244,238),
+        Danger = Color.FromArgb(177,54,42);
+    readonly TextBox vmx = new TextBox(), profile = new TextBox(), port = new TextBox();
+    readonly ComboBox network = new ComboBox(), mode = new ComboBox();
+    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16384 };
+    readonly string root = AppDomain.CurrentDomain.BaseDirectory;
+    readonly float scale;
+    readonly Panel sheet = new Panel();
+    Panel vmBox, linkBox;
+    Button pickProfile, configure, inspect, start;
+    Label manualHint;
+    object fixedHop;
+    Label headline, details, metrics, note;
+    Lifetime lifetime;
+    Process worker;
+    bool checking;
+    string phase = "idle";
+
+    int Px(int units) { return (int)Math.Round(units * scale); }
+    T Place<T>(Control parent, T item, int x, int y, int width, int height) where T: Control {
+        item.SetBounds(Px(x), Px(y), Px(width), Px(height));
+        parent.Controls.Add(item);
+        return item;
+    }
+    Label Txt(Control parent, string value, int x, int y, int width, int height,
+              int size, Color color, bool bold = false) {
+        var label = new Label {Text=value, UseMnemonic=false, ForeColor=color, AutoEllipsis=true,
+            TextAlign=ContentAlignment.MiddleLeft, BackColor=Color.Transparent,
+            Font=new Font(Font.FontFamily, Px(size), bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel)};
+        return Place(parent, label, x, y, width, height);
+    }
+    Button Btn(Control parent, string label, int x, int y, int w, int h, Action run) {
+        var b = new Button { Text=label, BackColor=Tint, ForeColor=Green, Cursor=Cursors.Hand,
+                             FlatStyle=FlatStyle.Flat, UseVisualStyleBackColor=false };
+        b.FlatAppearance.BorderSize = 0;
+        b.Click += delegate {run();};
+        return Place(parent, b, x, y, w, h);
+    }
+    void FileRow(Control box, TextBox input, string hint, int x, int y, int w) {
+        input.ReadOnly = true;
+        input.BackColor = Color.White;
+        input.ForeColor = Ink;
+        input.AccessibleName = hint;
+        input.BorderStyle = BorderStyle.FixedSingle;
+        Place(box, input,x,y,w,30);
+    }
+    public Agentless() {
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
+        Text = "VMGate   ·   免安装接入   " + Version;
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Font = new Font("Microsoft YaHei UI", Px(15), FontStyle.Regular, GraphicsUnit.Pixel);
+        ForeColor = Ink;
+        BackColor = Color.FromArgb(244,247,246);
+        AutoScaleMode = AutoScaleMode.None;
+        AutoScroll = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
+        int viewHeight = Math.Min(Px(622),area.Height - Px(72));
+        ClientSize = new Size(Math.Min(Px(732)+(viewHeight<Px(622)?SystemInformation.VerticalScrollBarWidth:0),
+                                      area.Width - Px(28)),viewHeight);
+        MinimumSize = new Size(Math.Min(Width,Px(600)),Math.Min(Height,Px(400)));
+        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        Place(this,sheet,0,0,732,622);
+        var title = Place(sheet, new Panel {BackColor=Dark}, 0,0,732,99);
+        Txt(title,"VMGate",26,12,126,37,26,Color.White,true);
+        Txt(title,Version + "   /   Windows 实验版",153,17,300,30,14,Mint);
+        Txt(title,"来宾免安装     仅代理网页流量，关闭窗口即锁网",27,53,642,29,16,Color.White);
+        var badge=Txt(title,"地区封锁  ·  断线保护",480,18,224,28,14,Mint,true);
+        badge.TextAlign = ContentAlignment.MiddleRight;
+        vmBox = Place(sheet, new Panel {BackColor=Color.White},20,115,692,137);
+        Txt(vmBox,"1   选择测试虚拟机",18,11,410,32,18,Ink,true);
+        Txt(vmBox,"请仅启动一台来宾，唯一网卡接到未被占用的自定义 VMnet，IP 和 DNS 均设为自动。",18,46,666,25,14,Muted);
+        FileRow(vmBox,vmx,"测试虚拟机配置文件",18,88,406);
+        Btn(vmBox,"选择 .vmx",434,82,110,37,delegate {Browse(true);});
+        network.AccessibleName = "独立 VMnet 编号";
+        network.DropDownStyle = ComboBoxStyle.DropDownList;
+        for(int i=3;i<=19;i++) if(i!=8) network.Items.Add("VMnet"+i);
+        network.SelectedIndex = network.Items.Count-1;
+        Place(vmBox,network,555,87,117,30);
+        linkBox = Place(sheet,new Panel {BackColor=Color.White},20,264,692,129);
+        Txt(linkBox,"2   设置出网链路",18,10,480,32,18,Ink,true);
+        mode.AccessibleName="代理来源";
+        mode.DropDownStyle=ComboBoxStyle.DropDownList;
+        mode.Items.AddRange(new object[]{"读取测试档案","本机 + 固定二跳","固定 HTTPS 单跳"});
+        Place(linkBox,mode,18,52,174,31);
+        FileRow(linkBox,profile,"测试档案路径",204,52,355);
+        pickProfile=Btn(linkBox,"选配置",569,46,102,37,delegate {Browse(false);});
+        port.AccessibleName = "127.0.0.1 代理端口";
+        port.MaxLength=5;
+        Place(linkBox,port,204,52,98,30);
+        manualHint=Txt(linkBox,"",314,47,215,34,14,Muted);
+        configure=Btn(linkBox,"填写第二跳",536,46,135,37,Configure);
+        note=Txt(linkBox,"",18,90,660,25,14,Muted);
+        var status = Place(sheet,new Panel {BackColor=Tint},20,406,692,100);
+        headline=Txt(status,"未开启",18,9,242,35,19,Dark,true);
+        details=Txt(status,"",18,46,655,45,14,Ink);
+        metrics=Txt(status,"",265,11,406,30,14,Green,true);
+        metrics.TextAlign=ContentAlignment.MiddleRight;
+        Txt(sheet,"仅限独立测试网络。请勿添加第二张网卡或切换至 NAT、桥接。",22,514,686,28,14,Muted);
+        inspect=Btn(sheet,"只检查隔离",20,551,215,48,delegate {Launch(true);});
+        start=Btn(sheet,"验证并开启",249,551,463,48,delegate {
+            if (worker == null) Launch(false);
+            else Halt(true);
+        });
+        start.BackColor=Green;
+        start.ForeColor=Color.White;
+        mode.SelectedIndexChanged += delegate {ChangeRoute();};
+        network.SelectedIndexChanged += delegate {ResetHint();};
+        port.TextChanged += delegate {ResetHint();};
+        mode.SelectedIndex=0;
+        FormClosing += delegate {Halt(false);};
+    }
+    void ResetHint() {
+        if (worker == null) ShowState("idle","请先检查网络隔离。代理链路仅在点击“验证并开启”后使用。","");
+    }
+    void ChangeRoute() {
+        bool saved = mode.SelectedIndex == 0, dual = mode.SelectedIndex == 1;
+        port.Visible = dual;
+        profile.Visible = pickProfile.Visible = saved;
+        configure.Visible = manualHint.Visible = !saved;
+        manualHint.Text = dual ? "← 本机 HTTP 端口" : "需要公网 IP 和有效证书";
+        configure.Text = dual ? "填写第二跳" : "填写单跳";
+        fixedHop = null;
+        note.Text = saved ? "只读取 config.json 中的代理链路。不会修改原配置，也不继承域名例外。" :
+            dual ? "第一跳固定为 127.0.0.1 的 HTTP / Mixed 端口，第二跳必须是固定境外公网 IP。"
+                 : "单跳必须使用境外 HTTPS 代理，证书需与固定 IP 匹配。";
+        ResetHint();
+    }
+    void Configure() {
+        bool dual=mode.SelectedIndex==1;
+        using(var form=new Form()) {
+            form.Font=Font;
+            form.Text=dual?"设置固定第二跳":"设置 HTTPS 单跳";
+            form.AutoScaleMode=AutoScaleMode.None;
+            form.BackColor=Color.White;
+            form.ShowInTaskbar=false;
+            form.FormBorderStyle=FormBorderStyle.FixedDialog;
+            form.StartPosition=FormStartPosition.CenterParent;
+            form.AutoScroll=true;
+            form.MaximizeBox=form.MinimizeBox=false;
+            form.ClientSize=new Size(Px(480),Math.Min(Px(376),Screen.FromControl(this).WorkingArea.Height-Px(68)));
+            Txt(form,"固定境外代理",22,13,426,35,19,Ink,true);
+            Txt(form,"凭据仅供当前会话使用，关闭网关窗口后不会保存。",22,51,435,28,14,Muted);
+            var scheme=Place(form,new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,
+                AccessibleName="代理协议"},20,94,152,30);
+            if(dual) scheme.Items.AddRange(new object[]{"SOCKS5","HTTPS","HTTP Basic","HTTP"});
+            else scheme.Items.Add("HTTPS");
+            scheme.SelectedIndex=0;
+            scheme.Enabled=dual;
+            Txt(form,"代理端口",205,94,100,28,14,Ink);
+            var remote=Place(form,new TextBox {Text=dual?"1080":"443",MaxLength=5,
+                AccessibleName="固定代理端口"},306,94,150,28);
+            Txt(form,"公网 IP",21,141,108,28,14,Ink);
+            var ip=Place(form,new TextBox {MaxLength=64,AccessibleName="固定公网 IP"},137,141,319,30);
+            Txt(form,"用户名（可选）",21,187,115,28,14,Ink);
+            var user=Place(form,new TextBox {MaxLength=255,AccessibleName="用户名"},137,187,319,30);
+            Txt(form,"密码（可选）",21,233,115,28,14,Ink);
+            var password=Place(form,new TextBox {MaxLength=255,UseSystemPasswordChar=true,
+                AccessibleName="代理密码"},137,233,319,30);
+            var error=Txt(form,"",20,271,437,28,14,Danger);
+            form.AcceptButton=Btn(form,"使用此代理",20,309,437,43,delegate {
+                System.Net.IPAddress address;
+                int n;
+                if(!System.Net.IPAddress.TryParse(ip.Text.Trim(),out address) ||
+                    !String.Equals(address.ToString(),ip.Text.Trim(),StringComparison.OrdinalIgnoreCase) ||
+                    System.Net.IPAddress.IsLoopback(address) || ip.Text.Contains("%")) {
+                    error.Text="请填写规范的固定公网 IP 地址。";ip.Focus();return;
+                }
+                if(!int.TryParse(remote.Text,out n) || n<1 || n>65535) {
+                    error.Text="代理端口范围为 1 至 65535。";remote.Focus();return;
+                }
+                if((user.Text.Length==0)!=(password.Text.Length==0) || user.Text.Contains(":")) {
+                    error.Text="请同时填写用户名和密码，用户名不能带冒号。";user.Focus();return;
+                }
+                string protocol = scheme.Text=="HTTP Basic" ? "http-basic" : scheme.Text.ToLowerInvariant();
+                fixedHop = new {scheme=protocol,host=address.ToString(),port=n,username=user.Text,password=password.Text};
+                manualHint.Text="已设置  ·  "+scheme.Text;
+                configure.Text=dual?"重填第二跳":"重填单跳";
+                form.DialogResult=DialogResult.OK;
+            });
+            if(form.ShowDialog(this)==DialogResult.OK)ResetHint();
+        }
+    }
+    void Browse(bool guest) {
+        using (var d = new OpenFileDialog()) {
+            d.Title=guest?"选择测试来宾的 VMX 配置":"选择测试档案的 config.json";
+            d.Filter=guest?"VMware 配置 (*.vmx)|*.vmx":"VMGate 档案 (config.json)|config.json";
+            d.CheckFileExists=true;
+            d.RestoreDirectory=true;
+            if(d.ShowDialog(this)!=DialogResult.OK) return;
+            Choose(guest,d.FileName);
+        }
+    }
+    void Choose(bool guest,string path) {
+        var input = guest ? vmx : profile;
+        input.Tag=path;
+        input.Text=guest ? Path.GetFileName(path) :
+            Path.GetFileName(Path.GetDirectoryName(path)) + "  /  " + Path.GetFileName(path);
+        input.SelectionStart=input.TextLength;
+        input.ScrollToCaret();
+        ResetHint();
+    }
+    void ShowState(string state, string detail, string stats) {
+        phase=state;
+        switch(state) {
+            case "checking": headline.Text = "正在检查隔离"; break;
+            case "checked": headline.Text = "隔离通过 · 未开启"; break;
+            case "starting": headline.Text = "正在验证链路"; break;
+            case "waiting": headline.Text = "等待 DHCP 租约"; break;
+            case "online": headline.Text = "网关已开启"; break;
+            case "locked": headline.Text = "已锁网"; break;
+            case "error": headline.Text = "未开启 · 需要检查"; break;
+            default: headline.Text = "未开启"; break;
+        }
+        headline.ForeColor = state=="error" || state=="locked" ? Danger : Dark;
+        details.Text=detail;
+        metrics.Text=stats;
+    }
+    void Buttons(bool running) {
+        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = !running;
+        start.Text = running ? (checking?"取消检查":"立即锁网"):"验证并开启";
+        start.BackColor = running ? Danger : Green;
+    }
+    void Halt(bool notify) {
+        // Revoke the whole process tree, even if a DNS or handshake is blocked.
+        var old = worker;
+        worker=null;
+        if(lifetime!=null) {
+            lifetime.Dispose();
+            lifetime=null;
+        }
+        if(old!=null) old.Dispose();
+        Buttons(false);
+        if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"本次通行已撤销。再次开启前会重新检查隔离和上游。","");
+    }
+    void Launch(bool checkOnly) {
+        if(worker!=null) return;
+        if(vmx.Tag==null) {
+            ShowState("error","请先选择测试虚拟机的 .vmx 配置文件。","");return;
+        }
+        int p=0;
+        if(!checkOnly && mode.SelectedIndex==1 && (!int.TryParse(port.Text,out p) || p<1 || p>65535)) {
+            ShowState("error","请填写 1 至 65535 的有效本机代理端口。","");port.Focus();return;
+        }
+        if(!checkOnly && mode.SelectedIndex==0 && profile.Tag==null) {
+            ShowState("error","请选择测试档案的 config.json。","");pickProfile.Focus();return;
+        }
+        if(!checkOnly && mode.SelectedIndex!=0 && fixedHop==null) {
+            ShowState("error","请填写固定境外代理。","");configure.Focus();return;
+        }
+        checking=checkOnly;
+        var request=new {action=checkOnly?"check":"open", vmx=(string)vmx.Tag,
+            vmnet=int.Parse(network.Text.Substring(5)),proxy=new string[]{"profile","dual","https"}[mode.SelectedIndex],
+            port=p, @fixed=checkOnly?null:fixedHop, profile=(!checkOnly && mode.SelectedIndex==0)?(string)profile.Tag:null};
+        var process = new Process();
+        process.StartInfo=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"),
+            "-I -B -m experimental.agentless --pipe") {
+            WorkingDirectory=root, UseShellExecute=false, CreateNoWindow=true,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true
+        };
+        bool created = false;
+        try {
+            lifetime=new Lifetime();
+            worker=process;
+            Buttons(true);
+            ShowState("checking","正在启动本次独立检查。","");
+            created=process.Start();
+            if(!created) throw new InvalidOperationException();
+            lifetime.Add(process);
+            process.ErrorDataReceived += delegate { /* no raw paths or credentials in the UI */ };
+            process.BeginErrorReadLine();
+            byte[] line=Encoding.UTF8.GetBytes(json.Serialize(request)+"\n");
+            process.StandardInput.BaseStream.Write(line,0,line.Length);
+            process.StandardInput.BaseStream.Flush();
+            Array.Clear(line,0,line.Length);
+            ThreadPool.QueueUserWorkItem(delegate { ReadWorker(process); });
+        } catch(Exception) {
+            if(created) try { if(!process.HasExited) process.Kill(); } catch(InvalidOperationException) {}
+            Halt(false);
+            ShowState("error","控制进程未能启动。请完整解压实验包并检查程序权限。","");
+        }
+    }
+    void ReadWorker(Process child) {
+        try {
+            var output=child.StandardOutput;
+            string line;
+            while((line=output.ReadLine())!=null) {
+                string message=line;
+                BeginInvoke((Action)delegate { if(child==worker) Receive(message); });
+            }
+        } catch (IOException) {
+        } catch (InvalidOperationException) {
+        } finally {
+            try {
+                BeginInvoke((Action)delegate {
+                    if(child!=worker) return;
+                    Halt(false);
+                    if(phase!="error" && phase!="locked" && phase!="checked")
+                        ShowState("locked","控制进程已退出，网关已关闭。请重新检查。","");
+                });
+            } catch(InvalidOperationException) {}
+        }
+    }
+    void Receive(string line) {
+        try {
+            var message=json.Deserialize<Dictionary<string,object>>(line);
+            string state=(string)message["phase"];
+            string info=state=="online" ? String.Format("心跳  {0}      DNS 应答  {1}      活动连接  {2}",
+                message["probes"],message["dns"],message["active"]) : "";
+            ShowState(state,(string)message["detail"],info);
+        } catch(Exception) {
+            Halt(false);
+            ShowState("locked","控制进程未能返回有效状态，已锁定。","");
+        }
+    }
+    [STAThread] public static void Main() {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        using (var window = new Agentless()) Application.Run(window);
+    }
+}

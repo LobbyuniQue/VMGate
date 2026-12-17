@@ -76,3 +76,17 @@
 !/experimental/run-lab.cmd
 !/experimental/VMGate-G7.cmd
 !/docs/transparent-lab.md
+
+# Host-only adapter for the agentless preview. Never ship built executables or lab settings.
+!/experimental/agentless/
+/experimental/agentless/*
+!/experimental/agentless/*.py
+/experimental/agentless/_adapter_build.py
+!/experimental/agentless/Agentless.cs
+!/experimental/agentless/adapter/
+/experimental/agentless/adapter/*
+!/experimental/agentless/adapter/*.go
+!/experimental/agentless/adapter/go.mod
+!/experimental/agentless/adapter/go.sum
+!/docs/agentless.md
+!/packaging/build_agentless.py

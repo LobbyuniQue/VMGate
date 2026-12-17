@@ -1,0 +1,244 @@
+"""A pipe-only front end to G7's DNS-directed Web policy, for one switch."""
+import asyncio
+import contextlib
+import struct
+import subprocess
+import time
+
+import core
+from experimental import web_gateway as web
+
+HEADER = struct.Struct("!cII")
+PORTS = {"dns": 53, "http": 80, "tls": 443}
+FRAME_LIMIT = 32768
+MAX_QUEUE = 1 << 20
+ACK_WINDOW = 1.5
+
+
+async def read_frame(reader):
+    op, number, length = HEADER.unpack(await reader.readexactly(HEADER.size))
+    if length > FRAME_LIMIT:
+        raise core.Denied("交换机返回了异常的消息长度")
+    return op, number, await reader.readexactly(length)
+
+
+class _GuestWriter:
+    """Small StreamWriter contract consumed by core.Engine, no host TCP peer."""
+    def __init__(self, ingress, number, source, port):
+        self.ingress, self.number = ingress, number
+        self.reader = asyncio.StreamReader(limit=core.HEADER_LIMIT)
+        self.reader.set_transport(self)
+        self.transport = self
+        cfg = ingress.session.config
+        self.addrs = {"peername": (cfg.guest, source), "sockname": (cfg.listen, port)}
+        self.closed = False
+
+    def get_extra_info(self, key, default=None):
+        return self.addrs.get(key, default)
+
+    def write(self, data):
+        if self.closed or not self.ingress.valid(self.addrs["peername"]):
+            raise ConnectionAbortedError
+        for offset in range(0, len(data), FRAME_LIMIT):
+            self.ingress.send(b"D", self.number, data[offset:offset+FRAME_LIMIT])
+
+    async def drain(self):
+        if self.closed:
+            raise ConnectionAbortedError
+        await self.ingress.process.stdin.drain()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.ingress.streams.pop(self.number, None)
+        self.reader.feed_eof()
+        if self.ingress.ready:
+            self.ingress.send(b"X", self.number)
+
+    abort = close
+
+    async def wait_closed(self):
+        if self.ingress.process:
+            await self.ingress.process.stdin.drain()
+
+    def pause_reading(self):
+        # Never let a stalled guest consume unbounded memory on the shared IPC.
+        self.reader.set_exception(ConnectionAbortedError("receive queue full"))
+        self.close()
+
+    def resume_reading(self):
+        pass
+
+
+class PipeIngress(web.Ingress):
+    answer_ttl = 1
+
+    def __init__(self, engine, session):
+        super().__init__(engine, session)
+        self.streams = {}
+        self.process = self.reader = None
+        self.counter = self.ack = self.lease = 0
+        self.counters = (0, 0, 0, 0)
+        self.tcp = {name: None for name in ("dns", "http", "tls")}
+
+    def port(self, name):
+        return PORTS[name]
+
+    async def bind(self, ports):
+        link = self.engine.binding
+        try:
+            self.process = await asyncio.create_subprocess_exec(
+                str(self.engine.binary), "-vmnet", str(link.number), "-mac",
+                ":".join(link.mac[i:i+2] for i in range(0, 12, 2)),
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                limit=FRAME_LIMIT * 2)
+            async with asyncio.timeout(6):
+                if await read_frame(self.process.stdout) != (b"R", 0, b""):
+                    raise core.Denied("网卡组件握手失败")
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    def send(self, op, number, payload=b""):
+        if not self.ready or len(payload) > FRAME_LIMIT:
+            raise ConnectionAbortedError
+        writer = self.process.stdin
+        if writer.transport.get_write_buffer_size() > MAX_QUEUE:
+            self.fail()
+            raise ConnectionAbortedError
+        writer.write(HEADER.pack(op, number, len(payload)) + payload)
+
+    async def start_serving(self):
+        self.ready = True
+        self.bound_at = self.ack = time.monotonic()
+        self.reader = asyncio.create_task(self._pump())
+        self.watchdog()
+
+    def watchdog(self):
+        if not self.ready:
+            return
+        try:
+            now = time.monotonic()
+            if (not self.is_serving() or self.lease and now >= self.lease
+                    or not self.lease and now - self.bound_at > 90):
+                return self.fail()
+            if self.engine.admit_gate():
+                self.active_once = True
+                self.counter += 1
+                self.send(b"H", self.counter)
+            elif self.active_once or now - self.bound_at > 1:
+                return self.fail()
+        except Exception:
+            return self.fail()
+        self.timer = asyncio.get_running_loop().call_later(.20, self.watchdog)
+
+    def is_serving(self):
+        return (self.ready and self.process.returncode is None and not self.reader.done()
+                and time.monotonic() - self.ack < ACK_WINDOW)
+
+    def valid(self, peer):
+        return self.is_serving() and time.monotonic() < self.lease and super().valid(peer)
+
+    def fail(self):
+        self.engine._lost_proxy(self.session, "switch", "adapter")
+
+    def sendto(self, response, peer):
+        self.send(b"Q", peer[1], response)
+
+    async def _pump(self):
+        try:
+            previous_ack = 0
+            while self.ready:
+                op, number, body = await read_frame(self.process.stdout)
+                now = time.monotonic()
+                if now - self.ack >= ACK_WINDOW or (self.lease and now >= self.lease):
+                    raise TimeoutError("expired switch or DHCP lease")
+                if op == b"K" and previous_ack < number <= self.counter and len(body) == 16:
+                    previous_ack = number
+                    self.ack = now
+                    self.counters = struct.unpack("!4I", body)
+                elif op == b"L" and not number and not body:
+                    first = not self.lease
+                    self.lease = now + 60
+                    if first:
+                        self.engine._emit("state", "已确认本次独立 DHCP 租约。")
+                        self.engine._snapshot()
+                elif op == b"Q" and 0 < number <= 65535 and 12 <= len(body) <= 1232:
+                    self.udp = self
+                    self.submit((self.session.config.guest, number), body)
+                elif op == b"O" and len(body) == 4 and number and number not in self.streams:
+                    src, dst = struct.unpack("!HH", body)
+                    if not src or dst not in PORTS.values():
+                        raise ValueError
+                    item = _GuestWriter(self, number, src, dst)
+                    self.streams[number] = item
+                    self.accept(item.reader, item)
+                elif op in (b"D", b"F", b"X") and number and bool(body) == (op == b"D"):
+                    item = self.streams.get(number)
+                    if not item:
+                        continue
+                    if op == b"D":
+                        if not self.valid(item.get_extra_info("peername")):
+                            raise ValueError
+                        item.reader.feed_data(body)
+                    elif op == b"F":
+                        item.reader.feed_eof()
+                    else:
+                        item.reader.set_exception(ConnectionResetError())
+                        item.close()
+                else:
+                    raise ValueError
+        except Exception:
+            if self.ready:
+                self.fail()
+
+    def close(self):
+        self.ready = False
+        if self.timer:
+            self.timer.cancel()
+        self.leases.clear()
+        if self.reader and self.reader is not asyncio.current_task():
+            self.reader.cancel()
+        for item in tuple(self.streams.values()):
+            item.abort()
+        proc, self.process = self.process, None
+        if proc:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    proc.kill()
+            proc.stdin.close()
+            asyncio.create_task(proc.wait())
+
+
+class SwitchEngine(web.WebEngine):
+    ingress_type = PipeIngress
+
+    def __init__(self, binding, binary, on_event=None):
+        self.binding = binding
+        self.binary = binary
+        super().__init__(on_event)
+
+    def _check_listener(self, session):
+        cfg = session.config
+        if (cfg.listen != self.binding.service or cfg.guest != self.binding.guest or
+                not cfg.regional or cfg.allowed_rule_ids or cfg.custom_domains or cfg.custom_deadlines):
+            raise core.Denied("免安装入口要求匹配专用地址、严格地区检查及空例外表。")
+
+    async def _bind(self, session):
+        session.dns_idle = {}
+        return await super()._bind(session)
+
+    def _snapshot(self):
+        super()._snapshot()
+        group = self._session.server if self._view["running"] else None
+        self._view = dict(self._view, mode="agentless", dhcp=bool(group and group.lease > time.monotonic()),
+                          adapterPid=group.process.pid if group else None)
+
+    def counters(self):
+        state = self._session
+        group = state.server if state and not state.closed else None
+        return group.counters if group else (0, 0, 0, 0)

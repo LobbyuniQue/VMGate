@@ -32,7 +32,9 @@ def question(data):
     if not 17 <= len(data) <= 1232:
         raise ValueError
     ident, flags, qd, an, ns, ar = HEADER.unpack_from(data)
-    if flags & ~0x0110 or (qd, an, ns) != (1, 0, 0) or ar > 1:
+    # RFC 6840 §5.7: AD on a query signals client support, not proof.
+    # Only RD is echoed below. Never assert AD on a synthetic answer.
+    if flags & ~0x0130 or (qd, an, ns) != (1, 0, 0) or ar > 1:
         raise ValueError
     i = 12
     labels = []
