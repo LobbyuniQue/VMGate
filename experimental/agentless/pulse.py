@@ -10,6 +10,7 @@ import link_guard
 GREETING_WAIT = 1.5
 MIN_WAIT = 1.0
 FIRST_MARGIN = .20
+MIN_FIRST_MARGIN = .04
 SECOND_MARGIN = 2.0
 
 
@@ -19,7 +20,11 @@ def _delay(probe, now):
     if not (second and second.scheme == "socks5" and probe.pulse_due and old
             and "firstHop" in old and "secondHop" in old):
         return 0
-    return min(GREETING_WAIT, old["firstHop"] + link_guard.HOP_SILENCE - now - FIRST_MARGIN,
+    return _wait_limit(old, now, FIRST_MARGIN)
+
+
+def _wait_limit(old, now, first_margin):
+    return min(GREETING_WAIT, old["firstHop"] + link_guard.HOP_SILENCE - now - first_margin,
                old["secondHop"] + link_guard.HOP_SILENCE - now - SECOND_MARGIN)
 
 
@@ -47,10 +52,20 @@ async def verify(probe):
         # Never try another route or renew a timer. Only prepare a second
         # transport if the first hop replied but the SOCKS greeting is late.
         await asyncio.wait(attempts, timeout=delay)
+        # Fast local CONNECT replies leave room for a normal SOCKS greeting.
+        # Use this probe's measured cost only to postpone a speculative dial,
+        # never to move the original deadlines or to send CONNECT earlier.
+        first_cost = probe.pulse_hops["firstHop"] - now
+        if first_cost > 0 and not first.done() and not greeted.is_set() and not probe.closed:
+            margin = max(MIN_FIRST_MARGIN, 4 * first_cost)
+            until = min(probe.pulse_due, now + _wait_limit(previous, now, margin))
+            left = until - time.monotonic()
+            if left > 0:
+                await asyncio.wait(attempts, timeout=left)
         stamp = time.monotonic()
         if (not first.done() and not greeted.is_set() and not probe.closed
-                and probe.pulse_hops["firstHop"] > previous["firstHop"]
-                and stamp < previous["firstHop"] + link_guard.HOP_SILENCE
+                and first_cost > 0
+                and stamp + first_cost < previous["firstHop"] + link_guard.HOP_SILENCE
                 and stamp < previous["secondHop"] + link_guard.HOP_SILENCE
                 and stamp < probe.pulse_due):
             reserve = core.Session(probe.config)

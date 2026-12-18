@@ -194,6 +194,40 @@ class PulseTests(unittest.IsolatedAsyncioTestCase):
         self.tunnel.assert_not_called()
         self.assertTrue(self.live.closed)
 
+    async def test_fast_first_hop_does_not_force_an_extra_greeting(self):
+        # One fast CONNECT. A normal greeting arrives after the conservative
+        # wake-up, but comfortably inside the original first-hop window.
+        stamp = time.monotonic()
+        self.previous.update(firstHop=stamp - core.link_guard.HOP_SILENCE + 1.36,
+                             secondHop=stamp - 1.02)
+        self.live.pulse_hops = self.previous.copy()
+        self.due = stamp + 1.75
+        loop = asyncio.get_running_loop()
+        original = self.tunnel.side_effect
+
+        async def prepare(leg, *args, on_greeting=None):
+            if on_greeting is not None:
+                loop.call_later(1.24, on_greeting)
+                loop.call_later(1.33, self.release.set)
+            return await original(leg, *args, on_greeting=on_greeting)
+
+        self.tunnel.side_effect = prepare
+        await self.beat()
+        self.assertEqual(self.tunnel.await_count, 1)
+        self.assertEqual(len(self.endpoints), 1)
+        self.endpoints[0].request.assert_awaited_once()
+        self.check_cleanup()
+
+    def test_extra_wait_cannot_spend_the_second_hop_or_greeting_budget(self):
+        now = 100.
+        old = dict(firstHop=now-3.14, secondHop=now-1.02)
+        self.assertAlmostEqual(pulse._wait_limit(old, now, .04), 1.32)
+        old["secondHop"] = now-1.40
+        self.assertAlmostEqual(pulse._wait_limit(old, now, .04), 1.10)
+        old.update(firstHop=now-2, secondHop=now-.15)
+        self.assertEqual(pulse._wait_limit(old, now, .04), pulse.GREETING_WAIT)
+        self.assertEqual(pulse._wait_limit(old, now, .4), pulse.GREETING_WAIT)
+
     def test_reserve_never_borrows_a_new_hop_deadline(self):
         self.live.pulse_due = self.due
         now = self.due - 1
