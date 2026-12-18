@@ -412,6 +412,55 @@ class RecoveryStatus(unittest.TestCase):
         self.addCleanup(gate.close)
         return gate
 
+    def exercise_pacing(self, scheme, duration):
+        gate = self.make_gate()
+        gate.config = {"secondHop": {"scheme": scheme}}
+        self.engine.cable_pending = False
+        start = time.monotonic()
+        now = start
+        calls = []
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertGreaterEqual(seconds, 0)
+            now += seconds
+            return gate.stopped.is_set()
+
+        def beat(_token, due):
+            nonlocal now
+            calls.append((now - start, due - start))
+            if len(calls) == 1:
+                now += duration
+            else:
+                gate.stop()
+
+        self.engine.heartbeat.side_effect = beat
+        with (patch.object(gateway, "time") as clock, patch.object(gate.stopped, "wait", sleep)):
+            clock.monotonic.side_effect = lambda: now
+            gate._pulses(start)
+        return calls, gate
+
+    def test_slow_check_prepares_next_socks_stream_before_first_hop_expires(self):
+        # The actual slow check took 4.466 s. Only 34 ms remained to start
+        # the next first-hop CONNECT before hitting the original 4.5 s limit.
+        for duration in (4.466, 4.12, 2.9):
+            with self.subTest(duration=duration):
+                calls, gate = self.exercise_pacing("socks5", duration)
+                self.assertEqual(len(calls), 2)
+                elapsed = calls[1][0] - calls[0][0]
+                self.assertLess(elapsed, gateway.link_guard.HOP_SILENCE)
+                self.assertAlmostEqual(elapsed, max(duration, min(duration + .25, 4.25)))
+                self.assertAlmostEqual(calls[1][1] - calls[0][0], duration + gateway.link_guard.HEARTBEAT)
+                self.assertEqual(gate.probes, 1)
+
+    def test_pacing_preserves_non_socks_due_and_refuses_late_success(self):
+        calls, _ = self.exercise_pacing("http", 1.9)
+        self.assertAlmostEqual(calls[1][0], calls[1][1])
+        calls, gate = self.exercise_pacing("socks5", 4.51)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(gate.reason, "exit.expired")
+        self.assertEqual(gate.probes, 0)
+
     def test_terminal_heartbeat_reports_public_reason_without_reopening(self):
         for stage, code, wording in (("secondHop", "timeout", "超时"), ("exit", "changed", "IP"),
                                     ("firstHop", "auth", "认证"), ("exit", "tls", "TLS")):

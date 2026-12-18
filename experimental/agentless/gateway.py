@@ -207,12 +207,19 @@ class Gateway:
 
     def _pulses(self, stamp):
         socks = (self.config.get("secondHop") or {}).get("scheme") == "socks5"
-        lead = link_guard.HEARTBEAT - .25 if socks else 0
+        previous_start = stamp
         while not self.stopped.is_set():
             first = self.engine.cable_pending and not self.probes
             due = stamp + (1 if first else link_guard.HEARTBEAT)
-            if self.stopped.wait(0 if first else max(0, due-lead-time.monotonic())):
+            start = stamp if first else due
+            if socks and not first:
+                # The first hop can reply immediately. After a slow exit check,
+                # spend the usual pause on preparation before its clock expires.
+                # SOCKS CONNECT still waits for due. No hop deadline is renewed here.
+                start = min(stamp + .25, previous_start + link_guard.HOP_SILENCE - .25)
+            if self.stopped.wait(max(0, start-time.monotonic())):
                 return
+            previous_start = time.monotonic()
             try:
                 self.engine.heartbeat(self.engine.link_failure, due=due)
             except core.Denied as exc:
