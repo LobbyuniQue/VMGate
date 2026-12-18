@@ -34,7 +34,7 @@ def _socks_credentials(user, password):
     return b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password
 
 
-async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_at=None):
+async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_at=None, on_greeting=None):
     """Open one IP-pinned web connection over the existing stream. Never opens a socket."""
     target = _public_address(address)
     if type(port) is not int or port not in (80, 443):
@@ -55,6 +55,8 @@ async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_a
     await writer.drain()
     if await reader.readexactly(2) != bytes((5, method)):
         raise FixedRelayAuthError("固定 SOCKS5 第二跳拒绝所配置的认证方式。")
+    if on_greeting is not None:
+        on_greeting()
     if credentials:
         writer.write(credentials)
         await writer.drain()

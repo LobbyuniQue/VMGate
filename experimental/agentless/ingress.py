@@ -7,6 +7,7 @@ import time
 
 import core
 from experimental import web_gateway as web
+from . import pulse
 from .flows import SwitchTraffic
 
 HEADER = struct.Struct("!cII")
@@ -326,6 +327,9 @@ class SwitchEngine(web.WebEngine):
         session.dns_idle = {}
         session.traffic = SwitchTraffic()
         return await super()._verify(session)
+
+    def _heartbeat_exit(self, session):
+        return pulse.verify(session)
 
     def disconnect(self, session, number):
         async def cancel():

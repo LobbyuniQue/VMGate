@@ -21,7 +21,7 @@ SOURCES = (
     "deploy/identity.py", "data/cn-services.txt", "data/cn-services-LICENSE.txt",
     "experimental/__init__.py", "experimental/web_gateway.py",
     *(BASE + "/" + n for n in ("__init__.py", "__main__.py", "binding.py", "gateway.py",
-                               "changes.py", "flows.py", "ingress.py", "offline.py", "cable.py", "vmware_menu.py")),
+                               "changes.py", "flows.py", "ingress.py", "offline.py", "pulse.py", "cable.py", "vmware_menu.py")),
 )
 
 

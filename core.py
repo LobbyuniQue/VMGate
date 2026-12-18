@@ -475,7 +475,7 @@ async def _hop_window(session, stage):
     session.pulse_hops[stage] = finished
 
 
-async def _tunnel(session, addr, port):
+async def _tunnel(session, addr, port, *, on_greeting=None):
     _check_chain(session)
     cfg = session.config
     second = cfg.second
@@ -499,6 +499,8 @@ async def _tunnel(session, addr, port):
                 if second.scheme == "socks5":
                     try:
                         options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
+                        if on_greeting is not None:
+                            options["on_greeting"] = on_greeting
                         await strict_upstream.socks5_connect(reader, writer, addr, port, second.auth, **options)
                     except strict_upstream.FixedRelayAuthError as exc:
                         raise ProxyAuthDenied(str(exc)) from None
@@ -556,8 +558,11 @@ class InnerTLS:
                 await self._flush()
                 return result
 
-    async def request(self, data):
+    async def handshake(self):
         await self._do(self.tls.do_handshake)
+
+    async def request(self, data):
+        await self.handshake()
         await self._do(lambda: self.tls.write(data))
 
     async def until(self, marker, limit):
@@ -798,17 +803,20 @@ def _trace_country(body, countries, session=None):
     return loc
 
 
+async def _exit_response(session, tls):
+    await tls.request((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {TRACE_NAME}\r\n"
+                       "Accept: text/plain\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").encode("ascii"))
+    status, headers = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
+    if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
+        raise Denied("境外出口核验端点不可用")
+    return _trace_country(await tls.body(headers, b"text/plain", 8192), session.countries, session)
+
+
 async def _verify_exit(session):
     addr = _public_ip(RESOLVER_IP, session.countries)
     reader, writer = await _tunnel(session, addr, 443)
     try:
-        tls = InnerTLS(reader, writer, TRACE_NAME)
-        await tls.request((f"GET /cdn-cgi/trace HTTP/1.1\r\nHost: {TRACE_NAME}\r\n"
-                           "Accept: text/plain\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").encode("ascii"))
-        status, headers = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
-        if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
-            raise Denied("境外出口核验端点不可用")
-        return _trace_country(await tls.body(headers, b"text/plain", 8192), session.countries, session)
+        return await _exit_response(session, InnerTLS(reader, writer, TRACE_NAME))
     finally:
         session.drop(writer)
 
@@ -1312,6 +1320,9 @@ class Engine:
     def probe(self, config):
         return self._call(self._probe_only(config))
 
+    def _heartbeat_exit(self, session):
+        return _verify_exit(session)
+
     async def _heartbeat(self, token, due=None):
         live = self._session
         if not live or live.closed or live.guard_token is not token or token is None:
@@ -1333,7 +1344,7 @@ class Engine:
             if timeout <= 0:
                 raise TimeoutError
             if live.config.regional:
-                country = await asyncio.wait_for(_verify_exit(session), timeout)
+                country = await asyncio.wait_for(self._heartbeat_exit(session), timeout)
                 if not (live.exit_marker and session.exit_marker and country and live.exit_country):
                     raise HeartbeatError("unverified", stage)
                 if live.exit_marker != session.exit_marker or country != live.exit_country:

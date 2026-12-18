@@ -1,0 +1,85 @@
+"""One exit check. A slow SOCKS greeting may cost one extra control connection."""
+import asyncio
+import time
+
+import core
+import link_guard
+
+
+# Leave time to complete both authenticated hops under the original deadlines.
+GREETING_WAIT = 1.5
+MIN_WAIT = 1.0
+FIRST_MARGIN = .20
+SECOND_MARGIN = 2.0
+
+
+def _delay(probe, now):
+    old = probe.pulse_hops
+    second = probe.config.second
+    if not (second and second.scheme == "socks5" and probe.pulse_due and old
+            and "firstHop" in old and "secondHop" in old):
+        return 0
+    return min(GREETING_WAIT, old["firstHop"] + link_guard.HOP_SILENCE - now - FIRST_MARGIN,
+               old["secondHop"] + link_guard.HOP_SILENCE - now - SECOND_MARGIN)
+
+
+async def _open(leg, address, greeted):
+    reader, writer = await core._tunnel(leg, address, 443, on_greeting=greeted)
+    tls = core.InnerTLS(reader, writer, core.TRACE_NAME)
+    await tls.handshake()
+    return tls
+
+
+async def verify(probe):
+    """Only for SwitchEngine heartbeats. No guest requests ever race."""
+    now = time.monotonic()
+    delay = _delay(probe, now)
+    if delay < MIN_WAIT:
+        return await core._verify_exit(probe)
+
+    address = core._public_ip(core.RESOLVER_IP, probe.countries)
+    previous = probe.pulse_hops.copy()
+    greeted = asyncio.Event()
+    first = asyncio.create_task(_open(probe, address, greeted.set))
+    attempts = {first: probe}
+    reserve = None
+    try:
+        # Never try another route or renew a timer. Only prepare a second
+        # transport if the first hop replied but the SOCKS greeting is late.
+        await asyncio.wait(attempts, timeout=delay)
+        stamp = time.monotonic()
+        if (not first.done() and not greeted.is_set() and not probe.closed
+                and probe.pulse_hops["firstHop"] > previous["firstHop"]
+                and stamp < previous["firstHop"] + link_guard.HOP_SILENCE
+                and stamp < previous["secondHop"] + link_guard.HOP_SILENCE
+                and stamp < probe.pulse_due):
+            reserve = core.Session(probe.config)
+            reserve.countries = probe.countries
+            reserve.pulse_due = probe.pulse_due
+            reserve.pulse_hops = previous
+            attempts[asyncio.create_task(_open(reserve, address, None))] = reserve
+        done, pending = await asyncio.wait(attempts, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*attempts, return_exceptions=True)
+        for task in attempts:
+            if task in done or not task.cancelled():
+                task.result()  # Any observed error revokes the probe, including auth/TLS.
+        winner = next(task for task in attempts if task in done)
+        for task, leg in attempts.items():
+            if task is not winner:
+                for writer in tuple(leg.writers):
+                    leg.drop(writer)
+        if probe.closed:
+            raise core.Denied("网关已关闭")
+        # No exit request was sent until now. Never choose between two IPs.
+        country = await core._exit_response(probe, winner.result())
+        probe.pulse_hops = attempts[winner].pulse_hops
+        return country
+    finally:
+        for task in attempts:
+            if not task.done():
+                task.cancel()
+        if reserve:
+            reserve.cancel()
+        await asyncio.gather(*attempts, return_exceptions=True)

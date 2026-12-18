@@ -1,0 +1,207 @@
+"""A reserved heartbeat connection never grants a second exit vote or more time."""
+import asyncio
+import ssl
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import core
+from experimental.agentless import ingress, pulse
+from test_strict_core import strict_session, output_stream
+
+
+class PulseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.live = strict_session()
+        self.live.exit_country = "US"
+        core._trace_country(b"ip=8.8.8.8\nloc=US\n", self.live.countries, self.live)
+        self.live.guard_token = object()
+        self.engine = ingress.SwitchEngine.__new__(ingress.SwitchEngine)
+        self.engine._session = self.live
+        self.engine._probes = set()
+        self.engine._snapshot = Mock()
+        self.due = time.monotonic() + 1
+        self.previous = dict(firstHop=self.due-3.85, secondHop=self.due-1.85)
+        self.live.pulse_hops = self.previous.copy()
+        self.legs = []
+        self.endpoints = []
+        self.pair = asyncio.Event()
+        self.release = asyncio.Event()
+        self.greeting = False
+        self.primary_error = None
+        self.response = b"ip=8.8.8.8\nloc=US\n"
+        self.tunnel = self.enterContext(patch.object(core, "_tunnel", side_effect=self.open))
+        self.enterContext(patch.object(core, "InnerTLS", side_effect=self.tls))
+        self.addCleanup(self.live.cancel)
+
+    def accelerated(self):
+        self.enterContext(patch.object(pulse, "GREETING_WAIT", .01))
+        self.enterContext(patch.object(pulse, "MIN_WAIT", .005))
+
+    async def open(self, leg, ip, port, *, on_greeting=None):
+        self.assertIs(leg.config, self.live.config)
+        self.assertIs(leg.countries, self.live.countries)
+        self.assertEqual((ip, port), (core.RESOLVER_IP, 443))
+        self.assertEqual(leg.pulse_due, self.due)
+        self.assertEqual(leg.pulse_hops, self.previous)
+        self.legs.append(leg)
+        writer = leg.keep(output_stream())
+        index = len(self.legs)
+        async with core._hop_window(leg, "firstHop"):
+            pass
+        async with core._hop_window(leg, "secondHop"):
+            if index == 1:
+                if self.greeting:
+                    on_greeting()
+                await self.release.wait()
+                if self.primary_error:
+                    raise self.primary_error
+            else:
+                self.pair.set()
+        return index, writer
+
+    def tls(self, index, writer, name):
+        self.assertEqual(name, core.TRACE_NAME)
+        tls = Mock(index=index, writer=writer)
+        self.endpoints.append(tls)
+        tls.handshake = AsyncMock()
+        tls.request = AsyncMock()
+        tls.until = AsyncMock(return_value=b"HTTP/1.1 200 OK\r\n\r\n")
+        tls.body = AsyncMock(return_value=self.response)
+        return tls
+
+    async def beat(self):
+        await self.engine._heartbeat(self.live.guard_token, self.due)
+
+    def check_cleanup(self):
+        self.assertFalse(self.engine._probes)
+        for leg in self.legs:
+            self.assertFalse(leg.writers or leg.tasks)
+        self.assertFalse([t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+
+    async def test_reserve_completes_under_the_same_clock_with_one_request(self):
+        self.accelerated()
+        await asyncio.wait_for(self.beat(), .5)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.endpoints), 1)
+        self.assertEqual(self.endpoints[0].index, 2)
+        self.endpoints[0].request.assert_awaited_once()
+        self.assertEqual(self.live.pulse_hops, self.legs[1].pulse_hops)
+        self.assertFalse(self.live.closed)
+        self.check_cleanup()
+
+    async def test_method_reply_prevents_extra_connection_even_when_auth_waits(self):
+        self.accelerated()
+        self.greeting = True
+        t = asyncio.create_task(self.beat())
+        await asyncio.sleep(.06)
+        self.release.set()
+        await t
+        self.assertEqual(len(self.legs), 1)
+        self.endpoints[0].request.assert_awaited_once()
+        self.check_cleanup()
+
+    async def test_does_not_repeat_method_or_auth_refusal(self):
+        self.accelerated()
+        self.primary_error = core.ProxyAuthDenied("denied")
+        self.release.set()
+        with self.assertRaises(core.HeartbeatError) as err:
+            await self.beat()
+        self.assertEqual(err.exception.code, "auth")
+        self.assertTrue(self.live.closed)
+        self.assertEqual(len(self.legs), 1)
+        self.assertFalse(self.endpoints)
+        self.check_cleanup()
+
+    async def test_changed_exit_from_the_reserve_revokes_both_transports(self):
+        self.accelerated()
+        self.response = b"ip=8.8.4.4\nloc=SG\n"
+        with self.assertRaises(core.HeartbeatError) as err:
+            await self.beat()
+        self.assertEqual(err.exception.code, "changed")
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.assertTrue(self.live.closed)
+        self.check_cleanup()
+
+    async def test_concurrent_certificate_failure_cannot_be_outvoted(self):
+        self.accelerated()
+        old = self.tls
+        async def handshake(idx):
+            if idx == 2:
+                self.release.set()
+                await asyncio.Event().wait()
+            raise ssl.SSLCertVerificationError()
+        def wrap(idx, writer, host):
+            o = old(idx, writer, host)
+            async def waiting():
+                await handshake(idx)
+            o.handshake.side_effect = waiting
+            return o
+        with patch.object(core, "InnerTLS", side_effect=wrap):
+            with self.assertRaises(core.HeartbeatError) as err:
+                await asyncio.wait_for(self.beat(), .75)
+        self.assertEqual(err.exception.code, "tls")
+        self.assertTrue(self.live.closed)
+        self.assertEqual(len(self.legs), 2)
+        self.assertFalse(any(t.request.called for t in self.endpoints))
+        self.check_cleanup()
+
+    async def test_cancellation_of_both_pending_handshakes(self):
+        self.accelerated()
+        original = self.open
+        async def hold(*a, **k):
+            await original(*a, **k)
+            await asyncio.Event().wait()
+        self.tunnel.side_effect = hold
+        t = asyncio.create_task(self.beat())
+        await asyncio.wait_for(self.pair.wait(), .75)
+        t.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await t
+        self.assertEqual(len(self.legs), 2)
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.check_cleanup()
+
+    async def test_silence_cannot_extend_the_previous_confirmation(self):
+        self.accelerated()
+        self.enterContext(patch.object(pulse, "SECOND_MARGIN", .01))
+        self.previous["secondHop"] = time.monotonic() - core.link_guard.HOP_SILENCE + .12
+        self.live.pulse_hops = self.previous.copy()
+        async def no_response(leg, ip, port, **kwargs):
+            self.legs.append(leg)
+            async with core._hop_window(leg, "firstHop"):
+                pass
+            async with core._hop_window(leg, "secondHop"):
+                await asyncio.Event().wait()
+        self.tunnel.side_effect = no_response
+        with self.assertRaises(core.HeartbeatError) as err:
+            await asyncio.wait_for(self.beat(), .65)
+        self.assertEqual(err.exception.code, "timeout")
+        self.assertEqual(len(self.legs), 2)
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.assertTrue(self.live.closed)
+        self.check_cleanup()
+
+    async def test_first_pulse_or_late_start_uses_original_path(self):
+        self.live.pulse_hops.clear()
+        with patch.object(core, "_verify_exit", side_effect=core.Denied("denied")) as standard:
+            with self.assertRaises(core.HeartbeatError):
+                await self.beat()
+            standard.assert_awaited_once()
+        self.tunnel.assert_not_called()
+        self.assertTrue(self.live.closed)
+
+    def test_reserve_never_borrows_a_new_hop_deadline(self):
+        self.live.pulse_due = self.due
+        now = self.due - 1
+        self.assertGreaterEqual(pulse._delay(self.live, now), pulse.MIN_WAIT)
+        for hop in ("firstHop", "secondHop"):
+            self.live.pulse_hops = dict(self.previous, **{hop: now-core.link_guard.HOP_SILENCE+.1})
+            self.assertLess(pulse._delay(self.live, now), pulse.MIN_WAIT)
+
+
+if __name__ == "__main__":
+    unittest.main()
