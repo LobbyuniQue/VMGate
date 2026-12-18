@@ -32,6 +32,7 @@ HEADER_LIMIT = 24 * 1024
 DNS_LIMIT = 64 * 1024
 DNS_IDLE_SECONDS = 10
 DNS_REUSE_TIMEOUT = 1.4
+DNS_PAIR_WAIT = .35
 SETUP_TIMEOUT = 18
 IDLE_TIMEOUT = 120
 MAX_CLIENTS = 64
@@ -356,6 +357,7 @@ class Session:
         self.pending_dns: dict[str, _PendingDNS] = {}
         self.dns_idle = None
         self.dns_reopen = None
+        self.dns_borrowers: set[asyncio.Task] = set()
         self.dns_reused = 0
         self.pulse_due = None
         self.pulse_hops = None
@@ -670,6 +672,9 @@ async def _dns(session, host, qtype):
            f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
     tls = _dns_take(session)
     writer = None
+    borrower = asyncio.current_task() if tls is not None and session.dns_reopen else None
+    if borrower is not None:
+        session.dns_borrowers.add(borrower)
     try:
         if tls is not None:
             writer = tls.writer
@@ -730,11 +735,19 @@ async def _dns(session, host, qtype):
             writer = None
         return addresses
     finally:
+        if borrower is not None:
+            session.dns_borrowers.discard(borrower)
         if writer is not None:
             session.drop(writer)
 
 
 async def _query_both(session, target):
+    # A short burst may catch both warm streams in use. Wait only for current
+    # borrowers, within the caller's original deadline. Never share their answers.
+    if session.dns_borrowers and len(session.dns_idle or ()) < 2:
+        await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT)
+        if session.closed:
+            raise Denied("网关已锁定")
     # Both families must succeed. If either fails, close the other tunnel too.
     tasks = [asyncio.create_task(_dns(session, target, typ)) for typ in ("A", "AAAA")]
     try:
@@ -778,6 +791,10 @@ async def _resolve(session, name):
                 if not session.closed:
                     query.task.cancel()
                 await asyncio.gather(query.task, return_exceptions=True)
+            elif not query.task.cancelled():
+                # A cancelled waiter can miss a simultaneous upstream failure
+                # before shield forwards it. Observe it without hiding cancellation.
+                query.task.exception()
     if session.closed:
         raise Denied("网关已锁定")
     return [_public_ip(addr, session.countries) for addr in addresses]

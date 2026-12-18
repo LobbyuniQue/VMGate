@@ -1,6 +1,7 @@
 """In-memory checks for session-local lookups and per-connection enforcement."""
 import asyncio
 import dataclasses
+import gc
 import unittest
 from unittest import mock
 
@@ -12,6 +13,25 @@ class SharedDnsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.session = strict_session()
         self.addCleanup(self.session.cancel)
+
+    async def test_last_waiter_observes_failure_already_completed_at_cancellation(self):
+        # The parallel exit probe may cancel its DNS waiter on the same loop
+        # turn that the shared query reports an upstream connection reset.
+        loop = asyncio.get_running_loop()
+        reports = []
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda _, ctx: reports.append(ctx.get("message")))
+        async def fail(session, name):
+            waiter.cancel()
+            raise ConnectionResetError("test reset")
+        with mock.patch.object(core, "_query_both", new=fail):
+            waiter = asyncio.create_task(core._resolve(self.session, "example.com"))
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+        await asyncio.sleep(0)
+        gc.collect()
+        self.assertFalse(self.session.pending_dns)
+        self.assertEqual(reports, [])
 
     async def test_ten_waiters_recheck_all_addresses_without_caching(self):
         seen = []

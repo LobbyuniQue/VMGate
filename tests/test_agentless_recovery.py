@@ -68,6 +68,71 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         tls.until = AsyncMock(return_value=b"HTTP/1.1 200 OK\r\n\r\n")
         return tls
 
+    async def occupy_pair(self):
+        await core._resolve(self.s, "warm.example.com")
+        self.assertEqual(len(self.s.dns_idle), 2)
+        release, occupied = asyncio.Event(), asyncio.Event()
+        arrived = []
+        for tls, _ in self.s.dns_idle.values():
+            async def hold(data, send=tls.request):
+                if b"name=busy.example.com&" in data:
+                    arrived.append(1)
+                    if len(arrived) == 2:
+                        occupied.set()
+                    await release.wait()
+                await send(data)
+            tls.request = hold
+        busy = asyncio.create_task(core._resolve(self.s, "busy.example.com"))
+        await asyncio.wait_for(occupied.wait(), 1)
+        self.addCleanup(release.set)
+        return busy, release
+
+    async def test_short_burst_uses_returned_connections_not_previous_answers(self):
+        busy, release = await self.occupy_pair()
+        guest = asyncio.create_task(self.group.answer(question("example.org"), self.peer))
+        await asyncio.sleep(.035)
+        release.set()
+        self.assertEqual(await busy, ["8.8.8.8"])
+        self.assertEqual((await guest)[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
+        self.assertEqual(self.s.dns_reused, 4)
+        self.assertFalse(self.s.pending_dns)
+
+    async def test_burst_wait_is_bounded_and_does_not_cancel_current_users(self):
+        busy, release = await self.occupy_pair()
+        with patch.object(core, "DNS_PAIR_WAIT", .025):
+            result = await asyncio.wait_for(self.group.answer(question("example.org"), self.peer), .6)
+        self.assertEqual(result[7], 1)
+        self.assertFalse(busy.done())
+        release.set()
+        self.assertEqual(await busy, ["8.8.8.8"])
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertFalse(self.s.pending_dns)
+
+    async def test_stop_while_a_guest_waits_for_busy_pair_never_redials(self):
+        busy, _ = await self.occupy_pair()
+        guest = asyncio.create_task(self.group.answer(question("example.org"), self.peer))
+        await asyncio.sleep(.025)
+        self.s.cancel()
+        results = await asyncio.gather(busy, guest, return_exceptions=True)
+        self.assertTrue(all(isinstance(r, asyncio.CancelledError) for r in results))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertFalse(self.s.pending_dns or self.s.writers or self.group.leases)
+
+    async def test_returned_pair_checks_region_again_for_the_next_guest(self):
+        busy, release = await self.occupy_pair()
+        def refuse_second(tls):
+            self.result = "1.2.3.4" if self.used[-1][1]["name"] == "example.org" else "8.8.8.8"
+        self.failure = refuse_second
+        guest = asyncio.create_task(self.group.answer(question("example.org"), self.peer))
+        await asyncio.sleep(.025)
+        release.set()
+        await busy
+        self.assertEqual((await guest)[3] & 15, 5)
+        self.assertNotIn("example.org", self.group.leases)
+        self.assertEqual(self.tunnel.await_count, 2)
+
     async def test_half_closed_idle_stream_reconnects_once_via_same_tunnel(self):
         await core._dns(self.s, "example.com", "A")
         old, = self.s.dns_idle
