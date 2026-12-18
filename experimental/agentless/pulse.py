@@ -35,6 +35,20 @@ async def _open(leg, address, greeted):
     return tls
 
 
+def _superseded_timeout(task, greeted, previous, peer):
+    """Only a missing method reply can be superseded by an already confirmed tunnel."""
+    if peer.closed or greeted.is_set() or task.cancelled():
+        return False
+    error = task.exception()
+    if not isinstance(error, TimeoutError) or getattr(error, "gateway_stage", None) != "secondHop":
+        return False
+    # _hop_window records an ack only after authentication and the complete
+    # CONNECT reply, never on a greeting. Both hops must meet their old clocks.
+    deadline = previous["secondHop"] + link_guard.HOP_SILENCE
+    return (previous["secondHop"] < peer.pulse_hops["secondHop"] < deadline
+            <= time.monotonic() < peer.pulse_due + link_guard.HEARTBEAT_TIMEOUT)
+
+
 async def verify(probe):
     """Only for SwitchEngine heartbeats. No guest requests ever race."""
     now = time.monotonic()
@@ -71,9 +85,19 @@ async def verify(probe):
             reserve = core.Session(probe.config)
             reserve.countries = probe.countries
             reserve.pulse_due = probe.pulse_due
-            reserve.pulse_hops = previous
-            attempts[asyncio.create_task(_open(reserve, address, None))] = reserve
+            reserve.pulse_hops = previous.copy()
+            reserve_greeted = asyncio.Event()
+            second = asyncio.create_task(_open(reserve, address, reserve_greeted.set))
+            attempts[second] = reserve
         done, pending = await asyncio.wait(attempts, return_when=asyncio.FIRST_COMPLETED)
+        if reserve is not None:
+            # The silent leg timed out while the confirmed leg was doing TLS.
+            # Keep only the timely leg, still under the original exit deadline.
+            for task, reply, peer in ((first, greeted, reserve), (second, reserve_greeted, probe)):
+                if task in done and _superseded_timeout(task, reply, previous, peer):
+                    del attempts[task]
+                    done, pending = await asyncio.wait(attempts)
+                    break
         for task in pending:
             task.cancel()
         await asyncio.gather(*attempts, return_exceptions=True)

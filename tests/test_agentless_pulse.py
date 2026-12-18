@@ -93,6 +93,130 @@ class PulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.live.closed)
         self.check_cleanup()
 
+    async def near_deadline(self, *, greeted=False, tls_error=False, timeout=False, silent_reserve=False):
+        """One SOCKS CONNECT is timely. Its TLS handshake outlives the silent sibling."""
+        self.accelerated()
+        self.enterContext(patch.object(pulse, "SECOND_MARGIN", .01))
+        self.previous["secondHop"] = time.monotonic() - core.link_guard.HOP_SILENCE + .18
+        self.live.pulse_hops = self.previous.copy()
+        timed_out = asyncio.Event()
+        if timeout:
+            self.due = time.monotonic() + .10
+            self.enterContext(patch.object(core.link_guard, "HEARTBEAT_TIMEOUT", .26))
+        original = self.open
+
+        async def open_leg(leg, *args, on_greeting=None):
+            try:
+                if not self.legs:
+                    self.method_reply = on_greeting
+                elif silent_reserve:
+                    self.legs.append(leg)
+                    async with core._hop_window(leg, "firstHop"):
+                        pass
+                    async with core._hop_window(leg, "secondHop"):
+                        self.method_reply()
+                        self.release.set()
+                        await asyncio.Event().wait()
+                elif greeted:
+                    self.method_reply()
+                return await original(leg, *args, on_greeting=on_greeting)
+            except TimeoutError as exc:
+                exc.gateway_stage = "secondHop"  # Same classification as core._tunnel.
+                timed_out.set()
+                raise
+        self.tunnel.side_effect = open_leg
+
+        async def handshake():
+            await timed_out.wait()
+            await asyncio.sleep(.025)
+            if tls_error:
+                raise ssl.SSLCertVerificationError()
+            if timeout:
+                await asyncio.Event().wait()
+
+        def endpoint(*args):
+            tls = self.tls(*args)
+            tls.handshake.side_effect = handshake
+            return tls
+
+        with patch.object(core, "InnerTLS", side_effect=endpoint):
+            await asyncio.wait_for(self.beat(), .9)
+
+    async def test_authenticated_reserve_survives_silent_sibling_deadline(self):
+        await self.near_deadline()
+        self.assertEqual(len(self.legs), 2)
+        self.assertEqual(len(self.endpoints), 1)
+        self.endpoints[0].request.assert_awaited_once()
+        self.assertEqual(self.live.pulse_hops, self.legs[1].pulse_hops)
+        self.assertLess(self.live.pulse_hops["secondHop"], self.previous["secondHop"]+core.link_guard.HOP_SILENCE)
+        self.assertFalse(self.live.closed)
+        self.check_cleanup()
+
+    async def test_authenticated_primary_survives_silent_reserve_deadline(self):
+        await self.near_deadline(silent_reserve=True)
+        self.assertEqual(len(self.legs), 2)
+        self.assertEqual(len(self.endpoints), 1)
+        self.endpoints[0].request.assert_awaited_once()
+        self.assertEqual(self.live.pulse_hops, self.legs[0].pulse_hops)
+        self.assertFalse(self.live.closed)
+        self.check_cleanup()
+
+    async def test_reserve_must_still_finish_tls_before_the_original_exit_deadline(self):
+        with self.assertRaises(core.HeartbeatError) as err:
+            await self.near_deadline(timeout=True)
+        self.assertEqual(err.exception.code, "timeout")
+        self.assertEqual(err.exception.failed_stage, "exit")
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.assertFalse(any(t.request.called for t in self.endpoints))
+        self.assertTrue(self.live.closed)
+        self.check_cleanup()
+
+    async def test_silent_sibling_does_not_hide_certificate_error(self):
+        with self.assertRaises(core.HeartbeatError) as err:
+            await self.near_deadline(tls_error=True)
+        self.assertEqual(err.exception.code, "tls")
+        self.assertTrue(self.live.closed)
+        self.assertFalse(any(t.request.called for t in self.endpoints))
+        self.check_cleanup()
+
+    async def test_greeted_but_unconfirmed_proxy_is_not_silence(self):
+        with self.assertRaises(core.HeartbeatError) as err:
+            await self.near_deadline(greeted=True)
+        self.assertEqual(err.exception.code, "timeout")
+        self.assertEqual(err.exception.failed_stage, "secondHop")
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.assertTrue(self.live.closed)
+        self.assertFalse(any(t.request.called for t in self.endpoints))
+        self.check_cleanup()
+
+    async def check_early_rejection(self, error, kind):
+        self.accelerated()
+        original = self.tls
+
+        def wait_for_peer(*args):
+            tls = original(*args)
+            self.release.set()
+            tls.handshake.side_effect = asyncio.Event().wait
+            return tls
+
+        error.gateway_stage = "secondHop"
+        self.primary_error = error
+        with patch.object(core, "InnerTLS", side_effect=wait_for_peer):
+            with self.assertRaises(core.HeartbeatError) as err:
+                await asyncio.wait_for(self.beat(), .75)
+        self.assertEqual(err.exception.code, kind)
+        self.assertEqual(self.live.pulse_hops, self.previous)
+        self.assertTrue(self.live.closed)
+        self.assertEqual(len(self.endpoints), 1)
+        self.assertFalse(self.endpoints[0].request.called)
+        self.check_cleanup()
+
+    async def test_confirmed_peer_cannot_hide_early_network_timeout(self):
+        await self.check_early_rejection(TimeoutError(), "timeout")
+
+    async def test_confirmed_peer_cannot_hide_auth_error(self):
+        await self.check_early_rejection(core.ProxyAuthDenied("denied"), "auth")
+
     async def test_method_reply_prevents_extra_connection_even_when_auth_waits(self):
         self.accelerated()
         self.greeting = True
