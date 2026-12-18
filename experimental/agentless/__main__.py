@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 import core
 from deploy import identity
@@ -13,7 +14,7 @@ import geodb
 import link_guard
 import settings
 
-from . import VERSION, cable, offline
+from . import VERSION, cable, flows, offline
 from .binding import Binding, IsolationError, local_file
 from .gateway import Gateway, verify_adapter
 
@@ -54,6 +55,8 @@ def send(phase, detail, **data):
 
 
 def explain(cause):
+    if cause.startswith("vm.") and cause[3:] in identity.AdapterError.messages:
+        return identity.AdapterError.messages[cause[3:]]
     stage = cause.split(".", 1)[0]
     return {
         "vm": "虚拟机或网络清单变化，请检查唯一网卡与 VMnet。",
@@ -67,10 +70,28 @@ def explain(cause):
     }.get(stage, "链路或隔离检查失败，请检查后重新开启。")
 
 
-def watch_owner(gate):
-    # EOF, stop, or an unexpected control byte all revoke the session.
+def watch_owner(gate, watching):
+    # This pipe can only change visibility or revoke. It cannot grant access,
+    # edit configuration, resume a session or change the chosen VM.
+    fd = sys.stdin.fileno()
     try:
-        os.read(sys.stdin.fileno(), 1)
+        while not gate.stopped.is_set():
+            action = os.read(fd, 1)
+            if action == b"+":
+                watching.set()
+            elif action == b"-":
+                watching.clear()
+            elif action == b"x" and watching.is_set():
+                while len(action) < 37 and not action.endswith(b"\n"):
+                    byte = os.read(fd, 1)
+                    if not byte:
+                        return
+                    action += byte
+                gate.engine.disconnect(*flows.command(action))
+            else:
+                return
+    except (OSError, ValueError, core.Denied):
+        return
     finally:
         gate.stop()
 
@@ -124,16 +145,18 @@ def run(request, binary, digest):
 
     gate = Gateway(target, route(request, target), binary, digest)
     try:
-        threading.Thread(target=watch_owner, args=(gate,), daemon=True).start()
+        watching = threading.Event()
+        threading.Thread(target=watch_owner, args=(gate, watching), daemon=True).start()
         send("starting", "正在复核隔离和上游出口。验证通过前不转发。")
         try:
             gate.start(connect=connect if auto else None)
-        except IsolationError:
+        except Exception:
             if gate.reason and gate.reason != "startup":
-                send("locked", explain(gate.reason))
+                send("locked", explain(gate.reason), cause=gate.reason)
                 return
             raise
         previous = None
+        refresh_at = 0
         while not gate.stopped.is_set():
             state = gate.status()
             if state != previous:
@@ -141,17 +164,22 @@ def run(request, binary, digest):
                 if state["open"]:
                     send("online", f"来宾 {target.guest}    DNS {target.service}    出口 {state['country']}",
                          probes=state["probes"], active=state["active"],
-                         dns=state["frames"][2])
+                         dns=state["frames"][2], timings=state["timings"])
                 elif state["waiting"] and auto:
-                    send("leasing", f"已请求接通 VMnet{number}，等待来宾自动获取 IPv4 地址和 DNS。90 秒内无租约将锁网。",
+                    send("leasing", f"正在等待 VMnet{number} 的新地址。旧地址不能通网，90 秒内无新租约将关闭网关。",
                          vmnet=number)
                 elif state["waiting"]:
                     send("waiting", f"现在请在 VMware 连接 VMnet{number} 网卡。若已连接，请重新接线或在来宾运行 ipconfig /renew。限时 90 秒。",
                          vmnet=number)
                 else:
                     send("checking", "正在复核通行条件。")
-            gate.stopped.wait(.20)
-        send("locked", explain(gate.reason))
+            if state["open"] and watching.is_set() and time.monotonic() >= refresh_at:
+                refresh_at = time.monotonic() + .6
+                view = gate.engine.connections()
+                if view and gate.peer_allowed():
+                    send("flows", "", **flows.visible(view))
+            gate.stopped.wait(.15)
+        send("locked", explain(gate.reason), cause=gate.reason)
     finally:
         gate.close()
 

@@ -1,4 +1,5 @@
 """Read-only admission for a single dedicated, adapterless Workstation switch."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import ipaddress
 import os
@@ -171,6 +172,7 @@ class Binding:
     number: int
     machine: str
     mac: str
+    adapter: tuple = ()
 
     @property
     def device(self):
@@ -190,12 +192,33 @@ class Binding:
         path = local_file(path, ".vmx")
         vm = identity.parse_vmx(path.read_bytes(), os.path.normcase(str(path)),
                                 f"vmnet{number}", require_custom=True)
-        return cls(path, number, vm["vm"], vm["mac"])
+        return cls(path, number, vm["vm"], vm["mac"], vm["adapter"])
+
+    def check_file(self):
+        try:
+            current = Binding.inspect(self.path, self.number)
+        except identity.AdapterError:
+            raise
+        except (ValueError, OSError, RuntimeError):
+            raise identity.AdapterError("unverified") from None
+        if current != self:
+            raise identity.AdapterError("identity")
 
     def confirm(self, *, first=False):
-        if sys.platform != "win32" or self != Binding.inspect(self.path, self.number):
-            raise IsolationError("运行平台或虚拟机绑定已变化。")
-        vm = identity.running_machine(self.device)
+        if sys.platform != "win32":
+            raise IsolationError("请在 Windows 宿主机上运行。")
+        self.check_file()
+        # Independent read-only queries. Both VMX reads bracket the complete
+        # snapshot. An error in any worker rejects the entire observation.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="VMGate check") as pool:
+            inventory = pool.submit(network_inventory)
+            host = pool.submit(host_inventory) if first else None
+            try:
+                vm = identity.running_machine(self.device)
+            except identity.IdentityError:
+                self.check_file()
+                raise
+            check_switch(self.number, inventory.result(), host.result() if first else None)
+        self.check_file()
         if (vm["vm"], vm["mac"]) != (self.machine, self.mac):
             raise IsolationError("VMware 当前运行的来宾不是所选目标。")
-        check_switch(self.number, network_inventory(), host_inventory() if first else None)

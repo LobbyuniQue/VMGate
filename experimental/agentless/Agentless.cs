@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.4")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.5")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -61,8 +61,8 @@ internal sealed class Lifetime : IDisposable {
     }
 }
 
-public sealed class Agentless : Form {
-    const string Version = "v1.4-rc.4";
+public sealed partial class Agentless : Form {
+    const string Version = "v1.4-rc.5";
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
@@ -110,12 +110,16 @@ public sealed class Agentless : Form {
     void FileRow(Control box, TextBox input, string hint, int x, int y, int w) {
         input.ReadOnly = true;
         input.BackColor = Color.White;
-        input.ForeColor = Ink;
+        input.ForeColor = Muted;
+        input.Text = input==vmx ? "选择虚拟机的 .vmx 文件" : "选择已保存的 config.json";
         input.AccessibleName = hint;
         input.BorderStyle = BorderStyle.FixedSingle;
         Place(box, input,x,y,w,30);
     }
-    public Agentless() {
+    public Agentless() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                         "VMGate-Preview","choices.dat")) {}
+    internal Agentless(string recentFile) {
+        choicesPath = recentFile;
         using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
         Text = "VMGate   ·   免安装接入   " + Version;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -136,7 +140,10 @@ public sealed class Agentless : Form {
         var title = Place(sheet, new Panel {BackColor=Dark}, 0,0,732,99);
         Txt(title,"VMGate",26,12,126,37,26,Color.White,true);
         Txt(title,Version + "   /   Windows 实验版",153,17,300,30,14,Mint);
-        Txt(title,"来宾免安装     仅代理网页流量，关闭窗口即锁网",27,53,642,29,16,Color.White);
+        Txt(title,"来宾免安装     仅代理网页流量，关闭窗口即停止转发",27,53,555,29,16,Color.White);
+        recent=Btn(title,"常用配置",588,50,116,34,ShowChoices);
+        recent.BackColor=Color.FromArgb(39,81,72);
+        recent.ForeColor=Color.White;
         var badge=Txt(title,"地区封锁  ·  断线保护",480,18,224,28,14,Mint,true);
         badge.TextAlign = ContentAlignment.MiddleRight;
         vmBox = Place(sheet, new Panel {BackColor=Color.White},20,115,692,137);
@@ -172,8 +179,11 @@ public sealed class Agentless : Form {
         var status = Place(sheet,new Panel {BackColor=Tint},20,406,692,100);
         headline=Txt(status,"未开启",18,9,242,35,19,Dark,true);
         details=Txt(status,"",18,46,655,45,14,Ink);
-        metrics=Txt(status,"",265,11,406,30,14,Green,true);
+        metrics=Txt(status,"",238,11,309,30,14,Green,true);
         metrics.TextAlign=ContentAlignment.MiddleRight;
+        observe=Btn(status,"实时连接",563,9,108,36,ShowFlows);
+        observe.BackColor=Color.White;
+        observe.Enabled=false;
         autoConnect.ForeColor=Green;
         autoConnect.Cursor=Cursors.Hand;
         Place(sheet,autoConnect,22,512,164,32);
@@ -191,6 +201,7 @@ public sealed class Agentless : Form {
         network.SelectedIndexChanged += delegate {ResetHint();};
         port.TextChanged += delegate {ResetHint();};
         mode.SelectedIndex=0;
+        LoadChoices();
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
             if(editing && worker!=null && e.CloseReason==CloseReason.UserClosing) {
                 e.Cancel=true;return;
@@ -206,7 +217,7 @@ public sealed class Agentless : Form {
     void ResetHint() {
         if (worker == null) ShowState("idle",vmx.Tag==null ?
             "先选 .vmx，首次使用请点“自动部署”。来宾 IPv4 和 DNS 需自动获取。" :
-            "选择链路，点击“验证并开启”。请只运行目标来宾，不要添加网卡或切换到 NAT、桥接。","");
+            "选择链路后点击“验证并开启”。发现多张网卡时将停止转发，其他网卡仍可能联网。","");
     }
     void ChangeRoute() {
         bool saved = mode.SelectedIndex == 0, dual = mode.SelectedIndex == 1;
@@ -290,6 +301,7 @@ public sealed class Agentless : Form {
         var input = guest ? vmx : profile;
         if(guest) network.SelectedIndex=0;
         input.Tag=path;
+        input.ForeColor=Ink;
         input.Text=guest ? Path.GetFileName(path) :
             Path.GetFileName(Path.GetDirectoryName(path)) + "  /  " + Path.GetFileName(path);
         input.SelectionStart=input.TextLength;
@@ -298,6 +310,7 @@ public sealed class Agentless : Form {
     }
     void ShowState(string state, string detail, string stats) {
         phase=state;
+        observe.Enabled=state=="online";
         switch(state) {
             case "checking": headline.Text = "正在检查隔离"; break;
             case "editing": headline.Text = "正在处理网卡"; break;
@@ -309,18 +322,22 @@ public sealed class Agentless : Form {
             case "leasing": headline.Text = "等待来宾获取地址"; break;
             case "waiting": headline.Text = "等待地址 · 请连接网卡"; break;
             case "online": headline.Text = "网关已开启"; break;
-            case "locked": headline.Text = "已锁网"; break;
+            case "locked": headline.Text = "网关已关闭"; break;
             case "error": headline.Text = "未开启 · 需要检查"; break;
             default: headline.Text = "未开启"; break;
         }
         headline.ForeColor = state=="error" || state=="locked" ? Danger : Dark;
+        if(state=="online") cableHint.Text="仅转发本轮网页连接。检测到多张网卡会关闭网关。";
+        else CableHint();
         details.Text=detail;
         metrics.Text=stats;
     }
     void Buttons(bool running) {
-        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
+        recent.Enabled = vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
+        recent.BackColor=running ? Tint : Color.FromArgb(39,81,72);
+        deploy.BackColor=running ? Tint : Green;
         start.Enabled = !(running && editing);
-        start.Text = running ? (editing?"正在处理网卡…":checking?"取消检查":"立即锁网"):"验证并开启";
+        start.Text = running ? (editing?"正在处理网卡…":checking?"取消检查":"立即断开"):"验证并开启";
         start.BackColor = running && !editing ? Danger : Green;
     }
     void Halt(bool notify) {
@@ -332,6 +349,7 @@ public sealed class Agentless : Form {
             lifetime=null;
         }
         if(old!=null) old.Dispose();
+        CloseFlows();
         editing=false;
         Buttons(false);
         if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"已停止转发。虚拟网卡可能仍显示连接，重新开启前会再次验证。","");
@@ -376,6 +394,8 @@ public sealed class Agentless : Form {
         RunWorker(request);
     }
     void RunWorker(object request) {
+        elapsed.Restart();
+        startTime="";
         var process = new Process();
         process.StartInfo=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"),
             "-I -B -m experimental.agentless --pipe") {
@@ -434,15 +454,22 @@ public sealed class Agentless : Form {
         try {
             var message=json.Deserialize<Dictionary<string,object>>(line);
             string state=(string)message["phase"];
+            if(state=="flows") {
+                if(phase=="online" && flowForm!=null) RenderFlows(message);
+                return;
+            }
+            if(state=="online" && startTime.Length==0) RecordStartup(message);
+            if(state=="locked" || state=="error") Halt(false);
             if(state=="deployed" || state=="checked" || state=="waiting" || state=="connecting" || state=="leasing")
                 network.SelectedItem="VMnet"+Convert.ToString(message["vmnet"]);
             if(state=="restored") network.SelectedIndex=0;
-            string info=state=="online" ? String.Format("心跳  {0}      DNS 应答  {1}      活动连接  {2}",
-                message["probes"],message["dns"],message["active"]) : "";
+            string info=state=="online" ? String.Format("启动 {0}    心跳 {1}    活动 {2}",
+                startTime,message["probes"],message["active"]) : "";
+            if(state=="online") UpdateStats(message);
             ShowState(state,(string)message["detail"],info);
         } catch(Exception) {
             Halt(false);
-            ShowState("locked","控制进程未能返回有效状态，已锁定。","");
+            ShowState("locked","无法获取有效状态，已停止网关转发。请重新检查。","");
         }
     }
     [STAThread] public static void Main() {

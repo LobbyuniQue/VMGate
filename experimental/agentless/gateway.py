@@ -11,7 +11,8 @@ from deploy import identity
 import link_guard
 import settings
 
-from .binding import Binding, IsolationError, private_net
+from . import changes
+from .binding import IsolationError, private_net
 from .ingress import SwitchEngine
 
 
@@ -56,6 +57,9 @@ class Gateway:
         self.config = strict_config(binding, config)
         self.binary, self.digest = binary, digest
         self.lock = threading.Lock()
+        self.inventory_lock = threading.Lock()
+        self.checked = 0
+        self.timings = {}
         self.stopped = threading.Event()
         self.threads = []
         self.reason = ""
@@ -81,23 +85,30 @@ class Gateway:
                 raise IsolationError("本次会话已结束，请重新检查。")
             self.started = True
         try:
+            begin = time.monotonic()
             verify_adapter(self.binary, self.digest)
             self.target.confirm(first=True)
             link = link_guard.sample_private_switch(self.config)
             start = time.monotonic()
+            self.timings["isolation"] = round((start - begin) * 1000)
+            self.checked = start
             with self.lock:
                 if self.stopped.is_set():
                     raise IsolationError("已取消开启。")
+                if start >= begin + identity.LIVE_SECONDS:
+                    raise IsolationError("隔离检查耗时过长，虚拟机状态已过期。请重新验证。")
                 self.host_until = start + link_guard.LEASE
-                self.vm_until = start + identity.LIVE_SECONDS
+                self.vm_until = begin + identity.LIVE_SECONDS
+            self.engine.cable_pending = connect is not None
             self._spawn(self._fast_checks, link)
             self._spawn(self._inventory)
             if self.stopped.is_set():
                 raise IsolationError("开启已中止，请复核宿主和虚拟机。")
-            self.engine.cable_pending = connect is not None
             preflight = self.engine.start(self.config)
+            self.target.check_file()
             with self.lock:
                 now = time.monotonic()
+                self.timings["upstream"] = round((now - start) * 1000)
                 if self.stopped.is_set() or now >= min(self.host_until, self.vm_until):
                     raise IsolationError("准入已撤销，请检查隔离状态。")
                 self.pulse_until = now + link_guard.HEARTBEAT_LEASE
@@ -106,16 +117,26 @@ class Gateway:
             if connect is not None:
                 # Check the live VMware inventory while a fresh heartbeat proves
                 # that the verified exit survived startup. No H permit yet.
-                self.target.confirm()
+                self._renew_vm()
                 while not self.probes and self.allowed():
                     self.stopped.wait(link_guard.INTERVAL)
                 if not self.allowed():
                     raise IsolationError("首次心跳未通过，已取消接线。请检查代理链路。")
+                plug = time.monotonic()
+                self.timings["recheck"] = round((plug - now) * 1000)
                 connect(self.target, self.allowed)
                 if not self.allowed():
                     raise IsolationError("接线期间保护状态变化，已撤销本次开启。")
+                self.target.check_file()
+                if not self.allowed():
+                    raise IsolationError("接线已过期，请重新验证网关。")
+                self.timings["connect"] = round((time.monotonic() - plug) * 1000)
                 self.engine.cable_pending = False
+            self.timings["ready"] = round((time.monotonic() - begin) * 1000)
             return preflight
+        except identity.AdapterError as exc:
+            self.stop("vm", exc.reason)
+            raise
         except BaseException:
             self.stop("startup")
             self.engine.stop()
@@ -125,6 +146,10 @@ class Gateway:
         def watch():
             try:
                 method(*args)
+            except identity.AdapterError as exc:
+                self.stop("vm", exc.reason)
+            except link_guard.Unavailable:
+                self.stop("host", "link")
             except Exception:
                 self.stop("guard", method.__name__)
         t = threading.Thread(target=watch, daemon=True, name="VMGate switch "+method.__name__)
@@ -132,20 +157,17 @@ class Gateway:
         t.start()
 
     def _fast_checks(self, first):
-        next_vm = 0
         wake = threading.Event()
-        with link_guard.route_notifications(wake):
+        with (link_guard.route_notifications(wake),
+              changes.directory_events(self.target.path.parent) as changed):
+            monitor = changes.Monitor(self.target, changed)
             while not self.stopped.is_set():
                 wake.clear()
                 stamp = time.monotonic()
+                monitor.check(stamp)
                 if first != link_guard.sample_private_switch(self.config):
                     self.stop("host", "link")
                     return
-                if stamp >= next_vm:
-                    if Binding.inspect(self.target.path, self.target.number) != self.target:
-                        self.stop("vm", "identity")
-                        return
-                    next_vm = stamp + .25
                 with self.lock:
                     now = time.monotonic()
                     expired = (now >= min(stamp + link_guard.LEASE, self.host_until, self.vm_until)
@@ -157,23 +179,39 @@ class Gateway:
                     return
                 wake.wait(link_guard.INTERVAL)
 
-    def _inventory(self):
-        while not self.stopped.is_set():
+    def _renew_vm(self):
+        # A check overlapping the pre-connect barrier can serve both callers.
+        # Do not extend the lease from a cache hit, or after a late response.
+        requested = time.monotonic()
+        with self.inventory_lock:
+            if self.stopped.is_set() or self.checked >= requested:
+                return
             start = time.monotonic()
             self.target.confirm()
             with self.lock:
-                if time.monotonic() >= min(self.vm_until, start + identity.LIVE_SECONDS):
-                    break
-                self.vm_until = start + identity.LIVE_SECONDS
-            self.stopped.wait(max(0, start + identity.POLL_SECONDS - time.monotonic()))
-        self.stop("vm", "inventory")
+                now = time.monotonic()
+                if not self.stopped.is_set() and now < min(self.vm_until, start + identity.LIVE_SECONDS):
+                    self.checked = now
+                    self.vm_until = start + identity.LIVE_SECONDS
+                    return
+            self.stop("vm", "inventory")
+
+    def _inventory(self):
+        while not self.stopped.is_set():
+            deadline = self.vm_until
+            due = deadline - identity.LIVE_SECONDS + identity.POLL_SECONDS
+            if self.stopped.wait(max(0, due - time.monotonic())):
+                return
+            if deadline == self.vm_until:
+                self._renew_vm()
 
     def _pulses(self, stamp):
         socks = (self.config.get("secondHop") or {}).get("scheme") == "socks5"
         lead = link_guard.HEARTBEAT - .25 if socks else 0
         while not self.stopped.is_set():
-            due = stamp + link_guard.HEARTBEAT
-            if self.stopped.wait(max(0, due-lead-time.monotonic())):
+            first = self.engine.cable_pending and not self.probes
+            due = stamp + (1 if first else link_guard.HEARTBEAT)
+            if self.stopped.wait(0 if first else max(0, due-lead-time.monotonic())):
                 return
             try:
                 self.engine.heartbeat(self.engine.link_failure, due=due)
@@ -182,6 +220,8 @@ class Gateway:
                 return
             with self.lock:
                 stamp = time.monotonic()
+                if self.stopped.is_set():
+                    return
                 if stamp >= min(self.pulse_until, due + link_guard.HEARTBEAT_TIMEOUT):
                     break
                 self.probes += 1
@@ -194,7 +234,7 @@ class Gateway:
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
                     locked=self.stopped.is_set(), cause=self.reason, probes=self.probes,
                     active=state["active"], country=state["exitCountry"] if online else None,
-                    frames=self.engine.counters())
+                    frames=self.engine.counters(), timings=dict(self.timings))
 
     def stop(self, stage="manual", detail=None):
         with self.lock:

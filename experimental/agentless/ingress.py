@@ -7,6 +7,7 @@ import time
 
 import core
 from experimental import web_gateway as web
+from .flows import SwitchTraffic
 
 HEADER = struct.Struct("!cII")
 PORTS = {"dns": 53, "http": 80, "tls": 443}
@@ -272,7 +273,15 @@ class SwitchEngine(web.WebEngine):
         # Reuse only this session's clean, authenticated DoH connections from
         # preflight. There is no shared pool or cached result across starts.
         session.dns_idle = {}
+        session.traffic = SwitchTraffic()
         return await super()._verify(session)
+
+    def disconnect(self, session, number):
+        async def cancel():
+            live = self._session
+            if live and not live.closed and self.peer_gate():
+                live.traffic.disconnect(session, number)
+        self._call(cancel())
 
     def _snapshot(self):
         super()._snapshot()

@@ -47,7 +47,7 @@ def _fields(raw):
             if value.lower() == "true":
                 enabled.append(key.split(".")[0])
     if len(enabled) != 1 or not re.fullmatch("ethernet(?:0|[1-9][0-9]?)", enabled[0]):
-        raise IsolationError("仅支持一张已启用的网卡，请先在 VMware 中核对。")
+        raise IsolationError("仅支持一张已启用的网卡。其他网卡仍可能联网，请先在 VMware 中核对。")
     nic = enabled[0]
     values = {k: fields[nic+"."+k] for k in _NAMES if nic+"."+k in fields}
     _validate(values)

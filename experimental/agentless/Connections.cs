@@ -1,0 +1,135 @@
+// Optional, non-modal connection view for the current worker only.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Text;
+using System.Windows.Forms;
+
+public sealed partial class Agentless {
+    readonly Stopwatch elapsed = new Stopwatch();
+    string startTime="", timingLine="", liveStats="";
+    Button observe, disconnect;
+    Form flowForm;
+    ListView table;
+    Label count, empty;
+    bool updating;
+
+    void RecordStartup(Dictionary<string,object> msg) {
+        startTime=elapsed.Elapsed.TotalSeconds.ToString("0.0")+" 秒";
+        var times=(Dictionary<string,object>)msg["timings"];
+        timingLine=String.Format("隔离检查  {0} ms      上游验证  {1} ms      ",times["isolation"],times["upstream"]);
+        timingLine+=times.ContainsKey("recheck") ?
+            String.Format("接线前复核  {0} ms      网卡接线  {1} ms",times["recheck"],times["connect"]) : "手动接线";
+    }
+    void UpdateStats(Dictionary<string,object> msg) {
+        liveStats=String.Format("活动 {0}     DNS 应答 {1}     心跳通过 {2}",msg["active"],msg["dns"],msg["probes"]);
+        if(flowForm!=null)count.Text=liveStats;
+    }
+    void WriteControl(string value) {
+        if(worker==null)return;
+        try {
+            var data=Encoding.ASCII.GetBytes(value);
+            var input=worker.StandardInput.BaseStream;
+            input.Write(data,0,data.Length);
+            input.Flush();
+        } catch(Exception) {
+            Halt(false);
+            ShowState("locked","无法发送控制指令，已停止网关转发。请重新开启。","");
+        }
+    }
+    void CloseFlows() {
+        var old=flowForm;
+        flowForm=null;
+        if(old!=null)old.Close();
+        table=null;count=empty=null;disconnect=null;
+    }
+    void ShowFlows() {
+        if(worker==null || phase!="online")return;
+        if(flowForm!=null){flowForm.Activate();return;}
+        var f=Supplement("VMGate  ·  实时连接",846,505);
+        flowForm=f;
+        Txt(f,"实时连接",22,13,310,36,21,Dark,true);
+        count=Txt(f,liveStats,339,16,484,30,15,Green,true);
+        count.TextAlign=ContentAlignment.MiddleRight;
+        Txt(f,timingLine,22,55,805,32,14,Muted);
+        table=Place(f,new ListView{View=View.Details,FullRowSelect=true,MultiSelect=false,HideSelection=false,
+            HeaderStyle=ColumnHeaderStyle.Nonclickable,BorderStyle=BorderStyle.FixedSingle,
+            AccessibleName="当前和最近的网页连接"},22,100,802,283);
+        table.Columns.Add("域名",Px(215));
+        table.Columns.Add("目标 IP",Px(148));
+        table.Columns.Add("端口",Px(54));
+        table.Columns.Add("状态",Px(75));
+        table.Columns.Add("建立耗时",Px(98));
+        table.Columns.Add("上传",Px(90));
+        table.Columns.Add("下载",Px(90));
+        empty=Txt(f,"等待本次会话的网页连接…",24,209,796,50,16,Muted);
+        empty.BackColor=Color.White;
+        empty.TextAlign=ContentAlignment.MiddleCenter;
+        empty.BringToFront();
+        Txt(f,"只显示本轮最多 24 条网页连接。建立耗时包含代理握手。免安装模式无法识别来宾进程。",22,392,803,29,14,Muted);
+        disconnect=Btn(f,"断开选中连接",478,441,162,42,delegate {
+            if(table.SelectedItems.Count!=1 || !disconnect.Enabled)return;
+            string token=(string)table.SelectedItems[0].Tag;
+            if(token!=null) {
+                disconnect.Enabled=false;
+                WriteControl("x"+token+"\n");
+            }
+        });
+        disconnect.Enabled=false;
+        var stop=Btn(f,"关闭整个网关",652,441,172,42,delegate{Halt(true);});
+        stop.BackColor=Danger;stop.ForeColor=Color.White;
+        Txt(f,"应用可能自行重连。关闭此面板不影响网关。",22,444,448,35,14,Muted);
+        table.SelectedIndexChanged+=delegate{if(!updating)UpdateSelection();};
+        f.FormClosed+=delegate {
+            if(flowForm==f) {
+                flowForm=null;
+                table=null;count=empty=null;disconnect=null;
+                if(worker!=null)WriteControl("-");
+                if(!IsDisposed)observe.Focus();
+            }
+        };
+        f.Show(this);
+        WriteControl("+");
+    }
+    void UpdateSelection() {
+        if(disconnect!=null)disconnect.Enabled=table.SelectedItems.Count==1 && table.SelectedItems[0].Tag!=null;
+    }
+    static string Volume(object size) {
+        double n=Convert.ToDouble(size);
+        if(n<1024)return n+" B";
+        if(n<1048576)return (n/1024).ToString("0.#")+" KB";
+        return (n/1048576).ToString("0.#")+" MB";
+    }
+    void RenderFlows(Dictionary<string,object> msg) {
+        string selected=table.SelectedItems.Count==1?table.SelectedItems[0].Name:null;
+        string session=(string)msg["session"];
+        updating=true;
+        table.BeginUpdate();
+        try {
+            table.Items.Clear();
+            foreach(object item in (System.Collections.IEnumerable)msg["rows"]) {
+                var data=(Dictionary<string,object>)item;
+                string state=(string)data["state"];
+                string text=state=="connecting"?"建立中":state=="active"?"传输中":state=="disconnected"?"已断开":
+                    state=="closed"?"已结束":state=="blocked"?"已阻断":"失败";
+                string id=session+"/"+Convert.ToString(data["id"]);
+                var row=new ListViewItem(new string[]{(string)data["host"],(string)data["ip"]??"—",
+                    Convert.ToString(data["port"]),text,data["connectMs"]==null?"—":
+                    Convert.ToDouble(data["connectMs"]).ToString("0.#")+" ms",
+                    Volume(data["uploaded"]),Volume(data["downloaded"])});
+                row.Name=id;
+                if(state=="connecting" || state=="active")row.Tag=id;
+                row.ForeColor=state=="closed" || state=="disconnected"?Muted:row.Tag!=null?Green:Danger;
+                table.Items.Add(row);
+                if(id==selected)row.Selected=true;
+            }
+            empty.Visible=table.Items.Count==0;
+            if(empty.Visible)empty.Text="本轮暂无网页连接。可以在来宾中打开一个网页。";
+        } finally {
+            table.EndUpdate();
+            updating=false;
+        }
+        UpdateSelection();
+    }
+}

@@ -21,7 +21,7 @@ SOURCES = (
     "deploy/identity.py", "data/cn-services.txt", "data/cn-services-LICENSE.txt",
     "experimental/__init__.py", "experimental/web_gateway.py",
     *(BASE + "/" + n for n in ("__init__.py", "__main__.py", "binding.py", "gateway.py",
-                               "ingress.py", "offline.py", "cable.py", "vmware_menu.py")),
+                               "changes.py", "flows.py", "ingress.py", "offline.py", "cable.py", "vmware_menu.py")),
 )
 
 
@@ -86,7 +86,8 @@ def build(runtime, go, out):
     subprocess.run([csc, "/nologo", "/codepage:65001", "/optimize+", "/platform:x64",
                     "/win32icon:"+str(artwork), "/target:winexe", "/r:System.Web.Extensions.dll",
                     "/win32manifest:"+str(ROOT/"packaging/selector.manifest"),
-                    "/out:"+str(dest/"VMGate-Preview.exe"), gui], check=True)
+                    "/r:System.Security.dll", "/out:"+str(dest/"VMGate-Preview.exe"), gui,
+                    gui.with_name("Choices.cs"), gui.with_name("Connections.cs")], check=True)
     check = subprocess.check_output([dest/"runtime/python.exe", "-I", "-B", "-m",
                                      "experimental.agentless", "--verify"], cwd=dest)
     if json.loads(check) != {"phase": "verified", "detail": VERSION}:

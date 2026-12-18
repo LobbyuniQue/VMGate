@@ -20,6 +20,23 @@ class IdentityError(ValueError):
     pass
 
 
+class AdapterError(IdentityError):
+    """Stable reason for the agentless UI. Never include a path or a raw VMX value."""
+    messages = {
+        "extra_adapter": "检测到多张网卡。其他网卡仍可能联网。请核对 VMware，恢复单网卡后手动开启。",
+        "missing_adapter": "没有找到启用的网卡。请核对 VMware 中的网卡设置。",
+        "nat": "网卡已接入 NAT，可能直接联网。请恢复独立的自定义网络后手动开启。",
+        "bridged": "网卡已接入桥接网络，可能直接联网。请恢复独立的自定义网络后手动开启。",
+        "network": "请核对 VMnet 编号。唯一网卡必须明确选择相同的自定义网络。",
+        "identity": "网卡或虚拟机身份已变更。请核对所选虚拟机和原网卡后手动开启。",
+        "unverified": "无法确认网卡配置。请检查 VMX 文件及读取权限，再手动开启。",
+    }
+
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(self.messages[reason])
+
+
 def _digest(*fields):
     return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
 
@@ -43,14 +60,21 @@ def decode(raw):
 
 
 def parse_vmx(raw, path, device, *, require_custom=False):
+    if require_custom and (b"\x00" in raw or len(raw) > 4 * 1024 * 1024):
+        raise AdapterError("unverified")
     fields = {}
     for line in decode(raw).splitlines():
         m = re.fullmatch(r'\s*([^=\s]+)\s*=\s*"([^"]*)"\s*', line)
         if not m:
+            if require_custom and re.match(r"(?i)\s*(ethernet|pcipassthru|\.include)", line):
+                raise AdapterError("unverified")
             if re.match(r"(?i)\s*(?:ethernet\d+\.|uuid\.bios\b)", line):
                 raise IdentityError("虚拟机网络信息格式不完整。")
             continue
         key, value = m[1].lower(), m[2].strip()
+        if require_custom and (key == ".include" or
+                               re.fullmatch(r"pcipassthru\d+\.present", key) and value.lower() != "false"):
+            raise AdapterError("unverified")
         if key in fields and key.startswith(("ethernet", "uuid.")):
             raise IdentityError("虚拟机信息存在重复字段。")
         fields[key] = value
@@ -62,12 +86,14 @@ def parse_vmx(raw, path, device, *, require_custom=False):
             if value.lower() == "true":
                 adapters.append(key.split(".")[0] + ".")
     if len(adapters) != 1:
+        if require_custom:
+            raise AdapterError("extra_adapter" if adapters else "missing_adapter")
         raise IdentityError("仅允许一张已启用的隔离网卡。")
     nic = adapters[0]
     connection = fields.get(nic + "connectiontype", "").lower()
     network = fields.get(nic + "vnet", "").lower()
     if require_custom and (connection != "custom" or network != device.lower()):
-        raise IdentityError("请核对 VMnet 编号。唯一网卡必须明确选择相同的自定义网络。")
+        raise AdapterError(connection if connection in ("nat", "bridged") else "network")
     if connection == "hostonly" and not network:
         network = "vmnet1"
     if (connection not in ("custom", "hostonly") or network != device.lower()
@@ -84,7 +110,16 @@ def parse_vmx(raw, path, device, *, require_custom=False):
     name = fields.get("displayname", "")[:64]
     if not name or any(ord(c) < 32 for c in name):
         name = "VMware"
-    return dict(name=name, vm=_digest(path, uid, network, mac), mac=mac)
+    result = dict(name=name, vm=_digest(path, uid, network, mac), mac=mac)
+    if require_custom:
+        if not re.fullmatch(r"ethernet(?:0|[1-9][0-9]?)\.", nic):
+            raise AdapterError("unverified")
+        # Keep the durable pairing digest stable. Pin the device separately
+        # for this session, even if a replacement reuses the MAC.
+        result["adapter"] = (nic, method, fields.get(nic+"pcislotnumber", ""),
+                             fields.get(nic+"virtualdev", "").lower(),
+                             fields.get(nic+"startconnected", "true").lower())
+    return result
 
 
 def _vmrun():

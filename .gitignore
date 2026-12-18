@@ -83,6 +83,8 @@
 !/experimental/agentless/*.py
 /experimental/agentless/_adapter_build.py
 !/experimental/agentless/Agentless.cs
+!/experimental/agentless/Choices.cs
+!/experimental/agentless/Connections.cs
 !/experimental/agentless/adapter/
 /experimental/agentless/adapter/*
 !/experimental/agentless/adapter/*.go
