@@ -15,6 +15,8 @@ FRAME_LIMIT = 32768
 MAX_QUEUE = 1 << 20
 ACK_WINDOW = 1.5
 PRIME_WAIT = 1.15
+REFRESH_MARGIN = 4.0
+REFRESH_INTERVAL = core.DNS_IDLE_SECONDS - REFRESH_MARGIN
 CABLE_WAIT = 7  # No permit during this phase. The adapter exits independently at 10 s.
 
 
@@ -82,6 +84,9 @@ class PipeIngress(web.Ingress):
         self.streams = {}
         self.process = self.reader = None
         self.priming = None
+        self.refresh_at = 0
+        self.dns_metrics = dict(warmups=0, warmFailures=0, reopens=0, servfail=0, lastMs=None)
+        session.dns_reopen = self._reopen_dns
         self.counter = self.ack = self.lease = 0
         self.counters = (0, 0, 0, 0)
         self.tcp = {name: None for name in ("dns", "http", "tls")}
@@ -112,7 +117,7 @@ class PipeIngress(web.Ingress):
             raise ConnectionAbortedError
         writer = self.process.stdin
         if writer.transport.get_write_buffer_size() > MAX_QUEUE:
-            self.fail()
+            self.fail("queue")
             raise ConnectionAbortedError
         writer.write(HEADER.pack(op, number, len(payload)) + payload)
 
@@ -128,9 +133,12 @@ class PipeIngress(web.Ingress):
             return
         try:
             now = time.monotonic()
-            if (not self.is_serving() or self.lease and now >= self.lease
-                    or not self.lease and now - self.bound_at > 90):
-                return self.fail()
+            if self.lease and now >= self.lease:
+                return self.fail("lease")
+            if not self.lease and now - self.bound_at > 90:
+                return self.fail("address")
+            if not self.is_serving():
+                return self.fail("control")
             if self.engine.cable_pending:
                 if self.counter or now >= self.first_deadline:
                     return self.fail()
@@ -140,6 +148,7 @@ class PipeIngress(web.Ingress):
                 self.active_once = True
                 self.counter += 1
                 self.send(b"H", self.counter)
+                self._maintain_dns(now)
             elif self.active_once or now - self.bound_at > 1:
                 return self.fail()
         except Exception:
@@ -153,35 +162,74 @@ class PipeIngress(web.Ingress):
     def valid(self, peer):
         return self.is_serving() and time.monotonic() < self.lease and super().valid(peer)
 
-    def fail(self):
-        self.engine._lost_proxy(self.session, "switch", "adapter")
+    def fail(self, reason="adapter"):
+        self.engine._lost_proxy(self.session, "switch", reason)
 
     def sendto(self, response, peer):
         self.send(b"Q", peer[1], response)
 
-    async def _prime_resolver(self):
-        # Windows checks its new address before using it. During that gap open
-        # the two authenticated DoH streams via the normal A + AAAA pipeline.
-        # This control lookup creates neither a guest lease nor a cached answer.
-        if not self.valid((self.session.config.guest, 53)):
+    def _can_prepare(self):
+        peer = (self.session.config.guest, 53)
+        if self.lease:
+            return self.valid(peer)
+        # While waiting for DHCP only the fixed control name can be warmed.
+        # Normal requests still need valid(), including an unexpired lease.
+        return bool(self.counter and self.is_serving() and super().valid(peer))
+
+    def _reopen_dns(self):
+        if not self._can_prepare():
+            return False
+        self.dns_metrics["reopens"] += 1
+        return True
+
+    def _maintain_dns(self, now):
+        # Reuse the adapter watchdog. No per-request timers, disk cache or
+        # second resolver. Avoid competing with live A/AAAA or a previous warmup.
+        if (self.session.closed or now < self.refresh_at or self.session.pending_dns
+                or self.priming is not None and not self.priming.done()):
             return
+        loop_time = asyncio.get_running_loop().time()
+        remaining = sorted((expiry.when() - loop_time
+                            for _, expiry in (self.session.dns_idle or {}).values()), reverse=True)
+        if len(remaining) >= 2 and remaining[1] > REFRESH_MARGIN:
+            self.refresh_at = now + remaining[1] - REFRESH_MARGIN
+            return
+        if not self._can_prepare():
+            return
+        self.refresh_at = now + REFRESH_INTERVAL
+        self.priming = asyncio.create_task(self._prime_resolver())
+        self.session.tasks.add(self.priming)
+        self.priming.add_done_callback(self.session.tasks.discard)
+
+    async def _prime_resolver(self):
+        if not self._can_prepare():
+            return
+        self.dns_metrics["warmups"] += 1
         try:
             async with asyncio.timeout(7):
                 await core._resolve(self.session, core.RESOLVER_NAME)
         except (ValueError, OSError, EOFError, TimeoutError):
             # Proxy loss still revokes the session in _tunnel. A failed
             # optimization never allows a direct lookup or an unchecked name.
+            self.dns_metrics["warmFailures"] += 1
             self.engine._emit("state", "加密 DNS 连接未就绪，首次解析仍需完成全部检查。")
         except Exception:
-            self.fail()
+            self.fail("dns")
 
     async def answer(self, data, peer):
         # A first query can race the two in-flight DoH connections. Wait
         # briefly without cancelling the shared preparation on client timeout.
         # The regular answer path checks admission again after this await.
+        started = time.monotonic()
         if self.priming is not None and not self.priming.done() and self.valid(peer):
             await asyncio.wait((self.priming,), timeout=PRIME_WAIT)
-        return await super().answer(data, peer)
+        response = await super().answer(data, peer)
+        if response:
+            if response[3] & 15 == 2:
+                self.dns_metrics["servfail"] += 1
+            elif response[7]:
+                self.dns_metrics["lastMs"] = round((time.monotonic() - started) * 1000)
+        return response
 
     def _lease_ack(self, now):
         first = not self.lease
@@ -189,9 +237,7 @@ class PipeIngress(web.Ingress):
         if first:
             self.engine._emit("state", "已确认本次独立 DHCP 租约。")
             self.engine._snapshot()
-            self.priming = asyncio.create_task(self._prime_resolver())
-            self.session.tasks.add(self.priming)
-            self.priming.add_done_callback(self.session.tasks.discard)
+            self._maintain_dns(now)
 
     async def _pump(self):
         try:
@@ -199,8 +245,10 @@ class PipeIngress(web.Ingress):
             while self.ready:
                 op, number, body = await read_frame(self.process.stdout)
                 now = time.monotonic()
-                if not self.counter or now - self.ack >= ACK_WINDOW or (self.lease and now >= self.lease):
-                    raise TimeoutError("expired switch or DHCP lease")
+                if self.lease and now >= self.lease:
+                    return self.fail("lease")
+                if not self.counter or now - self.ack >= ACK_WINDOW:
+                    return self.fail("control")
                 if op == b"K" and previous_ack < number <= self.counter and len(body) == 16:
                     previous_ack = number
                     self.ack = now
@@ -238,6 +286,9 @@ class PipeIngress(web.Ingress):
 
     def close(self):
         self.ready = False
+        self.session.dns_reopen = None
+        if self.priming and not self.priming.done():
+            self.priming.cancel()
         if self.timer:
             self.timer.cancel()
         self.leases.clear()
@@ -293,3 +344,8 @@ class SwitchEngine(web.WebEngine):
         state = self._session
         group = state.server if state and not state.closed else None
         return group.counters if group else (0, 0, 0, 0)
+
+    def dns_health(self):
+        state = self._session
+        group = state.server if state and not state.closed else None
+        return group.dns_metrics.copy() if group else {}

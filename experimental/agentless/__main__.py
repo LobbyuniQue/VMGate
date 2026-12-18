@@ -57,11 +57,23 @@ def send(phase, detail, **data):
 def explain(cause):
     if cause.startswith("vm.") and cause[3:] in identity.AdapterError.messages:
         return identity.AdapterError.messages[cause[3:]]
-    stage = cause.split(".", 1)[0]
+    if cause.startswith("switch."):
+        return {
+            "switch.address": "90 秒内未取得新地址。请检查自动获取 IPv4 和 DNS，再重新验证。",
+            "switch.lease": "来宾地址续租超时。请检查来宾 DHCP 和网卡状态，再重新验证。",
+            "switch.control": "网卡组件未及时回应。请检查宿主机负载，再重新验证。",
+            "switch.queue": "网卡组件接收队列已满。请检查宿主机负载，再重新验证。",
+            "switch.dns": "加密 DNS 准备异常。请检查代理链路，再重新验证。",
+            "switch.adapter": "网卡组件已退出或通信中断。请核对虚拟网卡，再重新验证。",
+        }.get(cause, "网卡状态无法核实。请检查网卡和地址后重新验证。")
+    stage, _, reason = cause.partition(".")
+    if reason.startswith("heartbeat."):
+        detail = core.HeartbeatError.REASONS.get(reason.removeprefix("heartbeat."))
+        if detail:
+            return {"firstHop": "第一跳 · ", "secondHop": "第二跳 · "}.get(stage, "") + detail
     return {
         "vm": "虚拟机或网络清单变化，请检查唯一网卡与 VMnet。",
         "host": "宿主路由或本机代理发生变化，请复核第一跳。",
-        "switch": "网卡组件退出、控制超时或未拿到租约，请检查网卡和 DHCP。",
         "guard": "隔离信息过期或无法核验，请重新检查宿主机。",
         "firstHop": "第一跳失联，请检查本机代理。",
         "secondHop": "第二跳失联，请检查代理链路。",
@@ -164,7 +176,8 @@ def run(request, binary, digest):
                 if state["open"]:
                     send("online", f"来宾 {target.guest}    DNS {target.service}    出口 {state['country']}",
                          probes=state["probes"], active=state["active"],
-                         dns=state["frames"][2], timings=state["timings"])
+                         dns=state["frames"][2], timings=state["timings"],
+                         dnsHealth=state["dnsHealth"])
                 elif state["waiting"] and auto:
                     send("leasing", f"正在等待 VMnet{number} 的新地址。旧地址不能通网，90 秒内无新租约将关闭网关。",
                          vmnet=number)

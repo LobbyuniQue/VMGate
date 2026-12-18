@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.5")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.6")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -62,7 +62,7 @@ internal sealed class Lifetime : IDisposable {
 }
 
 public sealed partial class Agentless : Form {
-    const string Version = "v1.4-rc.5";
+    const string Version = "v1.4-rc.6";
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
@@ -310,6 +310,7 @@ public sealed partial class Agentless : Form {
     }
     void ShowState(string state, string detail, string stats) {
         phase=state;
+        if(worker==null && start!=null) start.Text=state=="locked"?"重新验证并开启":"验证并开启";
         observe.Enabled=state=="online";
         switch(state) {
             case "checking": headline.Text = "正在检查隔离"; break;
@@ -328,6 +329,7 @@ public sealed partial class Agentless : Form {
         }
         headline.ForeColor = state=="error" || state=="locked" ? Danger : Dark;
         if(state=="online") cableHint.Text="仅转发本轮网页连接。检测到多张网卡会关闭网关。";
+        else if(state=="locked") cableHint.Text="保持关闭，手动重新验证通过后才会恢复转发。";
         else CableHint();
         details.Text=detail;
         metrics.Text=stats;
@@ -395,7 +397,7 @@ public sealed partial class Agentless : Form {
     }
     void RunWorker(object request) {
         elapsed.Restart();
-        startTime="";
+        startTime=timingLine=liveStats=dnsStats="";
         var process = new Process();
         process.StartInfo=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"),
             "-I -B -m experimental.agentless --pipe") {

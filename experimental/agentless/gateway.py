@@ -216,7 +216,11 @@ class Gateway:
             try:
                 self.engine.heartbeat(self.engine.link_failure, due=due)
             except core.Denied as exc:
-                self.stop(getattr(exc, "failed_stage", "exit"), "heartbeat")
+                # Preserve the fixed public reason, never an exception message.
+                detail = "heartbeat"
+                if isinstance(exc, core.HeartbeatError) and exc.code in core.HeartbeatError.REASONS:
+                    detail += "." + exc.code
+                self.stop(getattr(exc, "failed_stage", "exit"), detail)
                 return
             with self.lock:
                 stamp = time.monotonic()
@@ -230,11 +234,15 @@ class Gateway:
 
     def status(self):
         state = self.engine.status()
-        online = bool(state["running"] and self.peer_allowed())
+        # A concurrent revocation can retire the session between these reads.
+        # Never publish an online state with missing per-session counters.
+        health = self.engine.dns_health() if state["running"] else {}
+        online = bool(health and self.peer_allowed())
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
                     locked=self.stopped.is_set(), cause=self.reason, probes=self.probes,
                     active=state["active"], country=state["exitCountry"] if online else None,
-                    frames=self.engine.counters(), timings=dict(self.timings))
+                    frames=self.engine.counters(), timings=dict(self.timings),
+                    dnsHealth=health if online else {})
 
     def stop(self, stage="manual", detail=None):
         with self.lock:

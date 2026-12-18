@@ -30,6 +30,8 @@ from traffic import Traffic, HELLO, elapsed
 
 HEADER_LIMIT = 24 * 1024
 DNS_LIMIT = 64 * 1024
+DNS_IDLE_SECONDS = 10
+DNS_REUSE_TIMEOUT = 1.4
 SETUP_TIMEOUT = 18
 IDLE_TIMEOUT = 120
 MAX_CLIENTS = 64
@@ -54,6 +56,10 @@ class Denied(ValueError):
 
 class ProxyAuthDenied(Denied):
     pass
+
+
+class _ResponseEnded(Denied):
+    """The authenticated peer closed before the requested frame was complete."""
 
 
 class PolicyDenied(Denied):
@@ -349,6 +355,7 @@ class Session:
         self.tasks = set()
         self.pending_dns: dict[str, _PendingDNS] = {}
         self.dns_idle = None
+        self.dns_reopen = None
         self.dns_reused = 0
         self.pulse_due = None
         self.pulse_hops = None
@@ -559,7 +566,7 @@ class InnerTLS:
                 raise Denied("上游响应长度超限")
             received = await self._do(lambda: self.tls.read(16384))
             if not received:
-                raise Denied("上游响应提前结束")
+                raise _ResponseEnded("上游响应提前结束")
             self.buf.extend(received)
         length = self.buf.index(marker) + len(marker)
         if length > limit:
@@ -639,8 +646,13 @@ def _dns_return(session, tls):
         if pool.pop(writer, None) is not None:
             session.drop(writer)
 
-    pool[writer] = tls, asyncio.get_running_loop().call_later(10, expire)
+    pool[writer] = tls, asyncio.get_running_loop().call_later(DNS_IDLE_SECONDS, expire)
     return True
+
+
+async def _dns_head(tls, request):
+    await tls.request(request)
+    return await tls.until(b"\r\n\r\n", HEADER_LIMIT)
 
 
 async def _dns(session, host, qtype):
@@ -648,28 +660,45 @@ async def _dns(session, host, qtype):
     persistent = session.dns_idle is not None
     if persistent:
         _check_chain(session)
+    connection = "keep-alive" if persistent else "close"
+    req = (f"GET /dns-query?name={host}&type={qtype} HTTP/1.1\r\nHost: {RESOLVER_NAME}\r\n"
+           f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
     tls = _dns_take(session)
-    if tls is None:
-        reader, writer = await _tunnel(session, resolver, 443)
-    else:
-        writer = tls.writer
-        session.dns_reused += 1
+    writer = None
     try:
+        if tls is not None:
+            writer = tls.writer
+            session.dns_reused += 1
+            try:
+                if session.dns_reopen is None:
+                    head = await _dns_head(tls, req)
+                else:
+                    async with asyncio.timeout(DNS_REUSE_TIMEOUT):
+                        head = await _dns_head(tls, req)
+            except (ConnectionError, _ResponseEnded, ssl.SSLEOFError, TimeoutError):
+                # Only a stale idle stream, only before any response header bytes.
+                # A fresh attempt must go through the same chain, within the caller's
+                # existing budget. Authentication and policy failures never retry.
+                if tls.buf or session.closed or not session.dns_reopen or not session.dns_reopen():
+                    raise
+                session.drop(writer)
+                writer = tls = None
         if tls is None:
+            reader, writer = await _tunnel(session, resolver, 443)
             tls = InnerTLS(reader, writer, RESOLVER_NAME)
-        connection = "keep-alive" if persistent else "close"
-        req = (f"GET /dns-query?name={host}&type={qtype} HTTP/1.1\r\nHost: {RESOLVER_NAME}\r\n"
-               f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
-        await tls.request(req)
-        status, headers = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
+            head = await _dns_head(tls, req)
+        status, headers = _parse_headers(head)
         if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
             raise Denied("加密 DNS 不可用")
         answer = json.loads(await tls.body(headers, b"application/dns-json", DNS_LIMIT))
-        if not isinstance(answer, dict) or answer.get("Status") != 0 or answer.get("TC") is not False:
+        if (not isinstance(answer, dict) or type(answer.get("Status")) is not int
+                or answer["Status"] != 0 or answer.get("TC") is not False):
             raise Denied("加密 DNS 未返回完整的成功响应")
         typ = 1 if qtype == "A" else 28
         question = answer.get("Question", [])
-        if (len(question) != 1 or question[0].get("type") != typ
+        if (not isinstance(question, list) or len(question) != 1 or not isinstance(question[0], dict)
+                or type(question[0].get("type")) is not int or question[0]["type"] != typ
+                or not isinstance(question[0].get("name"), str)
                 or _hostname(question[0].get("name"), session.config.regional) != host):
             raise Denied("加密 DNS 问题与目标不匹配")
         records = answer.get("Answer", [])
@@ -677,6 +706,9 @@ async def _dns(session, host, qtype):
             raise Denied("加密 DNS 记录异常")
         addresses = []
         for record in records:
+            if (not isinstance(record, dict) or type(record.get("type")) is not int
+                    or not isinstance(record.get("name"), str) or not isinstance(record.get("data"), str)):
+                raise Denied("加密 DNS 记录异常")
             _hostname(record["name"], session.config.regional)
             if record["type"] == 5:
                 _hostname(record["data"], session.config.regional)
@@ -686,7 +718,7 @@ async def _dns(session, host, qtype):
                     raise Denied("加密 DNS 地址类型错误")
                 addresses.append(ip)
         # Only authenticated, fully framed responses can return to this session.
-        # No DNS result is cached. A failed stream fails the query, with no fallback.
+        # Never cache an answer or downgrade the resolver transport.
         if (persistent and status.startswith(b"HTTP/1.1 ") and
                 all(v.lower() == b"keep-alive" for v in headers.get(b"connection", []))
                 and _dns_return(session, tls)):

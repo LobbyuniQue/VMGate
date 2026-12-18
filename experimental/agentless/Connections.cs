@@ -8,15 +8,17 @@ using System.Windows.Forms;
 
 public sealed partial class Agentless {
     readonly Stopwatch elapsed = new Stopwatch();
-    string startTime="", timingLine="", liveStats="";
+    string startTime="", timingLine="", liveStats="", dnsStats="";
+    TimeSpan onlineAt;
     Button observe, disconnect;
     Form flowForm;
     ListView table;
-    Label count, empty;
+    Label count, empty, dnsLine;
     bool updating;
 
     void RecordStartup(Dictionary<string,object> msg) {
-        startTime=elapsed.Elapsed.TotalSeconds.ToString("0.0")+" 秒";
+        onlineAt=elapsed.Elapsed;
+        startTime=onlineAt.TotalSeconds.ToString("0.0")+" 秒";
         var times=(Dictionary<string,object>)msg["timings"];
         timingLine=String.Format("隔离检查  {0} ms      上游验证  {1} ms      ",times["isolation"],times["upstream"]);
         timingLine+=times.ContainsKey("recheck") ?
@@ -24,7 +26,15 @@ public sealed partial class Agentless {
     }
     void UpdateStats(Dictionary<string,object> msg) {
         liveStats=String.Format("活动 {0}     DNS 应答 {1}     心跳通过 {2}",msg["active"],msg["dns"],msg["probes"]);
-        if(flowForm!=null)count.Text=liveStats;
+        var health=(Dictionary<string,object>)msg["dnsHealth"];
+        var up=elapsed.Elapsed-onlineAt;
+        string ms=health["lastMs"]==null?"等待应答":health["lastMs"]+" ms";
+        dnsStats=String.Format("在线 {0:00}:{1:00}:{2:00}      最近解析  {3}      连接重建尝试  {4}      解析失败  {5}      预热失败  {6}",
+            (int)up.TotalHours,up.Minutes,up.Seconds,ms,health["reopens"],health["servfail"],health["warmFailures"]);
+        if(flowForm!=null) {
+            count.Text=liveStats;
+            dnsLine.Text=dnsStats;
+        }
     }
     void WriteControl(string value) {
         if(worker==null)return;
@@ -42,7 +52,7 @@ public sealed partial class Agentless {
         var old=flowForm;
         flowForm=null;
         if(old!=null)old.Close();
-        table=null;count=empty=null;disconnect=null;
+        table=null;count=empty=dnsLine=null;disconnect=null;
     }
     void ShowFlows() {
         if(worker==null || phase!="online")return;
@@ -53,9 +63,10 @@ public sealed partial class Agentless {
         count=Txt(f,liveStats,339,16,484,30,15,Green,true);
         count.TextAlign=ContentAlignment.MiddleRight;
         Txt(f,timingLine,22,55,805,32,14,Muted);
+        dnsLine=Txt(f,dnsStats,22,86,805,32,14,Ink);
         table=Place(f,new ListView{View=View.Details,FullRowSelect=true,MultiSelect=false,HideSelection=false,
             HeaderStyle=ColumnHeaderStyle.Nonclickable,BorderStyle=BorderStyle.FixedSingle,
-            AccessibleName="当前和最近的网页连接"},22,100,802,283);
+            AccessibleName="当前和最近的网页连接"},22,124,802,259);
         table.Columns.Add("域名",Px(215));
         table.Columns.Add("目标 IP",Px(148));
         table.Columns.Add("端口",Px(54));
@@ -63,7 +74,7 @@ public sealed partial class Agentless {
         table.Columns.Add("建立耗时",Px(98));
         table.Columns.Add("上传",Px(90));
         table.Columns.Add("下载",Px(90));
-        empty=Txt(f,"等待本次会话的网页连接…",24,209,796,50,16,Muted);
+        empty=Txt(f,"等待本次会话的网页连接…",24,222,796,50,16,Muted);
         empty.BackColor=Color.White;
         empty.TextAlign=ContentAlignment.MiddleCenter;
         empty.BringToFront();
@@ -84,7 +95,7 @@ public sealed partial class Agentless {
         f.FormClosed+=delegate {
             if(flowForm==f) {
                 flowForm=null;
-                table=null;count=empty=null;disconnect=null;
+                table=null;count=empty=dnsLine=null;disconnect=null;
                 if(worker!=null)WriteControl("-");
                 if(!IsDisposed)observe.Focus();
             }
