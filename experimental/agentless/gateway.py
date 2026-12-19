@@ -11,7 +11,7 @@ from deploy import identity
 import link_guard
 import settings
 
-from . import changes
+from . import changes, pulse
 from .binding import IsolationError, private_net
 from .ingress import SwitchEngine
 
@@ -23,7 +23,8 @@ def strict_config(binding, source):
     cfg = settings.validate(dict(settings.DEFAULT, interfaceAlias=binding.device,
                                  listenIp=binding.service, guestIp=binding.guest,
                                  upstream=source["upstream"], secondHop=source.get("secondHop"),
-                                 blockRegions=True, allowedRuleIds=[], claudeEch=False, customRules=[]))
+                                 blockRegions=True, allowedRuleIds=[], claudeEch=False, customRules=[]),
+                            proxy_listener=False)  # Pipe ingress has no classic host listener.
     if not cfg["upstream"]["port"]:
         raise IsolationError("档案还没有设置第一跳代理端口。")
     host = cfg["upstream"]["host"]
@@ -213,10 +214,7 @@ class Gateway:
             due = stamp + (1 if first else link_guard.HEARTBEAT)
             start = stamp if first else due
             if socks and not first:
-                # The first hop can reply immediately. After a slow exit check,
-                # spend the usual pause on preparation before its clock expires.
-                # SOCKS CONNECT still waits for due. No hop deadline is renewed here.
-                start = min(stamp + .25, previous_start + link_guard.HOP_SILENCE - .25)
+                start, due = pulse.schedule(stamp, previous_start)
             if self.stopped.wait(max(0, start-time.monotonic())):
                 return
             previous_start = time.monotonic()
@@ -248,8 +246,10 @@ class Gateway:
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
                     locked=self.stopped.is_set(), cause=self.reason, probes=self.probes,
                     active=state["active"], country=state["exitCountry"] if online else None,
-                    frames=self.engine.counters(), timings=dict(self.timings),
-                    dnsHealth=health if online else {})
+                    frames=self.engine.counters(), timings=dict(self.timings, dhcp=state.get("dhcpMs")),
+                    dhcpStage=state.get("dhcpStage"),
+                    dnsHealth=health if online else {},
+                    pulseHealth=self.engine.pulse_stats.copy() if online else {})
 
     def stop(self, stage="manual", detail=None):
         with self.lock:

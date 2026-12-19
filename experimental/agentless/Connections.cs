@@ -20,17 +20,21 @@ public sealed partial class Agentless {
         onlineAt=elapsed.Elapsed;
         startTime=onlineAt.TotalSeconds.ToString("0.0")+" 秒";
         var times=(Dictionary<string,object>)msg["timings"];
-        timingLine=String.Format("隔离检查  {0} ms      上游验证  {1} ms      ",times["isolation"],times["upstream"]);
+        timingLine=String.Format("隔离 {0} ms    上游 {1} ms    ",times["isolation"],times["upstream"]);
         timingLine+=times.ContainsKey("recheck") ?
-            String.Format("接线前复核  {0} ms      网卡接线  {1} ms",times["recheck"],times["connect"]) : "手动接线";
+            String.Format("接线前复核 {0} ms    接线 {1} ms",times["recheck"],times["connect"]) : "手动接线";
+        if(times["dhcp"]!=null) timingLine+="    DHCP "+times["dhcp"]+" ms";
     }
     void UpdateStats(Dictionary<string,object> msg) {
-        liveStats=String.Format("活动 {0}     DNS 应答 {1}     心跳通过 {2}",msg["active"],msg["dns"],msg["probes"]);
+        var pulse=(Dictionary<string,object>)msg["pulseHealth"];
+        liveStats=String.Format("活动 {0}    解析成功 {1}    心跳通过 {2}    备用 {3}/{4}",
+            msg["active"],msg["dns"],msg["probes"],pulse["reserved"],pulse["started"]);
         var health=(Dictionary<string,object>)msg["dnsHealth"];
         var up=elapsed.Elapsed-onlineAt;
         string ms=health["lastMs"]==null?"等待应答":health["lastMs"]+" ms";
-        dnsStats=String.Format("在线 {0:00}:{1:00}:{2:00}      最近解析  {3}      连接重建尝试  {4}      解析失败  {5}      预热失败  {6}",
-            (int)up.TotalHours,up.Minutes,up.Seconds,ms,health["reopens"],health["servfail"],health["warmFailures"]);
+        dnsStats=String.Format("在线 {0:00}:{1:00}:{2:00}    最近解析 {3}    重建尝试 {4}    解析失败 {5}    超时 {6}    预热失败 {7}    备用选用 {8}",
+            (int)up.TotalHours,up.Minutes,up.Seconds,ms,health["reopens"],health["servfail"],health["timeouts"],
+            health["warmFailures"],pulse["selected"]);
         if(flowForm!=null) {
             count.Text=liveStats;
             dnsLine.Text=dnsStats;

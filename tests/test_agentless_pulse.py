@@ -22,6 +22,7 @@ class PulseTests(unittest.IsolatedAsyncioTestCase):
         self.engine = ingress.SwitchEngine.__new__(ingress.SwitchEngine)
         self.engine._session = self.live
         self.engine._probes = set()
+        self.engine.pulse_stats = dict(started=0, reserved=0, selected=0)
         self.engine._snapshot = Mock()
         self.due = time.monotonic() + 1
         self.previous = dict(firstHop=self.due-3.85, secondHop=self.due-1.85)
@@ -85,6 +86,7 @@ class PulseTests(unittest.IsolatedAsyncioTestCase):
     async def test_reserve_completes_under_the_same_clock_with_one_request(self):
         self.accelerated()
         await asyncio.wait_for(self.beat(), .5)
+        self.assertEqual(self.engine.pulse_stats, dict(started=1, reserved=1, selected=1))
         self.assertEqual(self.tunnel.await_count, 2)
         self.assertEqual(len(self.endpoints), 1)
         self.assertEqual(self.endpoints[0].index, 2)
@@ -224,6 +226,7 @@ class PulseTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.06)
         self.release.set()
         await t
+        self.assertEqual(self.engine.pulse_stats, dict(started=1, reserved=0, selected=0))
         self.assertEqual(len(self.legs), 1)
         self.endpoints[0].request.assert_awaited_once()
         self.check_cleanup()

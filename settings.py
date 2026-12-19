@@ -122,7 +122,7 @@ def selected_rule_ids(value, previous):
     return normalize_ids(value)
 
 
-def validate(value, previous=None, *, second_hop=False):
+def validate(value, previous=None, *, second_hop=False, proxy_listener=True):
     if not isinstance(value, dict) or not isinstance(value.get("upstream"), dict):
         raise ValueError("提交的配置不完整。")
     alias = string(value.get("interfaceAlias"), "网卡名", 160).strip()
@@ -167,7 +167,7 @@ def validate(value, previous=None, *, second_hop=False):
         address = None
     if address and (address.is_unspecified or address.is_multicast):
         raise ValueError("上游主机必须是可连接的单播地址。")
-    if upstream["port"] == lport and (host in (listen,"localhost") or (address and address.is_loopback)):
+    if proxy_listener and upstream["port"] == lport and (host in (listen,"localhost") or (address and address.is_loopback)):
         raise ValueError("上游指向网关自身，会形成循环。")
     pw = string(up.get("password", ""), "上游口令", 1024)
     if previous and not pw and not up.get("clearPassword") and not value.get("clearPassword"):
@@ -200,7 +200,8 @@ def validate(value, previous=None, *, second_hop=False):
             raise ValueError("第二跳需要公网 IP。")
         old = (previous or {}).get("secondHop")
         second_cfg = validate({**value, "secondHop": None, "upstream": second, "prefixLength": prefix},
-                              {"upstream": old, "prefixLength": prefix} if old else None, second_hop=True)
+                              {"upstream": old, "prefixLength": prefix} if old else None,
+                              second_hop=True, proxy_listener=proxy_listener)
         second = second_cfg["upstream"]
         if second["host"] == upstream["host"] and second["port"] == upstream["port"]:
             raise ValueError("两跳不能指向同一代理端口。")

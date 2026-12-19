@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import core
-from experimental.agentless import gateway, ingress
+from experimental.agentless import gateway, ingress, pulse
 from experimental.agentless import __main__ as ui
 from test_strict_core import strict_session, output_stream
 
@@ -330,7 +330,72 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(good[3] & 15, 0)
         self.assertGreaterEqual(self.group.dns_metrics["lastMs"], 0)
         self.assertEqual(self.group.dns_metrics["servfail"], 1)
+        self.assertEqual(self.group.dns_metrics["answers"], 1)
         self.assertEqual(list(self.group.leases), ["example.com"])
+
+    async def test_held_prime_never_delays_local_policy_or_malformed_questions(self):
+        wait = asyncio.get_running_loop().create_future()
+        self.group.priming = wait
+        requests = [question("example." + suffix) for suffix in ("cn", "hk", "mo")]
+        requests += [question("example.org", n) for n in (28, 64, 65, 16)]
+        replies = await asyncio.wait_for(asyncio.gather(
+            *(self.group.answer(req, self.peer) for req in requests + [b"bad"])), .4)
+        self.assertEqual([x[3] & 15 for x in replies[:-1]], [5, 5, 5, 0, 0, 0, 5])
+        self.assertIsNone(replies[-1])
+        self.assertFalse(wait.done() or self.group.leases or self.group.dns_timeouts)
+        self.tunnel.assert_not_awaited()
+
+    def tcp_dns(self):
+        stream = asyncio.StreamReader()
+        req = question()
+        stream.feed_data(len(req).to_bytes(2, "big") + req)
+        stream.feed_eof()
+        writer = Mock()
+        writer.get_extra_info.side_effect = {"sockname": ("", 53), "peername": self.peer}.get
+        writer.drain = AsyncMock()
+        return stream, writer
+
+    async def test_dns_tcp_deadline_preserves_room_for_servfail_and_drops_late_lease(self):
+        stream, writer = self.tcp_dns()
+        self.group.priming = asyncio.get_running_loop().create_future()
+        async def hold(*args):
+            await asyncio.Event().wait()
+        self.tunnel.side_effect = hold
+        with (patch.object(ingress.web, "TCP_BUDGET", .35),
+              patch.object(ingress.web, "DNS_WRITE_MARGIN", .25)):
+            await ingress.web.WebEngine._incoming(self.gate, self.s, stream, writer)
+        writer.write.assert_called_once()
+        self.assertEqual(writer.write.call_args.args[0][5] & 15, 2)
+        self.assertEqual(self.group.dns_timeouts, 1)
+        self.assertEqual(self.group.dns_metrics["servfail"], 1)
+        self.assertFalse(self.group.leases or self.s.pending_dns or self.group.priming.done())
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_expired_dns_does_not_dial_or_grant_even_if_resolver_ignores_timeout(self):
+        now = asyncio.get_running_loop().time()
+        response = await self.group.answer(question(), self.peer, deadline=now)
+        self.assertEqual(response[3] & 15, 2)
+        self.tunnel.assert_not_awaited()
+        async def ignores_cancel(*args):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return ["8.8.8.8"]
+        with patch.object(core, "_resolve", side_effect=ignores_cancel):
+            response = await self.group.answer(question(), self.peer, deadline=now + .1)
+        self.assertEqual(response[3] & 15, 2)
+        self.assertEqual(self.group.dns_timeouts, 2)
+        self.assertFalse(self.group.leases)
+
+    async def test_tcp_framing_timeout_is_separate_from_dns_servfail(self):
+        _, writer = self.tcp_dns()
+        with patch.object(ingress.web, "TCP_BUDGET", .04), self.assertRaises(TimeoutError):
+            await ingress.web.WebEngine._incoming(self.gate, self.s, asyncio.StreamReader(), writer)
+        self.assertEqual(self.group.dns_timeouts, 1)
+        self.assertEqual(self.group.dns_metrics["servfail"], 0)
+        writer.write.assert_not_called()
+        self.tunnel.assert_not_awaited()
+        self.assertFalse(self.group.leases)
 
     async def test_timer_is_not_a_second_lease_or_reconnect(self):
         self.group.lease = 0
@@ -443,14 +508,21 @@ class RecoveryStatus(unittest.TestCase):
     def test_slow_check_prepares_next_socks_stream_before_first_hop_expires(self):
         # The actual slow check took 4.466 s. Only 34 ms remained to start
         # the next first-hop CONNECT before hitting the original 4.5 s limit.
-        for duration in (4.466, 4.12, 2.9):
+        for duration in (4.466, 4.12, 2.95, 2.9, 2.72, 1.1):
             with self.subTest(duration=duration):
                 calls, gate = self.exercise_pacing("socks5", duration)
                 self.assertEqual(len(calls), 2)
                 elapsed = calls[1][0] - calls[0][0]
                 self.assertLess(elapsed, gateway.link_guard.HOP_SILENCE)
-                self.assertAlmostEqual(elapsed, max(duration, min(duration + .25, 4.25)))
-                self.assertAlmostEqual(calls[1][1] - calls[0][0], duration + gateway.link_guard.HEARTBEAT)
+                self.assertGreaterEqual(elapsed + 1e-6, duration)
+                self.assertLessEqual(elapsed, duration + .250001)
+                if duration <= 2.9:
+                    self.assertLess(elapsed + pulse.GREETING_WAIT + pulse.MIN_FIRST_MARGIN,
+                                    gateway.link_guard.HOP_SILENCE)
+                else:
+                    self.assertAlmostEqual(elapsed, duration)
+                self.assertAlmostEqual(calls[1][1] - calls[1][0], 1.75)
+                self.assertLessEqual(calls[1][1] - calls[0][0], duration + 2.000001)
                 self.assertEqual(gate.probes, 1)
 
     def test_pacing_preserves_non_socks_due_and_refuses_late_success(self):

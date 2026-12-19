@@ -135,6 +135,27 @@ class Isolation(unittest.TestCase):
         with self.assertRaises(binding.IsolationError):
             ui.route(dict(proxy="local", port=3128), self.target)
 
+    def test_only_listenerless_pipe_can_use_local_port_matching_classic_default(self):
+        self.source["upstream"]["port"] = settings.DEFAULT["listenPort"]
+        with self.assertRaisesRegex(ValueError, "循环"):
+            settings.validate(self.source)
+        cfg = core.Config.read(gateway.strict_config(self.target, self.source))
+        self.assertEqual(cfg.upstream_port, settings.DEFAULT["listenPort"])
+        self.assertTrue(cfg.regional and cfg.second)
+        self.source["upstream"]["host"] = self.target.service
+        with self.assertRaises(binding.IsolationError):
+            gateway.strict_config(self.target, self.source)
+
+    def test_invalid_manual_input_identifies_the_form_without_disclosing_values(self):
+        fixed = dict(scheme="http-basic", host="8.8.8.8", port=3128, username="private-name", password="")
+        for change, hint in (({}, "HTTP Basic"), ({"host":"192.168.11.9"}, "公网 IP"),
+                             ({"host":"fd00::1"}, "公网 IP"), ({"port":65536}, "端口")):
+            with self.assertRaises(ui.RouteError) as err:
+                ui.route(dict(proxy="dual", fixed=dict(fixed, **change), port=12345), self.target)
+            self.assertEqual(err.exception.field, "fixed")
+            self.assertIn(hint, str(err.exception))
+            self.assertNotIn("private-name", str(err.exception))
+
     def test_read_only_matching_profile(self):
         cfg = self.file.with_name("config.json")
         meta = cfg.with_name("g7.json")
@@ -170,21 +191,24 @@ class Isolation(unittest.TestCase):
 
 
 class PipeFraming(unittest.IsolatedAsyncioTestCase):
-    async def test_early_request_joins_preparation_and_rechecks_after_lock(self):
+    question = b"\x04\xd2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03org\x00\x00\x01\x00\x01"
+
+    async def test_early_request_rechecks_after_lock_without_waiting_for_warmup(self):
         from unittest.mock import AsyncMock, Mock
         session = core.Session(Mock())
         group = ingress.PipeIngress(Mock(), session)
         done = asyncio.Event()
         group.priming = asyncio.create_task(done.wait())
-        with (patch.object(group, "valid", side_effect=[True, False]),
-              patch.object(core, "_resolve", new_callable=AsyncMock) as lookup):
-            op = asyncio.create_task(group.answer(b"data", ("guest", 1053)))
-            await asyncio.sleep(0)
-            self.assertFalse(op.done())
+        try:
+            with (patch.object(group, "valid", side_effect=[True, False]),
+                  patch.object(core, "_resolve", new_callable=AsyncMock) as lookup):
+                self.assertIsNone(await asyncio.wait_for(group.answer(self.question, ("guest", 1053)), .5))
+                lookup.assert_awaited_once_with(session, "example.org")
+                self.assertFalse(group.priming.done())
+                self.assertFalse(group.leases)
+        finally:
             done.set()
-            self.assertIsNone(await op)
-            lookup.assert_not_awaited()
-            self.assertFalse(group.leases)
+            await group.priming
 
     async def test_client_timeout_does_not_cancel_shared_preparation(self):
         from unittest.mock import Mock, AsyncMock
@@ -193,10 +217,14 @@ class PipeFraming(unittest.IsolatedAsyncioTestCase):
         done = asyncio.Event()
         group.priming = asyncio.create_task(done.wait())
         with (patch.object(group, "valid", return_value=True),
-              patch.object(ingress, "PRIME_WAIT", .002),
-              patch.object(ingress.web.Ingress, "answer", new_callable=AsyncMock) as respond):
-            await asyncio.wait_for(group.answer(b"request", ("guest", 1053)), 1)
-            respond.assert_awaited_once_with(b"request", ("guest", 1053))
+              patch.object(core, "_resolve", new_callable=AsyncMock) as lookup):
+            async def block(*args):
+                await asyncio.Event().wait()
+            lookup.side_effect = block
+            deadline = asyncio.get_running_loop().time() + .04
+            response = await group.answer(self.question, ("guest", 1053), deadline=deadline)
+            self.assertEqual(response[3] & 15, 2)
+            self.assertEqual(group.dns_timeouts, 1)
             self.assertFalse(group.priming.done())
             done.set()
             await group.priming
@@ -257,6 +285,24 @@ class PipeFraming(unittest.IsolatedAsyncioTestCase):
             await group._pump()
             group.engine._lost_proxy.assert_called_once()
             self.assertEqual(before, (group.ack, group.lease))
+
+    async def test_dhcp_diagnostics_cannot_open_or_renew_any_lease(self):
+        from unittest.mock import Mock
+        for number, stage in ((2, "offered"), (6, "nak"), (5, "waiting")):
+            group = ingress.PipeIngress(Mock(), Mock())
+            group.ready = True
+            group.counter = 1
+            group.ack = start = time.monotonic()
+            group.process = Mock()
+            group.process.stdout = data = asyncio.StreamReader()
+            data.feed_data(ingress.HEADER.pack(b"B", number, 0))
+            data.feed_eof()
+            await group._pump()
+            self.assertEqual(group.dhcp_stage, stage)
+            self.assertEqual(group.ack, start)
+            self.assertFalse(group.lease or group.leases)
+            self.assertEqual(group.engine._snapshot.call_count, int(number != 5))
+            self.assertIn("90 秒", ui.explain("switch." + (stage if number != 5 else "address")))
 
     def test_guest_ad_request_is_not_proof(self):
         body = b"\x07example\x03com\x00\x00\x01\x00\x01"

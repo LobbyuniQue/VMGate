@@ -10,6 +10,11 @@ import (
 )
 
 const leaseSeconds = 60
+const (
+	dhcpOffer byte = 2
+	dhcpAck   byte = 5
+	dhcpNak   byte = 6
+)
 
 var be = binary.BigEndian
 var allHosts = []byte{255, 255, 255, 255, 255, 255}
@@ -64,11 +69,11 @@ func (l lan) arp(p []byte) []byte {
 
 // RFC 2131/2132. Discard ambiguous requests and never provide routers,
 // routes, search domains, proxy settings, or any other DNS server.
-func (l lan) offer(p []byte) (reply []byte, ack bool) {
+func (l lan) offer(p []byte) (reply []byte, message byte) {
 	if len(p) < 244 || p[0] != 1 || p[1] != 1 || p[2] != 6 || p[3] != 0 ||
 		!bytes.Equal(p[24:28], unset) || !bytes.Equal(p[28:34], l.client) ||
 		!bytes.Equal(p[236:240], []byte{99, 130, 83, 99}) {
-		return nil, false
+		return nil, 0
 	}
 	options := p[240:]
 	var typ byte
@@ -85,49 +90,49 @@ func (l lan) offer(p []byte) (reply []byte, ack bool) {
 			continue
 		}
 		if len(options) == 0 || len(options) < int(options[0])+1 {
-			return nil, false
+			return nil, 0
 		}
 		value := options[1 : 1+int(options[0])]
 		options = options[len(value)+1:]
 		switch k {
 		case 53:
 			if typ != 0 || len(value) != 1 || (value[0] != 1 && value[0] != 3) {
-				return nil, false
+				return nil, 0
 			}
 			typ = value[0]
 		case 50:
 			if requested != nil || len(value) != 4 {
-				return nil, false
+				return nil, 0
 			}
 			requested = value
 		case 54:
 			if server != nil || len(value) != 4 {
-				return nil, false
+				return nil, 0
 			}
 			server = value
 		case 52:
-			return nil, false
+			return nil, 0
 		}
 	}
 	if !ended || typ == 0 || (server != nil && !bytes.Equal(server, l.service)) {
-		return nil, false
+		return nil, 0
 	}
-	kind := byte(2) // offer
+	kind := dhcpOffer
 	if typ == 3 {
 		addr := p[12:16]
 		if requested != nil {
 			if !bytes.Equal(addr, unset) {
-				return nil, false
+				return nil, 0
 			}
 			addr = requested
 		}
 		if bytes.Equal(addr, unset) {
-			return nil, false
+			return nil, 0
 		}
 		if bytes.Equal(addr, l.clientIP) {
-			kind = 5
+			kind = dhcpAck
 		} else {
-			kind = 6
+			kind = dhcpNak
 		}
 	}
 	out := make([]byte, 240, 300)
@@ -138,14 +143,14 @@ func (l lan) offer(p []byte) (reply []byte, ack bool) {
 	copy(out[236:], p[236:240])
 	out = append(out, 53, 1, kind, 54, 4)
 	out = append(out, l.service...)
-	if kind != 6 {
+	if kind != dhcpNak {
 		copy(out[16:20], l.clientIP)
 		out = append(out, 51, 4, 0, 0, 0, leaseSeconds, 1, 4, 255, 255, 255, 0, 6, 4)
 		out = append(out, l.service...)
 	}
 	out = append(out, 255)
 	out = append(out, make([]byte, 300-len(out))...)
-	return l.datagram(allHosts, allIPv4, 67, 68, out), kind == 5
+	return l.datagram(allHosts, allIPv4, 67, 68, out), kind
 }
 
 func checksum(b []byte) uint16 {
@@ -190,7 +195,7 @@ func (l lan) datagram(mac, addr []byte, from, to uint16, payload []byte) []byte 
 
 type incoming struct {
 	reply []byte
-	ack   bool
+	dhcp  byte
 	tcp   []byte
 	dns   []byte
 	src   uint16
@@ -232,7 +237,7 @@ func (l lan) parse(b []byte, online bool) (in incoming) {
 		}
 		if src == 68 && dst == 67 && (fromClient || bytes.Equal(ip[12:16], unset)) &&
 			(toService || bytes.Equal(ip[16:20], allIPv4)) {
-			in.reply, in.ack = l.offer(ip[28:])
+			in.reply, in.dhcp = l.offer(ip[28:])
 			return
 		}
 	}

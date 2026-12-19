@@ -1,4 +1,5 @@
 """Private child of the Windows preview. No HTTP control port or saved VM state."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,19 +20,40 @@ from .binding import Binding, IsolationError, local_file
 from .gateway import Gateway, verify_adapter
 
 
+class RouteError(IsolationError):
+    """Fixed UI field and wording only. Never echo a submitted value."""
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
+
+
 def route(request, target):
     """Use only the explicit source. No automatic discovery or fallback."""
     if request["proxy"] in ("dual", "https"):
         data = request["fixed"]
         remote = dict(scheme=data["scheme"], host=data["host"], port=data["port"],
                       username=data["username"], password=data["password"])
+        try:
+            ip = ipaddress.ip_address(remote["host"])
+        except ValueError:
+            ip = None
+        if (not ip or not isinstance(remote["host"], str) or not ip.is_global or ip.is_multicast
+                or getattr(ip, "ipv4_mapped", None) or "%" in remote["host"]):
+            raise RouteError("fixed", "请重填固定代理，使用境外公网 IP，不能填写内网地址或域名。")
+        if type(remote["port"]) is not int or not 1 <= remote["port"] <= 65535:
+            raise RouteError("fixed", "请重填固定代理端口，范围为 1 至 65535。")
+        user, password = remote["username"], remote["password"]
+        if remote["scheme"] == "http-basic" and not (user and password):
+            raise RouteError("fixed", "HTTP Basic 需要用户名和密码，请重填第二跳。")
+        if bool(user) != bool(password) or ":" in user:
+            raise RouteError("fixed", "请同时填写用户名和密码，用户名不能带冒号。")
         if request["proxy"] == "https":
             if remote["scheme"] != "https":
                 raise IsolationError("固定单跳必须使用 HTTPS。")
             return dict(settings.DEFAULT, upstream=remote)
         port = request["port"]
         if type(port) is not int or not 1 <= port <= 65535:
-            raise IsolationError("请填写宿主机 HTTP 代理端口。")
+            raise RouteError("port", "请填写宿主机 HTTP 代理端口。")
         return dict(settings.DEFAULT, upstream=dict(settings.DEFAULT["upstream"], port=port),
                     secondHop=remote)
     if request["proxy"] != "profile":
@@ -59,7 +81,9 @@ def explain(cause):
         return identity.AdapterError.messages[cause[3:]]
     if cause.startswith("switch."):
         return {
-            "switch.address": "90 秒内未取得新地址。请检查自动获取 IPv4 和 DNS，再重新验证。",
+            "switch.address": "90 秒内未收到有效 DHCP 请求。请检查虚拟网线和自动获取 IPv4、DNS，再重新验证。",
+            "switch.offered": "已提供地址，90 秒内未完成租约。请检查来宾 DHCP，重新验证后在来宾运行 ipconfig /renew。",
+            "switch.nak": "来宾请求了旧地址，90 秒内未取得新租约。请改为自动获取地址，再重新验证并接线。",
             "switch.lease": "来宾地址续租超时。请检查来宾 DHCP 和网卡状态，再重新验证。",
             "switch.control": "网卡组件未及时回应。请检查宿主机负载，再重新验证。",
             "switch.queue": "网卡组件接收队列已满。请检查宿主机负载，再重新验证。",
@@ -155,7 +179,14 @@ def run(request, binary, digest):
              vmnet=number)
         cable.connect(machine, allowed)
 
-    gate = Gateway(target, route(request, target), binary, digest)
+    try:
+        gate = Gateway(target, route(request, target), binary, digest)
+    except IsolationError:
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError):
+        if request.get("proxy") == "profile":
+            raise RouteError("profile", "档案不可用。请选择本机同一用户保存的有效代理配置。") from None
+        raise RouteError("fixed", "请重填固定代理，检查协议、公网 IP、端口和凭据格式。") from None
     try:
         watching = threading.Event()
         threading.Thread(target=watch_owner, args=(gate, watching), daemon=True).start()
@@ -176,14 +207,21 @@ def run(request, binary, digest):
                 if state["open"]:
                     send("online", f"来宾 {target.guest}    DNS {target.service}    出口 {state['country']}",
                          probes=state["probes"], active=state["active"],
-                         dns=state["frames"][2], timings=state["timings"],
+                         dns=state["dnsHealth"]["answers"], timings=state["timings"],
+                         pulseHealth=state["pulseHealth"],
                          dnsHealth=state["dnsHealth"])
-                elif state["waiting"] and auto:
-                    send("leasing", f"正在等待 VMnet{number} 的新地址。旧地址不能通网，90 秒内无新租约将关闭网关。",
-                         vmnet=number)
                 elif state["waiting"]:
-                    send("waiting", f"现在请在 VMware 连接 VMnet{number} 网卡。若已连接，请重新接线或在来宾运行 ipconfig /renew。限时 90 秒。",
-                         vmnet=number)
+                    step = state["dhcpStage"]
+                    if step == "offered":
+                        text = "已提供地址，等待来宾确认。若一直停在此处，请在来宾运行 ipconfig /renew。"
+                    elif step == "nak":
+                        text = "已拒绝旧地址，等待重新申请。请确认来宾已设为自动获取 IPv4 和 DNS。"
+                    elif auto:
+                        text = f"VMnet{number} 已接线，等待来宾申请地址。请检查来宾是否自动获取 IPv4 和 DNS。"
+                    else:
+                        text = f"请在 VMware 连接 VMnet{number} 网卡。若已连接，请重新接线或在来宾运行 ipconfig /renew。"
+                    send("leasing" if auto or step in ("offered", "nak") else "waiting",
+                         text + "限时 90 秒。", vmnet=number)
                 else:
                     send("checking", "正在复核通行条件。")
             if state["open"] and watching.is_set() and time.monotonic() >= refresh_at:
@@ -216,6 +254,8 @@ def main():
             raise ValueError()
         run(json.loads(data), binary, DIGEST)
         return 0
+    except RouteError as exc:
+        send("error", str(exc), field=exc.field)
     except (identity.IdentityError, IsolationError, link_guard.Unavailable) as exc:
         send("error", str(exc))
     except core.ProbeError as exc:
@@ -225,7 +265,7 @@ def main():
     except core.Denied:
         send("error", "网关开启失败。请检查代理、出口地区和网卡占用。")
     except (ValueError, KeyError, TypeError, AttributeError):
-        send("error", "档案不可用。请选择本机同一用户保存的有效代理配置。")
+        send("error", "请求格式有误，请重新选择虚拟机和链路。")
     except (OSError, subprocess.SubprocessError):
         send("error", "读取失败。请检查本地文件、VMware 运行状态和访问权限。")
     except Exception:

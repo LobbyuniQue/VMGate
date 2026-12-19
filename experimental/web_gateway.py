@@ -16,6 +16,9 @@ TTL = 30
 MAX_LEASES = 512
 MAX_PENDING = 24
 HEADER = struct.Struct("!6H")
+DNS_BUDGET = 7.0
+TCP_BUDGET = 8.0
+DNS_WRITE_MARGIN = .25
 
 
 def domain(value):
@@ -97,6 +100,7 @@ class Ingress:
         self.udp = None
         self.ready = False
         self.pending = 0
+        self.dns_timeouts = 0
         self.timer = None
         self.active_once = False
         self.bound_at = None
@@ -138,7 +142,11 @@ class Ingress:
         if self.leases.get(host, 0) <= time.monotonic():
             raise core.PolicyDenied("未取得本次会话的域名解析记录，已拒绝")
 
-    async def answer(self, data, peer):
+    async def answer(self, data, peer, *, deadline=None):
+        loop = asyncio.get_running_loop()
+        limit = loop.time() + DNS_BUDGET
+        if deadline is not None:
+            limit = min(limit, deadline)
         if not self.valid(peer):
             return
         try:
@@ -149,9 +157,15 @@ class Ingress:
         try:
             target = domain(name)
             if typ == 1:
-                async with asyncio.timeout(7):
+                if loop.time() >= limit:
+                    raise TimeoutError
+                async with asyncio.timeout_at(limit):
                     # Mixed A/AAAA sets must pass as a whole, including here.
                     await core._resolve(self.session, target)
+                # Reject a late result even if the event loop ran the resolver
+                # callback before its overdue timeout callback.
+                if loop.time() >= limit:
+                    raise TimeoutError
                 if not self.valid(peer):
                     return
                 self.leases[target] = time.monotonic() + TTL
@@ -163,7 +177,10 @@ class Ingress:
                 code = 5
         except core.PolicyDenied:
             code = 5
-        except (ValueError, OSError, EOFError, TimeoutError):
+        except TimeoutError:
+            self.dns_timeouts += 1
+            code = 2
+        except (ValueError, OSError, EOFError):
             code = 2
         if not self.valid(peer):
             return
@@ -176,8 +193,10 @@ class Ingress:
         if self.pending >= MAX_PENDING or not self.valid(peer) or len(data) > 1232:
             return
 
+        deadline = asyncio.get_running_loop().time() + DNS_BUDGET
+
         async def send():
-            response = await self.answer(data, peer)
+            response = await self.answer(data, peer, deadline=deadline)
             if response and self.valid(peer):
                 self.udp.sendto(response, peer)
 
@@ -293,16 +312,25 @@ class WebEngine(core.Engine):
         group = session.server
         port = writer.get_extra_info("sockname")[1]
         peer = writer.get_extra_info("peername")
-        async with asyncio.timeout(8):
-            if port == group.port("dns"):
-                n = int.from_bytes(await reader.readexactly(2), "big")
-                if not 17 <= n <= 1232:
-                    return
-                response = await group.answer(await reader.readexactly(n), peer)
-                if response and group.valid(peer):
-                    writer.write(len(response).to_bytes(2, "big") + response)
-                    await writer.drain()
-                return
+        if port == group.port("dns"):
+            # Framing and lookup share the TCP deadline. Leave time to send
+            # SERVFAIL instead of silently closing a well-formed request.
+            end = asyncio.get_running_loop().time() + TCP_BUDGET
+            try:
+                async with asyncio.timeout_at(end):
+                    n = int.from_bytes(await reader.readexactly(2), "big")
+                    if not 17 <= n <= 1232:
+                        return
+                    data = await reader.readexactly(n)
+                    response = await group.answer(data, peer, deadline=end - DNS_WRITE_MARGIN)
+                    if response and group.valid(peer):
+                        writer.write(len(response).to_bytes(2, "big") + response)
+                        await writer.drain()
+            except TimeoutError:
+                group.dns_timeouts += 1
+                raise
+            return
+        async with asyncio.timeout(TCP_BUDGET):
             if port == group.port("tls"):
                 record, body = await core._read_hello(reader)
                 # Without explicit CONNECT we cannot authenticate the inner

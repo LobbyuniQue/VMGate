@@ -12,6 +12,21 @@ MIN_WAIT = 1.0
 FIRST_MARGIN = .20
 MIN_FIRST_MARGIN = .04
 SECOND_MARGIN = 2.0
+PREPARE_PAUSE = .25
+
+
+def schedule(verified, previous_start):
+    """Spend idle time before spending the next SOCKS greeting window.
+
+    A fixed post-check pause drifts past the point at which a normal greeting
+    can beat a speculative dial. Leave one greeting and scheduling headroom
+    before the *previous* first-hop deadline. Never overlap two probes.
+    """
+    latest = previous_start + link_guard.HOP_SILENCE - GREETING_WAIT - 2 * MIN_FIRST_MARGIN
+    start = max(verified, min(verified + PREPARE_PAUSE, latest))
+    # Advance CONNECT and its timeout by precisely the idle time saved.
+    due = start + (link_guard.HEARTBEAT - PREPARE_PAUSE)
+    return start, due
 
 
 def _delay(probe, now):
@@ -49,8 +64,9 @@ def _superseded_timeout(task, greeted, previous, peer):
             <= time.monotonic() < peer.pulse_due + link_guard.HEARTBEAT_TIMEOUT)
 
 
-async def verify(probe):
+async def verify(probe, stats):
     """Only for SwitchEngine heartbeats. No guest requests ever race."""
+    stats["started"] += 1
     now = time.monotonic()
     delay = _delay(probe, now)
     if delay < MIN_WAIT:
@@ -89,6 +105,7 @@ async def verify(probe):
             reserve_greeted = asyncio.Event()
             second = asyncio.create_task(_open(reserve, address, reserve_greeted.set))
             attempts[second] = reserve
+            stats["reserved"] += 1
         done, pending = await asyncio.wait(attempts, return_when=asyncio.FIRST_COMPLETED)
         if reserve is not None:
             # The silent leg timed out while the confirmed leg was doing TLS.
@@ -113,6 +130,8 @@ async def verify(probe):
             raise core.Denied("网关已关闭")
         # No exit request was sent until now. Never choose between two IPs.
         country = await core._exit_response(probe, winner.result())
+        if attempts[winner] is reserve:
+            stats["selected"] += 1
         probe.pulse_hops = attempts[winner].pulse_hops
         return country
     finally:

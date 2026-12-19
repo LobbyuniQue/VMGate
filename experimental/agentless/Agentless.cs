@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.6")]
+[assembly: System.Reflection.AssemblyVersion("1.4.0.7")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -62,7 +62,7 @@ internal sealed class Lifetime : IDisposable {
 }
 
 public sealed partial class Agentless : Form {
-    const string Version = "v1.4-rc.6";
+    const string Version = "v1.4-rc.7";
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
@@ -258,12 +258,18 @@ public sealed partial class Agentless : Form {
                 AccessibleName="固定代理端口"},306,94,150,28);
             Txt(form,"公网 IP",21,141,108,28,14,Ink);
             var ip=Place(form,new TextBox {MaxLength=64,AccessibleName="固定公网 IP"},137,141,319,30);
-            Txt(form,"用户名（可选）",21,187,115,28,14,Ink);
+            var userLabel=Txt(form,"用户名（可选）",21,187,115,28,14,Ink);
             var user=Place(form,new TextBox {MaxLength=255,AccessibleName="用户名"},137,187,319,30);
-            Txt(form,"密码（可选）",21,233,115,28,14,Ink);
+            var passLabel=Txt(form,"密码（可选）",21,233,115,28,14,Ink);
             var password=Place(form,new TextBox {MaxLength=255,UseSystemPasswordChar=true,
                 AccessibleName="代理密码"},137,233,319,30);
             var error=Txt(form,"",20,271,437,28,14,Danger);
+            scheme.SelectedIndexChanged+=delegate {
+                string suffix=scheme.Text=="HTTP Basic" ? "（必填）" : "（可选）";
+                userLabel.Text="用户名"+suffix;
+                passLabel.Text="密码"+suffix;
+                error.Text="";
+            };
             form.AcceptButton=Btn(form,"使用此代理",20,309,437,43,delegate {
                 System.Net.IPAddress address;
                 int n;
@@ -274,6 +280,11 @@ public sealed partial class Agentless : Form {
                 }
                 if(!int.TryParse(remote.Text,out n) || n<1 || n>65535) {
                     error.Text="代理端口范围为 1 至 65535。";remote.Focus();return;
+                }
+                if(scheme.Text=="HTTP Basic" && (user.Text.Length==0 || password.Text.Length==0)) {
+                    error.Text="HTTP Basic 需要用户名和密码。";
+                    if(user.Text.Length==0)user.Focus(); else password.Focus();
+                    return;
                 }
                 if((user.Text.Length==0)!=(password.Text.Length==0) || user.Text.Contains(":")) {
                     error.Text="请同时填写用户名和密码，用户名不能带冒号。";user.Focus();return;
@@ -469,6 +480,13 @@ public sealed partial class Agentless : Form {
                 startTime,message["probes"],message["active"]) : "";
             if(state=="online") UpdateStats(message);
             ShowState(state,(string)message["detail"],info);
+            if(state=="error" && message.ContainsKey("field")) {
+                switch((string)message["field"]) {
+                    case "fixed": configure.Focus(); break;
+                    case "profile": pickProfile.Focus(); break;
+                    case "port": port.Focus(); break;
+                }
+            }
         } catch(Exception) {
             Halt(false);
             ShowState("locked","无法获取有效状态，已停止网关转发。请重新检查。","");

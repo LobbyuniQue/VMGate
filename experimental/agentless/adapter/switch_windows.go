@@ -25,7 +25,7 @@ import (
 )
 
 // stdin/stdout are inherited anonymous pipes. No externally accessible socket.
-// R=ready, H=controller permit, K=echo, L=DHCP ACK, O=open, D=data, F=FIN,
+// R=ready, H=controller permit, K=echo, B=DHCP progress only, L=DHCP ACK, O=open, D=data, F=FIN,
 // X=close, Q=DNS (id=guest source port), S=shutdown. IDs are per child process.
 const limit = 32768
 const permitLife = 1500 * time.Millisecond
@@ -82,6 +82,7 @@ func (r *relay) wire(b []byte) error {
 
 func (r *relay) receive() error {
 	b := make([]byte, 2048)
+	var progress byte
 	for {
 		n, e := r.port.read(b)
 		if e != nil {
@@ -108,9 +109,14 @@ func (r *relay) receive() error {
 			if e = r.wire(in.reply); e != nil {
 				return e
 			}
-			if in.ack {
+			if in.dhcp == dhcpAck {
 				r.leased.Store((time.Since(r.started) + leaseSeconds*time.Second).Nanoseconds())
 				if e = r.emit('L', 0, nil); e != nil {
+					return e
+				}
+			} else if in.dhcp != 0 && in.dhcp != progress && r.leased.Load() == 0 {
+				progress = in.dhcp
+				if e = r.emit('B', uint32(progress), nil); e != nil {
 					return e
 				}
 			}

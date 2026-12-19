@@ -40,8 +40,8 @@ func TestLeaseIsScopedAndRouterless(t *testing.T) {
 	l := fixture(t)
 	for _, typ := range []byte{1, 3} {
 		req := request(l, typ)
-		response, ack := l.offer(req)
-		if (typ == 3) != ack || len(response) != 342 {
+		response, kind := l.offer(req)
+		if kind != map[byte]byte{1: dhcpOffer, 3: dhcpAck}[typ] || len(response) != 342 {
 			t.Fatal("missing reply")
 		}
 		if checksum(response[14:34]) != 0 || !bytes.Equal(response[42+16:42+20], l.clientIP) {
@@ -67,8 +67,8 @@ func TestLeaseIsScopedAndRouterless(t *testing.T) {
 	}
 	req := request(l, 3)
 	req[len(req)-2] = 222
-	r, ack := l.offer(req)
-	if len(r) == 0 || r[284] != 6 || ack {
+	r, kind := l.offer(req)
+	if len(r) == 0 || r[284] != 6 || kind != dhcpNak {
 		t.Fatal("old subnet was not NAKed")
 	}
 	req = append(req[:len(req)-1], 54, 4, 1, 1, 1, 1, 255)
@@ -143,7 +143,7 @@ func TestRenewalAndAmbiguousRequests(t *testing.T) {
 		t.Fatal("both ciaddr and requested IP were accepted")
 	}
 	renew := append(req[:243:243], 255)
-	if _, ok := l.offer(renew); !ok {
+	if _, kind := l.offer(renew); kind != dhcpAck {
 		t.Fatal("valid renewal rejected")
 	}
 	req = request(l, 3)
