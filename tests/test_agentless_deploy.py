@@ -40,6 +40,15 @@ class Deployment(unittest.TestCase):
     def change(self, restore=False, n=19):
         return offline.configure(self.path, n, self.probe, restore=restore)
 
+    def test_protected_network_records_stop_before_writing_the_vmx(self):
+        with patch.object(offline, "_journal", side_effect=PermissionError("private")):
+            for restore in (False, True):
+                with self.assertRaisesRegex(IsolationError, "原权限") as exc:
+                    self.change(restore)
+                self.assertNotIn("private", str(exc.exception))
+                self.assertEqual(self.path.read_bytes(), BASE)
+        self.probe.assert_not_called()
+
     def test_only_deployed_card_can_be_connected_live(self):
         self.change()
         target = binding.Binding.inspect(self.path, 19)

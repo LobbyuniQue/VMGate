@@ -1,3 +1,3 @@
-"""Windows Workstation preview. Never equivalent to a G7 guest receipt."""
+"""Windows Workstation host mode. Never equivalent to a G7 guest receipt."""
 
-VERSION = "v1.4-rc.7"
+from host_version import VERSION

@@ -11,7 +11,7 @@ _ADAPTER = {"网络适配器", "network adapter"}
 _PAUSE = {"暂停", "pause"}
 _CONNECT = {"连接", "connect"}
 _DISCONNECT = {"断开连接", "断开", "disconnect"}
-_INVALID = "未核实 VMware 网卡菜单。请保持测试机在当前标签页，或取消勾选自动接线。"
+_INVALID = "未核实 VMware 网卡菜单。请保持所选来宾在当前标签页，或取消勾选自动接线。"
 
 
 def caption(text):
@@ -66,7 +66,7 @@ def connect(target, permitted, window=None):
             verify()
             disconnected, action = current_action(menu)
             if not disconnected:
-                raise IsolationError("未能确认已断开原连接。请检查测试机网卡，再重新开启。")
+                raise IsolationError("未能确认已断开原连接。请检查来宾网卡，再重新开启。")
         verify()
         menu.apply(*action)
         verify()

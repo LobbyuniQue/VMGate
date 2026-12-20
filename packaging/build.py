@@ -3,6 +3,7 @@ import argparse
 import ast
 from datetime import datetime
 import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -20,10 +21,12 @@ for directory in (ROOT / "packaging", ROOT):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 import geodb
+import agentless_payload as agentless
 from host_version import VERSION
 
 INDEX = "data/country.vmg"
-DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md")
+DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md",
+        "docs/agentless.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
     "host_version.py", "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
@@ -53,7 +56,7 @@ G7_SOURCE = "experimental/G7Switch.cs"
 def g7_source(root, name):
     source = root / name
     if not source.is_file() or source.resolve() != root.resolve() / name:
-        raise ValueError(f"Missing or redirected Windows G7 source: {name}")
+        raise ValueError(f"Missing or redirected Windows file: {name}")
     return source.read_bytes()
 
 
@@ -72,10 +75,48 @@ def helper_stamp(source, binary):
 
 
 def launcher_stamp(root, binary):
-    files = ("Launcher.cs", "selector.manifest", "win_icon.py")
-    sources = b"".join(hashlib.sha256((root / "packaging" / name).read_bytes()).digest()
-                       for name in files)
+    files = ("packaging/Launcher.cs", "packaging/selector.manifest", "packaging/win_icon.py",
+             *agentless.CONTROLS)
+    sources = agentless.fingerprint({name: g7_source(root, name) for name in files})
     return binary_stamp("VMGate", sources, binary)
+
+
+def adapter_stamp(root, binary):
+    return binary_stamp("VMnet", agentless.sources(root, g7_source), binary)
+
+
+def stage_windows_agentless(dest, go):
+    files = []
+    for name in agentless.MODULES:
+        path = dest / "app" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(g7_source(ROOT, name))
+        files.append(path)
+    binary = dest / agentless.BINARY
+    agentless.compile_adapter(ROOT, go, binary.parent, dest / "adapter-licenses")
+    files.extend(dest / name for name in agentless.licenses(dest, g7_source))
+    files.extend((binary, dest / agentless.DIGEST))
+    return files, adapter_stamp(ROOT, binary.read_bytes())
+
+
+def compile_launcher(dest, artwork, *, standalone=False):
+    csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    entry = "Agentless" if standalone else "VMGateLauncher"
+    exe = "VMGate-Preview.exe" if standalone else "VMGate.exe"
+    subprocess.run([str(csc), "/codepage:65001", "/win32icon:"+str(artwork), "/nologo",
+                    "/target:winexe", "/platform:x64", "/optimize+", "/main:"+entry,
+                    "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+                    "/r:System.Web.Extensions.dll", "/r:System.Security.dll",
+                    "/win32manifest:"+str(ROOT/"packaging/selector.manifest"),
+                    "/out:"+str(dest/exe), str(ROOT/"packaging/Launcher.cs"),
+                    *(str(ROOT/name) for name in agentless.CONTROLS)], check=True)
+
+
+def verify_agentless(dest):
+    check = subprocess.check_output([dest/"runtime/python.exe", "-I", "-B", "-m",
+                                     "experimental.agentless", "--verify"], cwd=dest, timeout=20)
+    if json.loads(check) != {"phase": "verified", "detail": VERSION}:
+        raise ValueError("Packaged Workstation adapter or region index did not verify.")
 
 
 def stage_windows_g7(dest):
@@ -133,7 +174,7 @@ def release_identity(versions):
 # G1/G2 predate the stable host history. G6 is the last guest revision cut on RC.
 G6_HISTORY = ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1", "v1.3-rc.2")
 # G7 ships separately. Only these specific stable releases reuse classic G6.
-HOST_ONLY_STABLE = frozenset({"1.4.0", "1.4.1"})
+HOST_ONLY_STABLE = frozenset({"1.4.0", "1.4.1", "1.5.0"})
 G6_FILES = {
     "guest-windows.ps1": "15743a5075eb8cf227db1554de0344c485f9a129ed94419f822ad0966eb60fcf",
     "linux-setup.sh": "c60c52b576352609ff5d78bf9c20732b933c1c0ca15e3e58b4392975cad35cce",
@@ -227,7 +268,7 @@ def output_folder(out=None):
     return out
 
 
-def build(runtime, out):
+def build(runtime, out, go="go"):
     base, numeric = check_release(ROOT, VERSION)
     print(f"Building {VERSION} from {base}, Windows {numeric}.")
     out = output_folder(out)
@@ -256,19 +297,19 @@ def build(runtime, out):
         (dest/name).parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT/name, dest/name)
     windows_only, stamp = stage_windows_g7(dest)
-    csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    extra, network_stamp = stage_windows_agentless(dest, go)
+    windows_only.extend(extra)
     artwork = out / "VMGate.ico"
     artwork.write_bytes(icon())
-    subprocess.run([str(csc), "/codepage:65001", "/win32icon:"+str(artwork), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-                    "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
-                    "/win32manifest:"+str(ROOT/"packaging/selector.manifest"),
-                    "/out:"+str(dest/"VMGate.exe"), str(ROOT/"packaging/Launcher.cs")], check=True)
+    compile_launcher(dest, artwork)
+    verify_agentless(dest)
     archive = out / "VMGate-Windows-x64.zip"
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in sorted([*app_files, *runtime_files, *windows_only, dest/"VMGate.exe", *(dest/name for name in DOCS)]):
             z.write(path, path.relative_to(out))
         launcher = dest / "VMGate.exe"
         z.getinfo(launcher.relative_to(out).as_posix()).comment = launcher_stamp(ROOT, launcher.read_bytes())
+        z.getinfo(dest.name + "/" + agentless.BINARY).comment = network_stamp
         helper = dest / G7_HELPER
         z.write(helper, helper.relative_to(out))
         z.getinfo(helper.relative_to(out).as_posix()).comment = stamp
@@ -290,6 +331,7 @@ def build(runtime, out):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("runtime", type=Path)
+    p.add_argument("--go", default="go", help="Path to the pinned Go compiler for the Workstation adapter.")
     p.add_argument("--out", type=Path, help="New or empty directory. Defaults to a dated workspace build.")
     args = p.parse_args()
-    build(args.runtime, args.out)
+    build(args.runtime, args.out, args.go)

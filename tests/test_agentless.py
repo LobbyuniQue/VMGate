@@ -171,6 +171,28 @@ class Isolation(unittest.TestCase):
             self.assertEqual(ui.route(request, self.target), self.source)
             self.assertEqual(cfg.read_bytes(), b"{}")
 
+    def test_profile_permission_errors_never_downgrade_g7_to_an_unpaired_profile(self):
+        cfg = self.file.with_name("config.json")
+        cfg.write_bytes(b"{}")
+        request = dict(profile=str(cfg), proxy="profile")
+        with patch.object(settings, "load", return_value=(self.source, "test-only")):
+            self.assertEqual(ui.route(request, self.target), self.source)
+            original = Path.lstat
+
+            def denied(path):
+                if path.name == "g7.json":
+                    raise PermissionError("private profile")
+                return original(path)
+
+            with patch.object(Path, "lstat", denied), self.assertRaises(ui.RouteError) as exc:
+                ui.route(request, self.target)
+            self.assertEqual(exc.exception.field, "profile")
+            self.assertNotIn("private", str(exc.exception))
+        with patch.object(settings, "load", side_effect=PermissionError("private")), self.assertRaises(ui.RouteError) as exc:
+            ui.route(request, self.target)
+        self.assertIn("权限", str(exc.exception))
+        self.assertNotIn("private", str(exc.exception))
+
     def test_manual_stop_terminal_and_guard_deadlines(self):
         gate = gateway.Gateway(self.target, self.source, self.file, "0"*64)
         self.addCleanup(gate.close)

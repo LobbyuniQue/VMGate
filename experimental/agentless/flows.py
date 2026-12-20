@@ -34,10 +34,17 @@ class SwitchTraffic(Traffic):
         return True
 
 
+_STAGES = frozenset(("request", "policy", "ech", "dns", "firstHop", "secondHop", "connect", "transfer"))
+
+
 def visible(view):
     """The bounded, opt-in anonymous-pipe schema excludes headers, paths and rules."""
-    keys = ("id", "host", "ip", "port", "state", "connectMs", "uploaded", "downloaded")
-    rows = [{key: row[key] for key in keys} for row in view["rows"][:24]]
+    keys = ("id", "host", "ip", "port", "state", "connectMs", "firstByteMs", "uploaded", "downloaded")
+    rows = []
+    for row in view["rows"][:24]:
+        item = {key: row[key] for key in keys}
+        item["stage"] = row["stage"] if row["stage"] in _STAGES else None
+        rows.append(item)
     return dict(session=view["session"], rows=rows)
 
 

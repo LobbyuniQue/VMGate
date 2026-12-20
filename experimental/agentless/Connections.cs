@@ -13,7 +13,8 @@ public sealed partial class Agentless {
     Button observe, disconnect;
     Form flowForm;
     ListView table;
-    Label count, empty, dnsLine;
+    Label count, empty, dnsLine, flowDetail;
+    const string FlowHint="选择连接可查看首字节耗时和失败环节。最多显示 24 条网页连接，免 Guest 无法识别来宾进程。";
     bool updating;
 
     void RecordStartup(Dictionary<string,object> msg) {
@@ -56,7 +57,7 @@ public sealed partial class Agentless {
         var old=flowForm;
         flowForm=null;
         if(old!=null)old.Close();
-        table=null;count=empty=dnsLine=null;disconnect=null;
+        table=null;count=empty=dnsLine=flowDetail=null;disconnect=null;
     }
     void ShowFlows() {
         if(worker==null || phase!="online")return;
@@ -82,7 +83,7 @@ public sealed partial class Agentless {
         empty.BackColor=Color.White;
         empty.TextAlign=ContentAlignment.MiddleCenter;
         empty.BringToFront();
-        Txt(f,"只显示本轮最多 24 条网页连接。建立耗时包含代理握手。免安装模式无法识别来宾进程。",22,392,803,29,14,Muted);
+        flowDetail=Txt(f,FlowHint,22,392,803,29,14,Muted);
         disconnect=Btn(f,"断开选中连接",478,441,162,42,delegate {
             if(table.SelectedItems.Count!=1 || !disconnect.Enabled)return;
             string token=(string)table.SelectedItems[0].Tag;
@@ -99,7 +100,7 @@ public sealed partial class Agentless {
         f.FormClosed+=delegate {
             if(flowForm==f) {
                 flowForm=null;
-                table=null;count=empty=dnsLine=null;disconnect=null;
+                table=null;count=empty=dnsLine=flowDetail=null;disconnect=null;
                 if(worker!=null)WriteControl("-");
                 if(!IsDisposed)observe.Focus();
             }
@@ -108,7 +109,27 @@ public sealed partial class Agentless {
         WriteControl("+");
     }
     void UpdateSelection() {
-        if(disconnect!=null)disconnect.Enabled=table.SelectedItems.Count==1 && table.SelectedItems[0].Tag!=null;
+        if(disconnect==null)return;
+        var row=table.SelectedItems.Count==1?table.SelectedItems[0]:null;
+        disconnect.Enabled=row!=null && row.Tag!=null;
+        flowDetail.Text=row==null?FlowHint:row.ToolTipText;
+    }
+    internal static string FlowTiming(Dictionary<string,object> data) {
+        string timing=data["firstByteMs"]==null?"尚无记录":Convert.ToDouble(data["firstByteMs"]).ToString("0.#")+" ms";
+        string stage;
+        switch((string)data["stage"]) {
+            case "dns":stage="域名解析";break;
+            case "connect":stage="建立隧道";break;
+            case "firstHop":stage="第一跳";break;
+            case "secondHop":stage="第二跳";break;
+            case "request":stage="请求检查";break;
+            case "policy":stage="访问策略";break;
+            case "ech":stage="加密主机名检查";break;
+            case "transfer":stage="数据传输";break;
+            default:stage=null;break;
+        }
+        return "隧道首字节 "+timing+(stage==null?"    建立耗时包含代理握手。":"    停止环节  "+stage)+
+            "    HTTPS 首字节可能是握手数据。";
     }
     static string Volume(object size) {
         double n=Convert.ToDouble(size);
@@ -134,6 +155,7 @@ public sealed partial class Agentless {
                     Convert.ToDouble(data["connectMs"]).ToString("0.#")+" ms",
                     Volume(data["uploaded"]),Volume(data["downloaded"])});
                 row.Name=id;
+                row.ToolTipText=FlowTiming(data);
                 if(state=="connecting" || state=="active")row.Tag=id;
                 row.ForeColor=state=="closed" || state=="disconnected"?Muted:row.Tag!=null?Green:Danger;
                 table.Items.Add(row);

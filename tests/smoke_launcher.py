@@ -1,4 +1,4 @@
-"""Exercise both launcher paths against a fixture app. No UAC, network or machine state."""
+"""Exercise all three launcher choices. No UAC, network or machine state."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
-from build import RUNTIME_HASH
+from build import RUNTIME_HASH, agentless
 
 
 PROBE = r"""
@@ -27,12 +27,41 @@ internal static class Probe {
         string root = args[0], local = args[1];
         using (var form = VMGateLauncher.Selector()) {
             var buttons = form.Controls.OfType<Button>().ToArray();
-            if (buttons.Length != 2 ||
+            if (buttons.Length != 3 ||
                 !buttons.Any(b => b.Text.StartsWith("G6") && b.DialogResult == DialogResult.OK) ||
-                !buttons.Any(b => b.Text.StartsWith("G7") && b.DialogResult == DialogResult.Yes))
+                !buttons.Any(b => b.Text.StartsWith("G7") && b.DialogResult == DialogResult.Yes) ||
+                !buttons.Any(b => b.Text.StartsWith("免 Guest") && b.DialogResult == DialogResult.Retry))
                 throw new Exception("Wrong panel selection.");
+            if (buttons.Any(b => b.Width < form.ClientSize.Width * .85 ||
+                                 b.Right > form.ClientSize.Width || b.Bottom > form.ClientSize.Height))
+                throw new Exception("Launcher controls did not scale with the window.");
         }
+        if (!VMGateLauncher.ValidArguments(new string[0]) ||
+            !VMGateLauncher.ValidArguments(new [] {"--agentless"}) ||
+            VMGateLauncher.ValidArguments(new [] {"--agentless", "--elevated"}) ||
+            VMGateLauncher.ValidArguments(new [] {"--agentless", "--g7"}) ||
+            VMGateLauncher.ValidArguments(new [] {"--classic", "--agentless"}) ||
+            VMGateLauncher.ValidArguments(new [] {"--g7", "--elevated", "config.json"}) ||
+            VMGateLauncher.ValidArguments(new [] {"--other"}))
+            throw new Exception("Unexpected launcher arguments.");
+        using (var view = new Agentless(Path.Combine(local, "test.dat"))) {
+            if (!view.Text.Contains("免 Guest") || Directory.Exists(local))
+                throw new Exception("Opening the third panel must not create a profile.");
+        }
+        var record = new System.Collections.Generic.Dictionary<string,object>();
+        record["stage"]="secondHop";record["firstByteMs"]=0;
+        string detail=Agentless.FlowTiming(record);
+        if (!detail.Contains("第二跳") || !detail.Contains("0 ms"))
+            throw new Exception("Wrong relay timing.");
+        record["stage"]="private";record["firstByteMs"]=null;
+        detail=Agentless.FlowTiming(record);
+        if (detail.Contains("private") || !detail.Contains("尚无记录"))
+            throw new Exception("Unexpected relay detail.");
         foreach (bool g7 in new [] {false, true}) {
+            string mode = g7 ? "--g7" : "--classic";
+            if (!VMGateLauncher.ValidArguments(new [] {mode}) ||
+                !VMGateLauncher.ValidArguments(new [] {mode, "--elevated"}))
+                throw new Exception("Missing existing launcher entry.");
             var elevation = VMGateLauncher.Elevate(Path.Combine(root, "VMGate.exe"), g7);
             if (elevation.Verb != "runas" || !elevation.UseShellExecute ||
                 elevation.Arguments != (g7 ? "--g7 --elevated" : "--classic --elevated"))
@@ -80,7 +109,10 @@ def smoke(runtime):
         probe = root / "Probe.exe"
         subprocess.run([str(csc), "/nologo", "/platform:x64", "/target:exe", "/main:Probe",
                         "/codepage:65001", "/warnaserror+", "/r:System.Windows.Forms.dll",
-                        "/r:System.Drawing.dll", "/out:" + str(probe), str(ROOT/"packaging/Launcher.cs"),
+                        "/r:System.Drawing.dll", "/r:System.Web.Extensions.dll", "/r:System.Security.dll",
+                        "/win32manifest:" + str(ROOT/"packaging/selector.manifest"),
+                        "/out:" + str(probe), str(ROOT/"packaging/Launcher.cs"),
+                        *(str(ROOT / name) for name in agentless.CONTROLS),
                         str(root/"Probe.cs")], check=True, cwd=root, timeout=35)
         subprocess.run([str(probe), str(root), str(local)], check=True, cwd=root, timeout=35)
         for panel, exe, args in (("classic", "pythonw.exe", []),
@@ -89,7 +121,7 @@ def smoke(runtime):
             observed = json.loads((root / (panel + ".json")).read_text("utf-8"))
             assert observed == [str(root / "runtime" / exe), args, str(root)], observed
         assert not local.exists()
-        print("PASS selector, two embedded runtime entry points, G7 profile and fixed elevation arguments")
+        print("PASS three choices, agentless panel, both embedded runtime entry points, G7 profile and elevation arguments")
 
 
 if __name__ == "__main__":

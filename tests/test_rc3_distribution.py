@@ -29,6 +29,8 @@ class WindowsG7(unittest.TestCase):
         self.assertEqual(HOST_RELEASES[5], "v1.4.0")
         self.assertNotIn("v1.4.0", kit.GUEST_RELEASES)
         self.assertEqual(build.release_identity(HOST_RELEASES[:6]), ("v1.4.0", "1.4.0.0"))
+        self.assertEqual(build.release_identity(HOST_RELEASES[:8]), ("v1.5.0", "1.5.0.0"))
+        self.assertEqual(tuple(kit.GUEST_RELEASES), tuple(build.G6_HISTORY))
         build.check_release(ROOT, build.VERSION)
 
     def test_explicit_windows_inputs_do_not_extend_the_shared_runtime_or_linux(self):
@@ -88,6 +90,13 @@ class WindowsG7(unittest.TestCase):
                      build.G7_HELPER: IMAGE}
             stamp = build.helper_stamp((ROOT / build.G7_SOURCE).read_bytes(), IMAGE)
             selector = build.launcher_stamp(ROOT, IMAGE)
+            adapter = build.agentless
+            notices = {"adapter-licenses/fixture/LICENSE": b"notice"}
+            files.update(notices)
+            files.update({"app/" + name: build.g7_source(ROOT, name) for name in adapter.MODULES})
+            files[adapter.BINARY] = IMAGE
+            files[adapter.DIGEST] = adapter.adapter_digest(IMAGE)
+            network = build.adapter_stamp(ROOT, IMAGE)
             linux = {"VMGate/" + index: files[index], "VMGate/start-linux.py":
                      (ROOT / "packaging/start-linux.py").read_bytes().replace(b"\r\n", b"\n")}
 
@@ -100,6 +109,7 @@ class WindowsG7(unittest.TestCase):
                         z.writestr(verify.PORTABLE + "/" + name, data)
                     z.getinfo(verify.PORTABLE + "/" + build.G7_HELPER).comment = stamp
                     z.getinfo(verify.PORTABLE + "/VMGate.exe").comment = selector
+                    z.getinfo(verify.PORTABLE + "/" + adapter.BINARY).comment = network
                 with tarfile.open(out / verify.LINUX, "w:gz") as archive:
                     for name, data in linux.items():
                         info = tarfile.TarInfo(name)
@@ -109,10 +119,31 @@ class WindowsG7(unittest.TestCase):
             with patch.multiple(verify, APP_FILES=(), DOCS=(), G7_WINDOWS={},
                                 RUNTIME_HASH=verify.digest(runtime)), \
                     patch.object(verify.geodb, "verified", return_value=True), \
+                    patch.object(adapter, "LICENSE_TREE", adapter.fingerprint(notices).hex()), \
                     patch.object(verify.geodb, "unpack", return_value=b"fixture"), \
                     patch.object(verify.geodb, "_compile", return_value=b"fixture"):
                 write_fixture()
                 self.assertIn(verify.WINDOWS, verify.verify(out, runtime))
+                files[adapter.BINARY] += b"changed"
+                files[adapter.DIGEST] = adapter.adapter_digest(files[adapter.BINARY])
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "adapter or source digest"):
+                    verify.verify(out, runtime)
+                files[adapter.BINARY] = IMAGE
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "Portable files"):
+                    verify.verify(out, runtime)
+                files[adapter.DIGEST] = adapter.adapter_digest(IMAGE)
+                files["adapter-licenses/fixture/LICENSE"] += b"changed"
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "dependency notices"):
+                    verify.verify(out, runtime)
+                files.update(notices)
+                linux["VMGate/" + adapter.BINARY] = IMAGE
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "release files"):
+                    verify.verify(out, runtime)
+                del linux["VMGate/" + adapter.BINARY]
                 files[build.G7_HELPER] += b"changed"
                 write_fixture()
                 with self.assertRaisesRegex(ValueError, "helper or source digest"):

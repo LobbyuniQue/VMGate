@@ -275,6 +275,27 @@ class DualTests(unittest.TestCase):
         self.lab.assertLocked()
         self.assertTrue(self.lab.proxy.requests.empty())
 
+    def test_transparent_dns_keeps_original_deadline_on_both_transports(self):
+        self.handshake()
+        group = self.lab.group
+
+        async def expired():
+            return await group.answer(lab.packet(), (lab.LOCAL, 12345),
+                                      deadline=asyncio.get_running_loop().time() - 1)
+
+        with patch.object(lab.core, "_resolve") as resolve:
+            reply = self.engine._call(expired())
+            resolve.assert_not_called()
+        self.assertEqual(reply[3] & 15, 2)
+        self.assertFalse(group.leases)
+        self.assertEqual(group.dns_timeouts, 1)
+        for tcp in (False, True):
+            with self.subTest(tcp=tcp):
+                reply = self.lab.query(tcp=tcp)
+                self.assertEqual(reply[3] & 15, 0)
+                self.assertEqual(reply[6:8], b"\x00\x01")
+        self.assertIn(lab.SITE, group.leases)
+
     def test_switch_cancels_dns_tasks_and_expires_idle_connections(self):
         self.handshake()
         began, ended = threading.Event(), threading.Event()

@@ -295,12 +295,16 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
             for index in range(40):
                 flow = window.begin(5000, "test.example", 443)
                 flow.data.update(pid=45, rule="private", app="private", sourcePort=4321)
-                window.finish(flow, "closed", "private")
+                flow.data["firstByteMs"] = 13.5
+                window.finish(flow, "error", "private", False, "secondHop" if index == 39 else "private")
             view = flows.visible(window.snapshot())
             self.assertEqual(len(view["rows"]), 24)
             self.assertEqual(view["rows"][0]["id"], 40)
             self.assertNotIn("private", json.dumps(view))
+            self.assertEqual(view["rows"][0]["firstByteMs"], 13.5)
+            self.assertEqual(view["rows"][0]["stage"], "secondHop")
+            self.assertIsNone(view["rows"][1]["stage"])
             self.assertEqual(set(view["rows"][0]), {"id","ip","port","host","connectMs",
-                                                   "state","uploaded","downloaded"})
+                                                   "firstByteMs","stage","state","uploaded","downloaded"})
         finally:
             window.clear()

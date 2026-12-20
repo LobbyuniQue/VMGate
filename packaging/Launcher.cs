@@ -8,8 +8,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
 [assembly: System.Reflection.AssemblyTitle("VMGate")]
-[assembly: System.Reflection.AssemblyFileVersion("1.4.1.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.4.1")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5.0")]
 
 class VMGateLauncher {
     static Button Choice(string title, string detail, int top, DialogResult result) {
@@ -26,24 +26,31 @@ class VMGateLauncher {
     }
 
     internal static Form Selector() {
-        var form = new Form { Text = "VMGate", ClientSize = new Size(504, 330),
+        var form = new Form { Text = "VMGate  ·  v" + Application.ProductVersion, ClientSize = new Size(504, 420),
             BackColor = Color.FromArgb(244, 248, 247), ForeColor = Color.FromArgb(21, 49, 46),
             StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false, MinimizeBox = false, Font = new Font("Microsoft YaHei UI", 10F),
-            AutoScaleDimensions = new SizeF(96F, 96F), AutoScaleMode = AutoScaleMode.Dpi };
+            AutoScaleMode = AutoScaleMode.None };
         form.SuspendLayout();
         form.Controls.Add(new Label { Text = "打开哪个控制台？", AutoSize = true,
             Font = new Font(form.Font.FontFamily, 16F, FontStyle.Bold), Left = 20, Top = 19 });
-        form.Controls.Add(new Label { Text = "按来宾已安装的版本选择。两套档案独立保留。", AutoSize = true,
+        form.Controls.Add(new Label { Text = "已有来宾请选原模式。新虚拟机可选免 Guest。", AutoSize = true,
             Left = 22, Top = 59 });
         form.Controls.Add(Choice("G6    经典代理", "沿用正式版档案，管理白名单和来宾系统代理。", 97, DialogResult.OK));
-        form.Controls.Add(Choice("G7    双模式", "在透明网关与系统代理之间切换，适用于 VMware VMnet1。", 181, DialogResult.Yes));
-        form.Controls.Add(new Label { Text = "切换控制台前，请先锁定并退出原网关。\n选择后需要管理员权限来核验宿主防火墙。",
-            AutoSize = true, Left = 22, Top = 270, ForeColor = Color.FromArgb(65, 90, 87) });
+        form.Controls.Add(Choice("G7    双模式", "VMware VMnet1，可切换透明网关与系统代理。", 181, DialogResult.Yes));
+        form.Controls.Add(Choice("免 Guest    独立网页网关", "VMware 单网卡免安装。只转发网页，其他网卡不受保护。", 265, DialogResult.Retry));
+        form.Controls.Add(new Label { Text = "切换前先锁定并退出原网关。选择入口不会迁移配置。\nG6 和 G7 需要管理员权限核验宿主防火墙。",
+            AutoSize = true, Left = 22, Top = 354, ForeColor = Color.FromArgb(65, 90, 87) });
         form.KeyPreview = true;
         form.KeyDown += delegate(object sender, KeyEventArgs e) {
             if (e.KeyCode == Keys.Escape) form.DialogResult = DialogResult.Cancel;
         };
+        // The selector is created at runtime. Scale after adding the controls
+        // so the window and its buttons use the same design dimensions.
+        using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) {
+            float scale = graphics.DpiX / 96F;
+            form.Scale(new SizeF(scale, scale));
+        }
         form.ResumeLayout();
         return form;
     }
@@ -75,19 +82,33 @@ class VMGateLauncher {
         };
     }
 
+    internal static bool ValidArguments(string[] args) {
+        if (args.Length == 0) return true;
+        if (args[0] == "--agentless") return args.Length == 1;
+        return (args[0] == "--g7" || args[0] == "--classic") &&
+               (args.Length == 1 || (args.Length == 2 && args[1] == "--elevated"));
+    }
+
     [STAThread]
     static int Main(string[] args) {
-        if (args.Length > 2 || (args.Length > 0 && args[0] != "--g7" && args[0] != "--classic") ||
-            (args.Length == 2 && args[1] != "--elevated")) return 87;
+        if (!ValidArguments(args)) return 87;
         try {
             bool g7 = args.Length > 0 && args[0] == "--g7";
+            bool agentless = args.Length > 0 && args[0] == "--agentless";
             if (args.Length == 0) {
                 Application.EnableVisualStyles();
                 using (var form = Selector()) {
                     DialogResult choice = form.ShowDialog();
-                    if (choice != DialogResult.OK && choice != DialogResult.Yes) return 0;
+                    agentless = choice == DialogResult.Retry;
+                    if (!agentless && choice != DialogResult.OK && choice != DialogResult.Yes) return 0;
                     g7 = choice == DialogResult.Yes;
                 }
+            }
+            // No firewall mutations, elevation, auto-deployment or listener on selection.
+            if (agentless) {
+                if (args.Length != 0) Application.EnableVisualStyles();
+                using (var window = new Agentless()) Application.Run(window);
+                return 0;
             }
             // The chooser and cancellation require no elevation. Never forward
             // a profile, URL or arbitrary arguments across the UAC boundary.

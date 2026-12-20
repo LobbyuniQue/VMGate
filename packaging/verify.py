@@ -8,7 +8,7 @@ import zipfile
 
 from build import (APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release,
                    G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp, launcher_stamp,
-                   stable_number)
+                   stable_number, agentless, adapter_stamp)
 from msi_audit import verify_msi
 
 PORTABLE = "VMGate-Windows-x64"
@@ -57,6 +57,12 @@ def verify(out, runtime):
         windows = {**shared, **{"runtime/" + item.filename:embedded.read(item)
                                 for item in embedded.infolist() if not item.is_dir()}}
     windows.update({name:g7_source(ROOT, source) for name, source in G7_WINDOWS.items()})
+    windows.update({"app/" + name:g7_source(ROOT, name) for name in agentless.MODULES})
+    windows.update(agentless.licenses(base, g7_source))
+    adapter = g7_source(base, agentless.BINARY)
+    windows[agentless.BINARY] = adapter
+    windows[agentless.DIGEST] = agentless.adapter_digest(adapter)
+    network_stamp = adapter_stamp(ROOT, adapter)
     windows[G7_HELPER] = g7_source(base, G7_HELPER)
     stamp = helper_stamp(g7_source(ROOT, G7_SOURCE), windows[G7_HELPER])
     launcher = (base / "VMGate.exe").read_bytes()
@@ -72,6 +78,8 @@ def verify(out, runtime):
             name = entry.filename.split("/", 1)[1]
             if name == G7_HELPER and entry.comment != stamp:
                 raise ValueError("G7 helper or source digest differs from this build.")
+            if name == agentless.BINARY and entry.comment != network_stamp:
+                raise ValueError("VMnet adapter or source digest differs from this build.")
             if name == "VMGate.exe" and entry.comment != selector:
                 raise ValueError("Windows launcher or source digest differs from this build.")
             expected = windows[name]

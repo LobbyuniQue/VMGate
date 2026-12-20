@@ -1,4 +1,4 @@
-// Isolated Windows host preview. Only anonymous pipes to a single disposable worker.
+// The Workstation panel uses only anonymous pipes to a single disposable worker.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -9,10 +9,6 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
-
-[assembly: System.Reflection.AssemblyTitle("VMGate · 独立网络预览")]
-[assembly: System.Reflection.AssemblyProduct("VMGate")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.7")]
 
 internal sealed class Lifetime : IDisposable {
     [StructLayout(LayoutKind.Sequential)]
@@ -62,7 +58,7 @@ internal sealed class Lifetime : IDisposable {
 }
 
 public sealed partial class Agentless : Form {
-    const string Version = "v1.4-rc.7";
+    static readonly string Version = "v" + Application.ProductVersion;
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
     static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
@@ -121,7 +117,7 @@ public sealed partial class Agentless : Form {
     internal Agentless(string recentFile) {
         choicesPath = recentFile;
         using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
-        Text = "VMGate   ·   免安装接入   " + Version;
+        Text = "VMGate   ·   免 Guest   " + Version;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Microsoft YaHei UI", Px(15), FontStyle.Regular, GraphicsUnit.Pixel);
         ForeColor = Ink;
@@ -139,21 +135,21 @@ public sealed partial class Agentless : Form {
         Place(this,sheet,0,0,732,622);
         var title = Place(sheet, new Panel {BackColor=Dark}, 0,0,732,99);
         Txt(title,"VMGate",26,12,126,37,26,Color.White,true);
-        Txt(title,Version + "   /   Windows 实验版",153,17,300,30,14,Mint);
-        Txt(title,"来宾免安装     仅代理网页流量，关闭窗口即停止转发",27,53,555,29,16,Color.White);
+        Txt(title,Version + "   /   免 Guest",153,17,300,30,14,Mint);
+        Txt(title,"仅转发网页。关闭窗口即断开，其他网卡不受保护。",27,53,555,29,16,Color.White);
         recent=Btn(title,"常用配置",588,50,116,34,ShowChoices);
         recent.BackColor=Color.FromArgb(39,81,72);
         recent.ForeColor=Color.White;
         var badge=Txt(title,"地区封锁  ·  断线保护",480,18,224,28,14,Mint,true);
         badge.TextAlign = ContentAlignment.MiddleRight;
         vmBox = Place(sheet, new Panel {BackColor=Color.White},20,115,692,137);
-        Txt(vmBox,"1   部署测试机网卡",18,11,326,32,18,Ink,true);
+        Txt(vmBox,"1   部署虚拟机网卡",18,11,326,32,18,Ink,true);
         restore=Btn(vmBox,"恢复网卡",442,10,104,34,delegate {EditNetwork(true);});
         deploy=Btn(vmBox,"自动部署",555,10,117,34,delegate {EditNetwork(false);});
         deploy.BackColor=Green;
         deploy.ForeColor=Color.White;
         Txt(vmBox,"首次部署前请关机并退出 VMware。已部署过可直接选文件，保持网卡断开并启动来宾。",18,46,666,25,14,Muted);
-        FileRow(vmBox,vmx,"测试虚拟机配置文件",18,88,360);
+        FileRow(vmBox,vmx,"虚拟机配置文件",18,88,360);
         Btn(vmBox,"选择 .vmx",388,82,108,37,delegate {Browse(true);});
         Txt(vmBox,"网络",504,84,48,30,14,Muted);
         network.AccessibleName = "部署优先选择或手动核对的独立 VMnet";
@@ -166,9 +162,9 @@ public sealed partial class Agentless : Form {
         Txt(linkBox,"2   设置出网链路",18,10,480,32,18,Ink,true);
         mode.AccessibleName="代理来源";
         mode.DropDownStyle=ComboBoxStyle.DropDownList;
-        mode.Items.AddRange(new object[]{"读取测试档案","本机 + 固定二跳","固定 HTTPS 单跳"});
+        mode.Items.AddRange(new object[]{"读取已有档案","本机 + 固定二跳","固定 HTTPS 单跳"});
         Place(linkBox,mode,18,52,174,31);
-        FileRow(linkBox,profile,"测试档案路径",204,52,355);
+        FileRow(linkBox,profile,"代理档案路径",204,52,355);
         pickProfile=Btn(linkBox,"选配置",569,46,102,37,delegate {Browse(false);});
         port.AccessibleName = "127.0.0.1 代理端口";
         port.MaxLength=5;
@@ -300,7 +296,7 @@ public sealed partial class Agentless : Form {
     }
     void Browse(bool guest) {
         using (var d = new OpenFileDialog()) {
-            d.Title=guest?"选择测试来宾的 VMX 配置":"选择测试档案的 config.json";
+            d.Title=guest?"选择来宾的 VMX 配置":"选择代理档案的 config.json";
             d.Filter=guest?"VMware 配置 (*.vmx)|*.vmx":"VMGate 档案 (config.json)|config.json";
             d.CheckFileExists=true;
             d.RestoreDirectory=true;
@@ -346,7 +342,8 @@ public sealed partial class Agentless : Form {
         metrics.Text=stats;
     }
     void Buttons(bool running) {
-        recent.Enabled = vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
+        recent.Enabled = !running && !choicesUnavailable;
+        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
         recent.BackColor=running ? Tint : Color.FromArgb(39,81,72);
         deploy.BackColor=running ? Tint : Green;
         start.Enabled = !(running && editing);
@@ -378,7 +375,7 @@ public sealed partial class Agentless : Form {
         string body=undo?"仅恢复原网络类型和网络编号，保持开机断开。原网络可能允许直连。":
             "将唯一网卡改接空闲的独立 VMnet，关闭开机自动连接。原网络配置将加密保存在本机。"+
             (PreferredNetwork().HasValue?"首次部署优先使用 "+network.Text+"。":"");
-        if(MessageBox.Show(this,body+"\n\n"+(string)vmx.Tag+"\n\n请确认测试机已关机，且已退出 VMware。是否继续？",
+        if(MessageBox.Show(this,body+"\n\n"+(string)vmx.Tag+"\n\n请确认虚拟机已关机，且已退出 VMware。是否继续？",
             title,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
         checking=false;
         editing=true;
@@ -387,14 +384,14 @@ public sealed partial class Agentless : Form {
     void Launch(bool checkOnly) {
         if(worker!=null) return;
         if(vmx.Tag==null) {
-            ShowState("error","请先选择测试虚拟机的 .vmx 配置文件。","");return;
+            ShowState("error","请先选择虚拟机的 .vmx 配置文件。","");return;
         }
         int p=0;
         if(!checkOnly && mode.SelectedIndex==1 && (!int.TryParse(port.Text,out p) || p<1 || p>65535)) {
             ShowState("error","请填写 1 至 65535 的有效本机代理端口。","");port.Focus();return;
         }
         if(!checkOnly && mode.SelectedIndex==0 && profile.Tag==null) {
-            ShowState("error","请选择测试档案的 config.json。","");pickProfile.Focus();return;
+            ShowState("error","请选择代理档案的 config.json。","");pickProfile.Focus();return;
         }
         if(!checkOnly && mode.SelectedIndex!=0 && fixedHop==null) {
             ShowState("error","请填写固定境外代理。","");configure.Focus();return;
@@ -436,7 +433,7 @@ public sealed partial class Agentless : Form {
         } catch(Exception) {
             if(created) try { if(!process.HasExited) process.Kill(); } catch(InvalidOperationException) {}
             Halt(false);
-            ShowState("error","控制进程未能启动。请完整解压实验包并检查程序权限。","");
+            ShowState("error","控制进程未能启动。请修复安装或完整解压便携包，并检查程序权限。","");
         }
     }
     void ReadWorker(Process child) {

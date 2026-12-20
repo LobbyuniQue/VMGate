@@ -100,8 +100,17 @@ class GuestPackages(unittest.TestCase):
             write(patched, guests + ("v1.4.1",))
             with self.assertRaises(ValueError):
                 check(root, "v1.4.1")
+            # The integrated Workstation mode introduces no guest payload.
+            for tag in ("v1.5", "v1.5.0"):
+                write(patched + (tag,))
+                self.assertEqual(check(root, tag), (6, tag, "1.5.0.0"))
+                write(patched + (tag, "v1.5-rc.1"))
+                self.assertEqual(check(root, "v1.5-rc.1"), (6, tag, "1.5.0.1"))
+                write(patched + (tag,), guests + (tag,))
+                with self.assertRaises(ValueError):
+                    check(root, tag)
             # Simulate a future classic Guest advance, then a host-only RC.
-            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.5", "v1.5-rc.1")):
+            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.6", "v1.6-rc.1")):
                 write(previews + (stable,), guests + (stable,))
                 (deploy/"guest-windows.ps1").write_text("$guestBuild=7\n")
                 (deploy/"linux-setup.sh").write_text("GUEST_BUILD = 6\n")

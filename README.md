@@ -1,19 +1,22 @@
-# VMGate 虚拟机网关 v1.4.1
+# VMGate 虚拟机网关 v1.5.0
 
 让一台虚拟机通过宿主机指定的代理访问网页。宿主可使用单跳或双跳，其他应用仍按原有网络设置工作。网关启动、配置变更或保护失效后保持锁定。关掉浏览器标签时网关仍会运行，紧急停用请点控制台的断网按钮。
 
-> **实验分支 · v1.4-rc.7**　独立 VMware 测试机可试用[免 Guest 接入、双跳心跳调度与 DNS 诊断](docs/agentless.md)。在宿主机运行 `VMGate-Preview.exe`，来宾断线启动后点击“验证并开启”。验证通过后程序会连接已部署的独立网卡。遇到异常需手动重新验证，发现新增虚拟网卡时只停止 VMGate 转发，其他网卡仍可能联网。仅支持受控网页流量，日用机请保留 G6/G7 保护。
+> **Windows x64 新入口**　如果只需要在独立的 VMware 来宾里浏览网页，可以从同一个启动器选择 [免 Guest](docs/agentless.md)。它不在来宾中安装软件，也不设置系统代理。已有 G6 或 G7 的来宾继续使用原入口。
 
 ## 先选控制台，再部署来宾
 
-从 [正式版下载页](https://github.com/LobbyuniQue/VMGate/releases/latest) 获取 Windows x64 安装包或便携包，核对页面版本号。打开 **VMGate.exe**，按来宾类型选择入口。已有 G4 至 G6 经典部署、需要白名单或实时通信面板的用户优先选 G6。需要在同一台来宾上切换透明网关和系统代理的用户选 G7。
+从 [正式版下载页](https://github.com/LobbyuniQue/VMGate/releases/latest) 获取 Windows x64 安装包或便携包，核对版本号。三个入口从 v1.5.0 开始提供。打开 **VMGate.exe**，按来宾类型选择入口。已有 G4 至 G6 经典部署、需要白名单或实时通信面板的用户优先选 G6。需要在同一台来宾上切换透明网关和系统代理的用户选 G7。
 
 | Windows 入口 | 适合的用途 | 来宾要求 |
 | --- | --- | --- |
 | G6 经典代理 | 多档案、域名白名单、实时通信面板 | 经典来宾包，支持 Windows 和 Linux |
 | G7 双模式 | 在宿主端切换透明网关与系统代理，右上角修改上游 | Windows x64 来宾、VMware 仅主机 VMnet1、独立 G7 来宾包 |
+| 免 Guest 独立网页网关 | 在宿主部署专用虚拟网卡网络，查看网页连接和断开指定连接 | Windows x64 宿主、VMware Workstation 26、单网卡、自动获取 IPv4 和 DNS |
 
-首次部署请先断开虚拟网线。依次完成 **宿主隔离 → 来宾保护 → 出口验证**，检查通过后手动开启。G7 在宿主端识别虚拟机并生成专属来宾包。需要在线切换时，再将切换助手放入来宾，并在当前 Windows 会话运行。见 [G7 入门与限制](docs/transparent-lab.md)。
+**免 Guest**　关机并退出 VMware，选择 `.vmx`，点击「自动部署」。断线启动来宾，选好代理链路，点击「验证并开启」。无需来宾部署包或回执。关闭网关后，专用网络停止转发。它无法封锁来宾另接的联网网卡，需要来宾防火墙保护时请选 G6 或 G7。详见[使用与恢复](docs/agentless.md)。
+
+**G6 和 G7**　首次部署请先断开虚拟网线。依次完成 **宿主隔离 → 来宾保护 → 出口验证**，检查通过后手动开启。G7 在宿主端识别虚拟机并生成专属来宾包。需要在线切换时，再将切换助手放入来宾，并在当前 Windows 会话运行。见 [G7 入门与限制](docs/transparent-lab.md)。
 
 **G7 适用范围**　只支持能核对目标域名的部分 HTTP 和 HTTPS 流量。两种模式都强制检查地区，阻断中国大陆、香港、澳门、地区未知的目标以及无法核对主机名的 ECH 连接。G7 回执最多有效 15 分钟，到期自动锁网。G6 的回执和白名单不会转入 G7。两套控制台各自保留档案，切换前先锁定并退出原控制台。Linux 宿主沿用经典模式。
 
@@ -28,18 +31,18 @@
 
 ## 选择发行版本
 
-**正式版与预览线**　v1.4.1 是 v1.4.0 的宿主端维护更新。每轮 RC 从当前正式版出发，下一轮从 `v1.4-rc.1` 开始。来宾工具单独按 G 编号管理，选择控制台不会自动升级来宾。
+**正式版与预览线**　v1.5.0 整合了 v1.4 预览线的免 Guest 模式。每轮 RC 从当前正式版出发，来宾工具单独按 G 编号管理。选择入口不会迁移档案或升级来宾。
 
 | 用途 | GitHub 分支 | 获取程序 |
 | --- | --- | --- |
 | 日常使用 | [main](https://github.com/LobbyuniQue/VMGate/tree/main) | [最新正式版](https://github.com/LobbyuniQue/VMGate/releases/latest) |
 | 预览和回归测试 | [rc](https://github.com/LobbyuniQue/VMGate/tree/rc) | [发布列表](https://github.com/LobbyuniQue/VMGate/releases)中标记为 Pre-release 的版本 |
 
-Windows x64 安装选择 `VMGate-Setup-x64.msi`，便携使用选择 `VMGate-Windows-x64.zip` 并完整解压。两者共用同一套启动界面。也可以使用 `VMGate.exe --classic`、`VMGate.exe --g7` 或兼容入口 `VMGate-G7.cmd`。Linux 使用 `VMGate-Linux.tar.gz`。本版程序未签名。安装前请用 `Get-FileHash -Algorithm SHA256 -LiteralPath .\VMGate-Setup-x64.msi` 对照同一版本的 `SHA256SUMS.txt`，其他文件按实际文件名核对。
+Windows x64 安装选择 `VMGate-Setup-x64.msi`，便携使用选择 `VMGate-Windows-x64.zip` 并完整解压。两者共用同一套启动界面。也可以使用 `VMGate.exe --classic`、`VMGate.exe --g7`、`VMGate.exe --agentless` 或 G7 兼容入口 `VMGate-G7.cmd`。Linux 使用 `VMGate-Linux.tar.gz`，仅提供经典模式。本版程序未签名。安装前请用 `Get-FileHash -Algorithm SHA256 -LiteralPath .\VMGate-Setup-x64.msi` 对照同一版本的 `SHA256SUMS.txt`，其他文件按实际文件名核对。
 
-**档案位置**　经典正式版使用 `%LOCALAPPDATA%\VMGate` 或 Linux 的 `$XDG_STATE_HOME/vmgate`（默认 `~/.local/state/vmgate`）。经典预览版的 `VMGate-Preview` 和 `vmgate-preview` 独立保留，不会自动合并。G7 沿用 `%LOCALAPPDATA%\VMGate-Lab\G7-Web-03` 和原配对。使用原账户打开，避免多个版本同时占用同一来宾、网卡或端口。
+**档案位置**　经典正式版使用 `%LOCALAPPDATA%\VMGate` 或 Linux 的 `$XDG_STATE_HOME/vmgate`（默认 `~/.local/state/vmgate`）。经典预览版的 `VMGate-Preview` 和 `vmgate-preview` 独立保留，不会自动合并。G7 沿用 `%LOCALAPPDATA%\VMGate-Lab\G7-Web-03` 和原配对。免 Guest 沿用 `%LOCALAPPDATA%\VMGate-Preview` 下的 `choices.dat` 与 `Networks` 回退记录。选择已有 `config.json` 时只读取上游链路，核对地区保护和适用的 G7 配对，原白名单不会带入免 Guest。使用原账户打开，避免多个版本同时占用同一来宾、网卡或端口。
 
-打开 VMGate。首页从上到下提供 **检查宿主机 / 配置隔离**、**下载部署包 / 导入回执**、**设置上游 / 测试链路**。点击出错的步骤或提示中的操作链接，可定位要处理的项目。检查通过后再手动启用。首次安装请先读 [Windows 宿主机快速部署](#windows-宿主机快速部署) 或 [Linux 宿主机](#linux-宿主机)。
+打开 G6 经典代理。首页从上到下提供 **检查宿主机 / 配置隔离**、**下载部署包 / 导入回执**、**设置上游 / 测试链路**。点击出错的步骤或提示中的操作链接，可定位要处理的项目。检查通过后再手动启用。首次安装请先读 [Windows 宿主机快速部署](#windows-宿主机快速部署) 或 [Linux 宿主机](#linux-宿主机)。
 
 ### 安装和移除 Windows 宿主程序
 
@@ -58,7 +61,7 @@ Windows x64 安装选择 `VMGate-Setup-x64.msi`，便携使用选择 `VMGate-Win
 
 **双模式来宾**使用独立的 G7 安装包和配对回执，操作见 [G7 入门与限制](docs/transparent-lab.md)。在 G7 首页切换透明网关与系统代理，无需切换来宾版本。确需退回 G6 时请先锁网、断开虚拟网线，用匹配的 G7 移除包恢复后再部署。
 
-**以下步骤适用于经典代理。** 在「部署与检查」选择来宾系统。v1.4.0 和 v1.4.1 的经典来宾沿用 G6。v1.3.1 使用 G4，v1.3-rc.1 使用 G5。请从来宾安装记录或匹配的部署回执核对构建号。
+**以下步骤适用于经典代理。** 在「部署与检查」选择来宾系统。v1.4.0、v1.4.1 和 v1.5.0 的经典来宾沿用 G6。v1.3.1 使用 G4，v1.3-rc.1 使用 G5。请从来宾安装记录或匹配的部署回执核对构建号。
 
 | 目标 | 操作 |
 | --- | --- |
@@ -191,7 +194,7 @@ Windows 程序默认使用当前用户已有的配置和回执，防火墙会核
 
 ## Windows 宿主机快速部署
 
-1. 打开 **VMGate.exe** 或安装后的开始菜单入口。下面以 **G6 经典代理** 为例，G7 请按 [双模式入门](docs/transparent-lab.md) 操作。选择后 Windows 可能请求管理员权限，用于读取和配置选定虚拟网卡的防火墙。控制台只监听宿主机回环地址。再次打开相同入口可回到原控制台。
+1. 打开 **VMGate.exe** 或安装后的开始菜单入口。下面以 **G6 经典代理** 为例，G7 请按 [双模式入门](docs/transparent-lab.md) 操作，免 Guest 请看[三步使用](docs/agentless.md#三步使用)。G6 和 G7 启动时 Windows 可能请求管理员权限，用于读取和配置选定虚拟网卡的防火墙。控制台只监听宿主机回环地址。再次打开相同入口可回到原控制台。
 2. **让新来宾离线启动。** 在虚拟机关机时将唯一网卡分配给仅主机网络，取消“已连接”和“启动时连接”，相当于拔掉虚拟网线。移除 NAT、桥接、第二张网卡和直通 USB 网卡。用 VMware 共享文件夹或离线介质传递部署包和回执，避免在来宾保护生效前产生联网窗口。
 3. 在首页点 **设置上游** 进入出网链路，选择宿主网卡，填写宿主监听地址、来宾固定地址和上游代理。要改监听端口和子网前缀，请展开 **高级网络设置**。来宾固定地址应在 DHCP 动态池之外，且未被预留或占用。本机代理可用 `127.0.0.1`，请核对实际的 HTTP 或 Mixed 端口。给来宾的入口另用一个端口，默认 `18443`。
 4. 使用本机代理并开启地区封锁时，打开 **出网链路 → 固定第二跳出口**。手动填写境外代理的固定公网 IP、端口、协议和凭据，支持 SOCKS5、HTTPS、HTTP 或 HTTP 账号登录。更换地址、协议、端口或用户名时，请重新填写所需凭据。HTTPS 第二跳的证书须包含所填公网 IP。HTTP 或 SOCKS5 的代理认证对第一跳可见。
@@ -255,14 +258,14 @@ node --test tests/ui_v11.test.cjs tests/ui_g7.test.cjs
 
 在 Windows 上运行 `python tests/smoke_observer.py` 可用回环地址核对 C# 组件、进程归属、并发、撤销与锁网，无需更改已有部署。
 
-Windows 构建需要 .NET Framework 的 x64 C# 编译器，以及 THIRD-PARTY.txt 所列 Python 3.14.11 x64 嵌入版原始 ZIP。
+Windows 构建需要 .NET Framework 的 x64 C# 编译器、Go 1.27.5 和 THIRD-PARTY.txt 所列 Python 3.14.11 x64 嵌入版原始 ZIP。
 
 ```text
-python packaging/build.py python-3.14.11-embed-amd64.zip
+python packaging/build.py python-3.14.11-embed-amd64.zip --go <go.exe路径>
 python packaging/verify.py <构建目录> python-3.14.11-embed-amd64.zip --write-checksums
 ```
 
-本机从 `工作区/00-源码` 构建时，默认写入同级的 `02-构建/v1.4.1/<时间>/`。独立源码副本默认写入仓库内的 `工作区/02-构建/v1.4.1/<时间>/`。可用 `--out` 指定当前版本构建目录下的新子目录或项目外的空目录。构建同时生成 Windows 便携包与 Linux 归档。校验命令将文件与源码和固定的嵌入式运行时比对，并核对启动器、G7 助手及其源码摘要。它不验证作者签名。运行时配置、密钥、回执、工作区、备份区、界面截图和本机发布工具不进入发行包。
+本机从 `工作区/00-源码` 构建时，默认写入同级的 `02-构建/v1.5.0/<时间>/`。独立源码副本默认写入仓库内的 `工作区/02-构建/v1.5.0/<时间>/`。可用 `--out` 指定当前版本构建目录下的新子目录或项目外的空目录。构建同时生成 Windows 便携包与 Linux 归档。校验命令将文件与源码和固定的嵌入式运行时比对，并核对启动器、G7 助手、VMnet 组件及其源码摘要和依赖许可文件。它不验证作者签名。运行时配置、密钥、回执、工作区、备份区、界面截图和本机发布工具不进入发行包。
 
 Windows 便携版可用 `python tests/smoke_portable.py <解压后的 VMGate-Windows-x64 目录> --rules-only` 核验控制台接口。用 PowerShell 将 `$env:VMGATE_PORTABLE` 设置为该目录的完整路径，再执行 `node --test tests/smoke_rules.cjs`，可通过临时 Edge 会话测试白名单的校验、草稿、核对、保存及重新载入。两项验证使用临时配置，不开启来宾入口。
 

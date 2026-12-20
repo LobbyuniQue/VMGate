@@ -253,7 +253,10 @@ def configure(vmx, preferred, probe, *, restore=False):
     """A durable, user-bound record precedes any write. Retrying never replaces the original."""
     path = local_file(vmx, ".vmx")
     _cold(path)
-    journal = _journal(path)
+    try:
+        journal = _journal(path)
+    except PermissionError:
+        raise IsolationError("当前权限无法访问原网卡记录。请用原用户和原权限打开 VMGate，再尝试部署或恢复。") from None
     with _exclusive(journal):
         raw = path.read_bytes()
         nic, current = _fields(raw)

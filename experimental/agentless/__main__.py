@@ -1,4 +1,4 @@
-"""Private child of the Windows preview. No HTTP control port or saved VM state."""
+"""Private child of the Windows launcher. No HTTP control port or saved VM state."""
 import ipaddress
 import json
 import os
@@ -58,15 +58,25 @@ def route(request, target):
                     secondHop=remote)
     if request["proxy"] != "profile":
         raise IsolationError("请选择本机代理或已保存的链路。")
-    path = local_file(request["profile"], ".json")
-    if path.name.lower() != "config.json":
-        raise IsolationError("请从测试档案选择 config.json。")
-    cfg, pair = settings.load(path, require_existing=True)
-    metadata = path.with_name("g7.json")
-    if metadata.exists():
+    try:
+        path = local_file(request["profile"], ".json")
+        if path.name.lower() != "config.json":
+            raise RouteError("profile", "请从已有档案选择 config.json。")
+        cfg, pair = settings.load(path, require_existing=True)
+        metadata = path.with_name("g7.json")
+        # Path.exists() can also be false on access errors. Only a genuinely
+        # absent metadata file can take the classic, unpaired profile path.
+        try:
+            metadata.lstat()
+        except FileNotFoundError:
+            return cfg
         pin = json.loads(local_file(metadata, ".json").read_bytes())["target"]
         if (pin.get("mac"), pin.get("pairingId")) != (target.mac, pair):
-            raise IsolationError("G7 档案与所选网卡不匹配。请选择该测试机的档案。")
+            raise RouteError("profile", "G7 档案与所选网卡不匹配。请选择该来宾的档案。")
+    except PermissionError:
+        raise RouteError("profile", "当前权限无法读取档案或配对记录。请用原用户和原权限打开 VMGate，或手动填写链路。") from None
+    except OSError:
+        raise RouteError("profile", "档案或配对记录读取失败。请检查原文件，再选择 config.json。") from None
     return cfg
 
 
@@ -175,7 +185,7 @@ def run(request, binary, digest):
         offline.managed_card(target)
 
     def connect(machine, allowed):
-        send("connecting", f"正在通过 VMware 操作 VMnet{number}。请保持测试机窗口打开，暂勿切换标签页。",
+        send("connecting", f"正在通过 VMware 操作 VMnet{number}。请保持目标来宾窗口打开，暂勿切换标签页。",
              vmnet=number)
         cable.connect(machine, allowed)
 

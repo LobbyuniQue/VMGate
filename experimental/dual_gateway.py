@@ -71,9 +71,9 @@ class DualIngress(Ingress):
         if self.allowed("transparent"):
             super().submit(peer, data)
 
-    async def answer(self, data, peer):
+    async def answer(self, data, peer, *, deadline=None):
         if self.allowed("transparent"):
-            answer = await super().answer(data, peer)
+            answer = await super().answer(data, peer, deadline=deadline)
             if self.allowed("transparent"):
                 return answer
 

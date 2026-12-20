@@ -21,7 +21,7 @@ public sealed partial class Agentless {
     readonly string choicesPath;
     readonly List<Choice> choices = new List<Choice>();
     Button recent;
-    bool choicesInvalid;
+    bool choicesInvalid, choicesUnavailable;
 
     static bool LocalPath(string name, bool machine) {
         return !String.IsNullOrEmpty(name) && name.Length>3 && name.Length<2048 &&
@@ -39,7 +39,6 @@ public sealed partial class Agentless {
         ShowState("idle","已选常用配置。请核对虚拟机和链路，手动点击“验证并开启”。","");
     }
     void LoadChoices() {
-        if(!File.Exists(choicesPath))return;
         try {
             var file=new FileInfo(choicesPath);
             if(file.Length>65536 || (file.Attributes&FileAttributes.ReparsePoint)!=0)
@@ -53,6 +52,14 @@ public sealed partial class Agentless {
             }
             choices.AddRange(items);
             if(choices.Count!=0)UseChoice(choices[0]);
+        } catch(FileNotFoundException) {
+            // First start with an existing settings folder.
+        } catch(DirectoryNotFoundException) {
+            // First start with no settings folder.
+        } catch(UnauthorizedAccessException) {
+            choicesUnavailable=true;
+            recent.Enabled=false;
+            ShowState("error","当前权限无法读取常用配置。请用原用户和原权限打开 VMGate，原记录会保留。","");
         } catch(Exception) {
             choices.Clear();
             choicesInvalid=true;

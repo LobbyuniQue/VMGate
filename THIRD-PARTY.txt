@@ -1,4 +1,4 @@
-Agentless preview (Windows only)
+Agentless Workstation mode (Windows only)
 VMnetUserif interface adapted from GuestGate v1.0.8, internal/vmnet/driver_windows.go
 https://github.com/threatexpert/GuestGate/tree/v1.0.8
 Go and gVisor dependency notices accompany the optional adapter in adapter-licenses/.
