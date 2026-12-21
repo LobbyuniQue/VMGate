@@ -6,6 +6,7 @@ import subprocess
 import time
 
 import core
+import strict_upstream
 from experimental import web_gateway as web
 from . import pulse
 from .flows import SwitchTraffic
@@ -18,6 +19,9 @@ ACK_WINDOW = 1.5
 REFRESH_MARGIN = 4.0
 REFRESH_INTERVAL = core.DNS_IDLE_SECONDS - REFRESH_MARGIN
 CABLE_WAIT = 7  # No permit during this phase. The adapter exits independently at 10 s.
+WEB_START_WINDOW = 16.0
+WEB_READY_TTL = 5.0
+WEB_START_LIMIT = 8
 
 
 async def read_frame(reader):
@@ -84,6 +88,9 @@ class PipeIngress(web.Ingress):
         self.streams = {}
         self.process = self.reader = None
         self.priming = None
+        self.web_until = 0
+        self.web_started = 0
+        self.web_slots = {}
         self.refresh_at = 0
         self.dns_metrics = dict(warmups=0, warmFailures=0, reopens=0, servfail=0, answers=0, lastMs=None)
         session.dns_reopen = self._reopen_dns
@@ -230,6 +237,7 @@ class PipeIngress(web.Ingress):
             elif response[7]:
                 self.dns_metrics["answers"] += 1
                 self.dns_metrics["lastMs"] = round((time.monotonic() - started) * 1000)
+                self._prepare_web(1)
         return response
 
     def _lease_ack(self, now):
@@ -242,6 +250,98 @@ class PipeIngress(web.Ingress):
             self.engine._emit("state", "已确认本次独立 DHCP 租约。")
             self.engine._snapshot()
             self._maintain_dns(now)
+            # Only the first lease can start this short burst. No renewal,
+            # probe or DNS refresh can keep a standby connection alive.
+            second = self.session.config.second
+            if second and second.scheme == "socks5" and self.session.guard_token:
+                self.web_until = now + WEB_START_WINDOW
+                self._prepare_web(1)
+
+    def _prepare_web(self, limit):
+        if (len(self.web_slots) >= limit or time.monotonic() >= self.web_until or self.web_started >= WEB_START_LIMIT
+                or not self.valid((self.session.config.guest, 443))):
+            return
+        while len(self.web_slots) < limit and self.web_started < WEB_START_LIMIT:
+            self.web_started += 1
+            task = asyncio.create_task(self._authenticate_web())
+            self.web_slots[task] = None
+            self.session.tasks.add(task)
+            task.add_done_callback(self.session.tasks.discard)
+
+    async def _authenticate_web(self):
+        task = asyncio.current_task()
+        if not self.valid((self.session.config.guest, 443)):
+            self.web_slots.pop(task, None)
+            return None
+        try:
+            async with asyncio.timeout(WEB_READY_TTL):
+                reader, writer = await core._open_chain(self.session, None)
+        except (OSError, EOFError, core.Denied):
+            # Auth refusal and lost first hops already revoke the session in
+            # _open_chain. Do not retry a failed speculative negotiation.
+            self.web_slots.pop(task, None)
+            self.web_until = 0
+            return None
+        except Exception:
+            self.web_slots.pop(task, None)
+            self.fail("control")
+            return None
+        if task in self.web_slots:
+            self.web_slots[task] = asyncio.get_running_loop().call_later(
+                WEB_READY_TTL, self._expire_web, task, writer)
+        return reader, writer, time.monotonic() + WEB_READY_TTL
+
+    def _expire_web(self, task, writer):
+        if self.web_slots.pop(task, None) is not None:
+            self.session.drop(writer)
+
+    async def web_tunnel(self, address, port):
+        session = self.session
+        peer = (session.config.guest, port)
+        if not self.valid(peer):
+            raise core.Denied("来宾出网许可已失效")
+        # The caller already checked this request's HTTP Host / TLS SNI and
+        # resolved both address families. Never store a name or an answer here.
+        while self.web_slots:
+            task = min(self.web_slots, key=lambda t: not t.done())
+            expiry = self.web_slots.pop(task)
+            if expiry:
+                expiry.cancel()
+            try:
+                slot = await task
+            except asyncio.CancelledError:
+                # The caller can be cancelled after the stream was returned
+                # but before this task resumed to take ownership of it.
+                if task.done() and not task.cancelled() and task.result() is not None:
+                    session.drop(task.result()[1])
+                raise
+            if slot is None:
+                raise core.Denied("固定代理握手未完成")
+            reader, writer, deadline = slot
+            if time.monotonic() >= deadline or writer.is_closing() or reader.at_eof():
+                session.drop(writer)
+                continue
+            if reader.exception() or getattr(reader, "_buffer", None):
+                session.drop(writer)
+                raise core.Denied("固定代理在收到目标前返回了异常数据")
+            try:
+                if not self.valid(peer):
+                    raise core.Denied("来宾出网许可已失效")
+                core._check_chain(session)
+                addr = core._public_ip(address, session.countries)
+                self._prepare_web(2)
+                await strict_upstream.socks5_finish(reader, writer, addr, port)
+                if not self.valid(peer):
+                    raise core.Denied("来宾出网许可已失效")
+                return reader, writer
+            except BaseException as exc:
+                session.drop(writer)
+                if isinstance(exc, strict_upstream.FixedRelayError):
+                    raise core.Denied(str(exc)) from None
+                raise
+        if not self.valid(peer):
+            raise core.Denied("来宾出网许可已失效")
+        return await core._tunnel(session, address, port)
 
     async def _pump(self):
         try:
@@ -295,6 +395,14 @@ class PipeIngress(web.Ingress):
 
     def close(self):
         self.ready = False
+        self.web_until = 0
+        for task, expiry in self.web_slots.items():
+            if expiry:
+                expiry.cancel()
+                if task.done() and not task.cancelled():
+                    self.session.drop(task.result()[1])
+            task.cancel()
+        self.web_slots.clear()
         self.session.dns_reopen = None
         if self.priming and not self.priming.done():
             self.priming.cancel()
@@ -339,6 +447,9 @@ class SwitchEngine(web.WebEngine):
 
     def _heartbeat_exit(self, session):
         return pulse.verify(session, self.pulse_stats)
+
+    async def _web_tunnel(self, session, addr, port):
+        return await session.server.web_tunnel(addr, port)
 
     def disconnect(self, session, number):
         async def cancel():

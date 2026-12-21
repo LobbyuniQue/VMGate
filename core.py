@@ -478,9 +478,19 @@ async def _hop_window(session, stage):
 
 
 async def _tunnel(session, addr, port, *, on_greeting=None):
+    return await _open_chain(session, (addr, port), on_greeting)
+
+
+async def _open_chain(session, target, on_greeting=None):
+    """A missing target only prepares a fixed SOCKS relay for an admitted Web guest."""
     _check_chain(session)
     cfg = session.config
     second = cfg.second
+    if session.closed:
+        raise Denied("网关已锁定")
+    if target is None and (not session.guard_token or not cfg.regional or not second or second.scheme != "socks5"
+                           or session.pulse_due is not None or session.probe_timings is not None):
+        raise Denied("当前链路不能提前准备代理连接")
     writer = None
     stage = "firstHop"
     try:
@@ -491,7 +501,7 @@ async def _tunnel(session, addr, port, *, on_greeting=None):
                 kwargs = dict(ssl=ssl.create_default_context(), server_hostname=cfg.upstream)
             reader, stream = await asyncio.open_connection(cfg.upstream, cfg.upstream_port, limit=HEADER_LIMIT, **kwargs)
             writer = session.keep(stream)
-            first_target = (second.address, second.port) if second else (addr, port)
+            first_target = (second.address, second.port) if second else target
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
         if second:
             stage = "secondHop"
@@ -500,16 +510,19 @@ async def _tunnel(session, addr, port, *, on_greeting=None):
                     await _upgrade_tls(writer, second.address)
                 if second.scheme == "socks5":
                     try:
+                        if target is None:
+                            await strict_upstream.socks5_authenticate(reader, writer, second.auth)
+                            return reader, writer
                         options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
                         if on_greeting is not None:
                             options["on_greeting"] = on_greeting
-                        await strict_upstream.socks5_connect(reader, writer, addr, port, second.auth, **options)
+                        await strict_upstream.socks5_connect(reader, writer, *target, second.auth, **options)
                     except strict_upstream.FixedRelayAuthError as exc:
                         raise ProxyAuthDenied(str(exc)) from None
                     except strict_upstream.FixedRelayError as exc:
                         raise Denied(str(exc)) from None
                 else:
-                    await _connect_request(reader, writer, addr, port, second.auth, "第二跳")
+                    await _connect_request(reader, writer, *target, second.auth, "第二跳")
         return reader, writer
     except BaseException as exc:
         if writer is not None:
@@ -1506,6 +1519,9 @@ class Engine:
             return
         return _request(head, headers)
 
+    async def _web_tunnel(self, session, addr, port):
+        return await _tunnel(session, addr, port)
+
     async def _client(self, session, reader, writer):
         upstream = None
         host = None
@@ -1562,7 +1578,7 @@ class Engine:
                 # client think time or the destination's TLS response.
                 phase = "connect"
                 start = session.traffic.clock()
-                remote, upstream = await _tunnel(session, addr, port)
+                remote, upstream = await self._web_tunnel(session, addr, port)
                 if expiry is not None:
                     _grant_remaining(expiry)
                 flow.connected(addr, elapsed(start, session.traffic.clock()), rule.id if rule else None)

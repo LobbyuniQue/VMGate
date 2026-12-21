@@ -1,0 +1,211 @@
+"""Verify the boundary between SOCKS authentication and a permitted guest request."""
+import asyncio
+from dataclasses import replace
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from test_strict_core import core, output_stream, strict_session
+from test_agentless_recovery import question
+from experimental.agentless import ingress
+
+OK = bytes.fromhex("05020100")
+CONNECTED = bytes.fromhex("05000001000000000000")
+HANDSHAKE = b"HTTP/1.1 200 OK\r\n\r\n" + OK
+
+
+class StartupWeb(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.s = strict_session()
+        self.s.guard_token = Mock()
+        self.engine = Mock()
+        self.engine._session = self.s
+        self.engine.admit_gate.return_value = self.engine.peer_gate.return_value = True
+        self.group = self.s.server = ingress.PipeIngress(self.engine, self.s)
+        self.group.ready = True
+        self.group.is_serving = Mock(return_value=True)
+        self.group._maintain_dns = Mock()
+        self.connections = []
+        self.banner = HANDSHAKE
+        self.replies = True
+        self.open = self.enterContext(patch.object(asyncio, "open_connection", side_effect=self.dial))
+
+    async def asyncTearDown(self):
+        tasks = list(self.s.tasks)
+        self.s.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertFalse(self.s.writers or self.group.web_slots)
+
+    async def dial(self, host, port, **kwargs):
+        self.assertEqual((host, port), (self.s.config.upstream, self.s.config.upstream_port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(self.banner)
+        writer = output_stream()
+        writer.is_closing.return_value = False
+
+        def write(packet):
+            if packet.startswith(b"\x05\x01\x00\x01") and self.replies:
+                reader.feed_data(CONNECTED)
+        writer.write.side_effect = write
+        self.connections.append((reader, writer))
+        return reader, writer
+
+    def begin(self):
+        self.group._lease_ack(time.monotonic())
+
+    async def prepared(self):
+        self.begin()
+        await asyncio.gather(*tuple(self.group.web_slots))
+        return self.connections[0]
+
+    def targets(self):
+        return [c.args[0] for _, w in self.connections for c in w.write.call_args_list
+                if c.args[0].startswith(b"\x05\x01\x00\x01")]
+
+    async def test_only_fixed_hop_handshake_no_dns_no_guest_target(self):
+        _, writer = await self.prepared()
+        first, greeting, auth = writer.write.call_args_list
+        self.assertTrue(first.args[0].startswith(b"CONNECT 8.8.4.4:1080 HTTP/1.1\r\n"))
+        self.assertEqual(greeting.args[0], b"\x05\x01\x02")
+        self.assertTrue(auth.args[0].startswith(b"\x01"))
+        self.assertFalse(self.targets() or self.group.leases or self.s.pending_dns)
+        self.assertIsNone(self.s.pulse_hops)
+        self.assertIsNone(self.s.exit_marker)
+        for _ in range(10):
+            self.begin()
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual((await self.group.web_tunnel("8.8.8.8", 443))[1], writer)
+        self.assertEqual(self.targets(), [bytes.fromhex("050100010808080801bb")])
+
+    async def test_session_lock_during_authentication(self):
+        self.banner = HANDSHAKE[:-2]
+        self.begin()
+        task, = self.group.web_slots
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.s.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(self.targets() or self.s.writers)
+        self.assertTrue(self.connections[0][1].transport.abort.called)
+
+    async def test_regions_rejected_even_with_ready_stream(self):
+        await self.prepared()
+        with self.assertRaises(core.PolicyDenied):
+            await self.group.web_tunnel("1.2.3.4", 443)
+        self.assertFalse(self.targets() or self.s.writers)
+
+    async def test_dns_refusal_cannot_direct_the_stream(self):
+        await self.prepared()
+        peer = self.s.config.guest, 53
+        for host in ("example.cn", "example.hk", "example.mo", "baidu.com"):
+            reply = await self.group.answer(question(host), peer)
+            self.assertEqual(reply[3] & 15, 5)
+            self.assertNotIn(host, self.group.leases)
+        self.assertFalse(self.targets())
+
+    async def test_two_requests_never_share_a_destination_stream(self):
+        self.begin()
+        a, b = await asyncio.gather(self.group.web_tunnel("8.8.8.8", 443),
+                                    self.group.web_tunnel("8.8.8.8", 80))
+        self.assertIsNot(a[1], b[1])
+        self.assertEqual(sorted(self.targets()), [bytes.fromhex("05010001080808080050"),
+                                                 bytes.fromhex("050100010808080801bb")])
+        self.assertLessEqual(len(self.group.web_slots), 2)
+
+    async def test_no_retry_after_authentication_denial(self):
+        self.banner = HANDSHAKE[:-1] + b"\x01"
+        self.s.link_failure = Mock(side_effect=lambda *_: self.s.cancel())
+        self.begin()
+        await asyncio.gather(*tuple(self.group.web_slots), return_exceptions=True)
+        self.s.link_failure.assert_called_once_with(self.s, "secondHop", "auth")
+        self.assertTrue(self.s.closed)
+        self.assertEqual(self.open.await_count, 1)
+        self.assertFalse(self.targets() or self.s.writers)
+
+    async def test_ttl_and_total_limit(self):
+        with patch.object(ingress, "WEB_READY_TTL", .1), patch.object(ingress, "WEB_START_LIMIT", 3):
+            await self.prepared()
+            await self.group.web_tunnel("8.8.8.8", 443)
+            await asyncio.gather(*tuple(self.group.web_slots))
+            self.assertEqual(len(self.group.web_slots), 2)
+            await asyncio.sleep(.15)
+            self.assertFalse(self.group.web_slots)
+            self.assertEqual(len(self.s.writers), 1)
+            for _ in range(10):
+                self.group._prepare_web(2)
+            self.assertEqual(self.open.await_count, 3)
+
+    async def test_no_consumption_by_probes_or_dns(self):
+        _, writer = await self.prepared()
+        _, probe = await core._tunnel(self.s, core.RESOLVER_IP, 443)
+        self.assertIsNot(probe, writer)
+        self.assertEqual(writer.write.call_count, 3)
+        self.assertEqual(len(self.group.web_slots), 1)
+
+    async def test_real_clock_expiry_beats_late_timer(self):
+        _, stale = await self.prepared()
+        self.group.web_until = 0
+        with patch.object(ingress.time, "monotonic", return_value=time.monotonic()+ingress.WEB_READY_TTL+1):
+            self.group.lease = time.monotonic()+60
+            _, writer = await self.group.web_tunnel("8.8.8.8", 443)
+        self.assertIsNot(stale, writer)
+        self.assertNotIn(stale, self.s.writers)
+        self.assertEqual(stale.write.call_count, 3)
+
+    async def test_revoke_after_dispatch_cannot_forward_application_data(self):
+        reader, writer = await self.prepared()
+        self.group.web_until = 0
+        self.replies = False
+        task = asyncio.create_task(self.group.web_tunnel("8.8.8.8", 443))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.targets()), 1)
+        self.engine.peer_gate.return_value = False
+        reader.feed_data(CONNECTED)
+        with self.assertRaises(core.Denied):
+            await task
+        self.assertNotIn(writer, self.s.writers)
+        self.assertEqual(writer.write.call_count, 4)
+
+    async def test_skip_other_modes_and_control_sessions(self):
+        self.s.guard_token = None
+        with self.assertRaises(core.Denied):
+            await core._open_chain(self.s, None)
+        self.s.guard_token = Mock()
+        for scheme in ("http", "https"):
+            self.s.config = replace(self.s.config, second=replace(self.s.config.second, scheme=scheme))
+            self.group.lease = 0
+            self.begin()
+            with self.assertRaises(core.Denied):
+                await core._open_chain(self.s, None)
+        self.s.config = replace(self.s.config, second=None, scheme="https", upstream="8.8.4.4")
+        self.group.lease = 0
+        self.begin()
+        with self.assertRaises(core.Denied):
+            await core._open_chain(self.s, None)
+        self.assertFalse(self.group.web_slots)
+        self.open.assert_not_called()
+
+    async def test_unsolicited_data_before_connect_is_rejected(self):
+        reader, writer = await self.prepared()
+        reader.feed_data(CONNECTED)
+        with self.assertRaises(core.Denied):
+            await self.group.web_tunnel("8.8.8.8", 443)
+        self.assertNotIn(writer, self.s.writers)
+        self.assertFalse(self.targets())
+        self.open.assert_awaited_once()
+
+    async def test_stalled_fixed_relay_never_leaves_a_writer(self):
+        self.banner = HANDSHAKE[:-2]
+        with patch.object(ingress, "WEB_READY_TTL", .06):
+            await self.prepared()
+        self.assertFalse(self.group.web_slots or self.targets() or self.s.writers)
+        self.group._prepare_web(2)
+        self.open.assert_awaited_once()
+
+    async def test_permission_lost_before_scheduled_auth(self):
+        self.begin()
+        self.engine.admit_gate.return_value = False
+        await asyncio.gather(*tuple(self.group.web_slots))
+        self.open.assert_not_called()
+        self.assertFalse(self.group.web_slots or self.s.writers)

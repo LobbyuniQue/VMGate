@@ -34,11 +34,15 @@ def _socks_credentials(user, password):
     return b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password
 
 
-async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_at=None, on_greeting=None):
-    """Open one IP-pinned web connection over the existing stream. Never opens a socket."""
+def _web_target(address, port):
     target = _public_address(address)
     if type(port) is not int or port not in (80, 443):
         raise FixedRelayError("固定代理只允许连接已经核准的 Web 端口。")
+    return bytes((5, 1, 0, 1 if target.version == 4 else 4)) + target.packed + port.to_bytes(2, "big")
+
+
+async def socks5_authenticate(reader, writer, basic_auth, *, on_greeting=None):
+    """Negotiate only the configured method and credentials. No destination yet."""
     credentials = b""
     if basic_auth:
         try:
@@ -62,11 +66,26 @@ async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_a
         await writer.drain()
         if await reader.readexactly(2) != b"\x01\x00":
             raise FixedRelayAuthError("固定 SOCKS5 第二跳的用户名或密码未通过验证。")
+
+
+async def socks5_connect(reader, writer, address, port, basic_auth, *, connect_at=None, on_greeting=None):
+    """Validate before sending credentials, including on the heartbeat path."""
+    request = _web_target(address, port)
+    await socks5_authenticate(reader, writer, basic_auth, on_greeting=on_greeting)
     if connect_at is not None:
         # Authenticate a new stream, but never send CONNECT ahead of the exit check.
         while (remaining := connect_at - time.monotonic()) > 0:
             await asyncio.sleep(remaining)
-    writer.write(bytes((5, 1, 0, 1 if target.version == 4 else 4)) + target.packed + port.to_bytes(2, "big"))
+    await _send_connect(reader, writer, request)
+
+
+async def socks5_finish(reader, writer, address, port):
+    """Consume one authenticated, unused stream with a checked IP-literal request."""
+    await _send_connect(reader, writer, _web_target(address, port))
+
+
+async def _send_connect(reader, writer, request):
+    writer.write(request)
     await writer.drain()
     version, reply, reserved, family = await reader.readexactly(4)
     if (version, reply, reserved) != (5, 0, 0):
