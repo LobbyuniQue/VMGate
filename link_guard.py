@@ -282,6 +282,33 @@ def _windows_listeners(address, port):
             yield ip, struct.unpack_from("<I", buf, off + owner)[0]
 
 
+def entry_tcp_state(pid, address, port):
+    """Observe only this worker's outbound socket. Never open a probe connection."""
+    if not isinstance(address, ipaddress.IPv4Address) or not pid:
+        return None
+    try:
+        lib = _iphlp()
+        # TCP_TABLE_OWNER_PID_CONNECTIONS, array of MIB_TCPROW_OWNER_PID.
+        buf = _buffer(lambda b, n: lib.GetExtendedTcpTable(b, n, 0, socket.AF_INET, 4, 0), 32768)
+        count, = struct.unpack_from("<I", buf)
+        if 4 + count * 24 > len(buf):
+            return None
+        pending = False
+        for off in range(4, 4 + count * 24, 24):
+            if (struct.unpack_from("<I", buf, off + 20)[0] != pid or
+                    buf[off+12:off+16] != address.packed or
+                    struct.unpack_from("!H", buf, off+16)[0] != port):
+                continue
+            state, = struct.unpack_from("<I", buf, off)
+            if state == 5:
+                return "tcpConnected"
+            pending |= state == 3
+        return "tcpPending" if pending else None
+    except (OSError, ValueError, AttributeError, Unavailable, ct.ArgumentError, struct.error):
+        # Missing telemetry is not evidence of failure or permission to connect.
+        return None
+
+
 @contextlib.contextmanager
 def route_notifications(wake):
     """Wake a reader on Windows route changes. Polling also covers dropped notifications."""

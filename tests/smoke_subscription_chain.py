@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import statistics
 import subprocess
@@ -135,6 +136,21 @@ async def main(tmp, benchmark=None, guest=False):
                 assert peer == local_hops.RELAY
                 events["node"] += 1
                 if mode == "lost-second":
+                    return
+                if mode == "second-auth":
+                    # Complete SOCKS5 method negotiation, then reject RFC 1929
+                    # authentication before the relay can receive a target.
+                    read = reader.readexactly
+                    version, count = await read(2)
+                    assert version == 5 and 2 in await read(count)
+                    writer.write(b"\5\2")
+                    await writer.drain()
+                    assert await read(1) == b"\1"
+                    assert await read((await read(1))[0]) == b"relay"
+                    assert await read((await read(1))[0]) == b"double-only"
+                    writer.write(b"\1\1")
+                    await writer.drain()
+                    events["auth-denied"] += 1
                     return
                 if benchmark:
                     await asyncio.sleep(.050)
@@ -268,7 +284,8 @@ async def main(tmp, benchmark=None, guest=False):
         def local(node, *args):
             assert node in entries
             kernels.append(args[1])
-            return real(dict(node,server=HOST,port=port), *args)
+            endpoint = silent.getsockname()[1] if scenario == "first-refused" else port
+            return real(dict(node,server=HOST,port=endpoint), *args)
 
         async def loopback(host, port, *args, **kwargs):
             assert host == HOST and port in kernels
@@ -293,6 +310,28 @@ async def main(tmp, benchmark=None, guest=False):
                 assert not errors and not opened, (errors, len(opened))
                 assert len(kernels) == 2 and not any(mihomo._owners(port) for port in kernels)
                 return
+            # Together with the name mismatch above, exercise all four hard
+            # rejection cases over the actual packaged kernel and real sockets.
+            with socket.socket() as silent:
+                silent.bind((HOST, 0))  # prevent port reuse, never listen
+                for scenario, stage, code in (("first-refused", "firstHop", "refused"),
+                                              ("second-auth", "secondHop", "auth"),
+                                              ("region", "exit", "policy")):
+                    await action("test", id=ident, trusted=True)
+                    last = state["nodes"][0]["last"]
+                    assert last["ok"] is False and not state["nodes"][0]["stale"], last
+                    assert (last.get("failedStage"), last.get("failureCode")) == (stage, code), last
+                    assert not events["target"] and not events["guest"] and not errors
+                    if scenario == "first-refused":
+                        assert not events
+                    elif scenario == "second-auth":
+                        assert events == Counter(node=1, **{"auth-denied": 1})
+                    else:
+                        assert events["exit"] == 1
+                    assert not any(mihomo._owners(p) for p in kernels)
+                    print("Rejected offline speed test:", scenario, stage, code, last["timingsMs"])
+                    events.clear()
+            scenario = ""
             await action("test",id=ident,trusted=True)
             sample = state["nodes"][0]["last"]
             assert sample["ok"] and sample["ms"] >= 15, (sample,errors)

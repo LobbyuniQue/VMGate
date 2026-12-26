@@ -299,7 +299,8 @@ def main():
     except core.ProbeError as exc:
         step = {"firstHop": "第一跳代理", "secondHop": "固定第二跳", "exit": "出口地区",
                 "dns": "加密 DNS", "targetTls": "目标 HTTPS"}.get(exc.failed_stage, "上游")
-        send("error", f"{step}验证失败，本次未操作网卡。{exc}。请检查链路后重新开启。")
+        public = core.probe_fields(exc.timings_ms, exc.failed_stage, exc.failure_code)
+        send("error", f"{step}验证失败，本次未操作网卡。{exc}。请检查链路后重新开启。", **public)
     except core.Denied:
         send("error", "网关开启失败。请检查代理、出口地区和网卡占用。")
     except (ValueError, KeyError, TypeError, AttributeError):

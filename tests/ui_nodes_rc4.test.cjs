@@ -355,6 +355,26 @@ test('RC4 certificate evidence stays scoped to first hop and only documented iss
   }
 });
 
+test('RC5 entry observations are scoped to the local TCP stack and export only public codes',async t=>{
+  const nodes=['tcpConnected','PRIVATE_RAW'].map((entrySignal,i)=>sample(i+1,{last:{
+    ok:false,reason:'入口节点超时',at:stamp,failedStage:'firstHop',failureCode:'timeout',
+    entrySignal,timingsMs:{entryTcp:32,PRIVATE_TIMING:34567},transport:'tcpTls',routeHint:'tunnel'
+  }}));
+  const {p}=await panel(t,{nodes});
+  for(const i of [0,1]){
+    await p.locator('button.n-ms').nth(i).click();
+    const info=await p.innerText('#n-confirm');
+    assert.equal(info.includes('宿主已观测到 TCP 建连'),i===0);
+    assert.doesNotMatch(info,/PRIVATE_|34567/);
+    const [download]=await Promise.all([p.waitForEvent('download'),press(p,'导出脱敏报告')]);
+    const report=JSON.parse(fs.readFileSync(await download.path(),'utf8'));
+    assert.equal(report.entrySignal,i===0?'tcpConnected':undefined);
+    assert.deepEqual(report.timingsMs,{entryTcp:32});
+    if(i===0)await shot(p,'rc5-entry-observed');
+    await press(p,'返回节点');
+  }
+});
+
 test('RC4 online state prevents network actions and leaves immediate lock available',async t=>{
   const {p,calls}=await panel(t,{nodes:[sample(1)],options:{online:true}});
   await size(p,320,640);

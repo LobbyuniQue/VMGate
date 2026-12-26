@@ -38,7 +38,8 @@ SETUP_TIMEOUT = 18
 SPEED_FIRST_TUNNEL_TIMEOUT = 8
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
 RELAY_TIMINGS = ("relayGreeting", "relayAuth", "relayConnect", "relayTls")
-PROBE_TIMINGS = (*PROBE_STAGES, *RELAY_TIMINGS, "firstReady", "relayReply", "total")
+PROBE_TIMINGS = (*PROBE_STAGES, *RELAY_TIMINGS, "firstReady", "relayReply", "entryTcp", "total")
+ENTRY_SIGNALS = ("tcpPending", "tcpConnected", "adapterReady", "notObserved", "quicTimeout", "dialTimeout")
 PROBE_FAILURES = (*mihomo.DIAL_REASONS, *strict_upstream.RelayHandshakeError.MESSAGES,
                   "auth", "network", "policy", "unverified")
 IDLE_TIMEOUT = 120
@@ -145,7 +146,7 @@ def probe_diagnostics(session, result=None):
         capture = getattr(kernel, "first_timings", None)
         split = capture() if callable(capture) else None
         if isinstance(split, dict):
-            timings.update({k: split[k] for k in ("firstReady", "relayReply") if k in split})
+            timings.update({k: split[k] for k in ("firstReady", "relayReply", "entryTcp") if k in split})
         # The local proxy can acknowledge CONNECT before dialing. A genuine
         # relay reply or explicit auth failure takes precedence over warnings.
         if (result is None or (stage == "secondHop" and code in ("relayGreeting", "timeout")
@@ -154,10 +155,15 @@ def probe_diagnostics(session, result=None):
             label = issue() if callable(issue) else None
             observed = next((k for k, v in mihomo.DIAL_REASONS.items() if v == label), None)
             alive = getattr(kernel, "alive", None)
-            if observed:
+            if observed and (observed == "certificate" or "firstReady" not in timings):
                 stage, code = "firstHop", observed
             elif callable(alive) and alive() is False:
                 stage, code = "firstHop", "kernel"
+        if stage in ("firstHop", "secondHop"):
+            signal = getattr(kernel, "entry_signal", None)
+            event = signal() if callable(signal) else None
+            if event in ENTRY_SIGNALS:
+                out["entrySignal"] = event
     if stage == "firstHop" and code == "certificate":
         issue = getattr(kernel, "certificate_issue", None)
         if issue in ("name", "authority", "validity"):
@@ -992,17 +998,27 @@ async def _verify_exit(session, tunnel_ready=None):
     addr = _public_ip(RESOLVER_IP, session.countries)
     # The cold tunnel of a user-initiated speed test gates both DNS requests.
     # Bound a silent entry without shortening activation or heartbeat budgets.
-    if tunnel_ready is not None and session.speed_test:
-        async with asyncio.timeout(SPEED_FIRST_TUNNEL_TIMEOUT):
-            reader, writer = await _tunnel(session, addr, 443)
-    else:
-        reader, writer = await _tunnel(session, addr, 443)
+    writer = None
     try:
+        if tunnel_ready is not None and session.speed_test:
+            observe = getattr(session.config.local_core, "observe_transport", None)
+            monitor = asyncio.create_task(observe()) if callable(observe) else None
+            try:
+                async with asyncio.timeout(SPEED_FIRST_TUNNEL_TIMEOUT):
+                    reader, writer = await _tunnel(session, addr, 443)
+            finally:
+                if monitor is not None:
+                    monitor.cancel()
+                    await asyncio.gather(monitor, return_exceptions=True)
+        else:
+            reader, writer = await _tunnel(session, addr, 443)
         if tunnel_ready is not None:
             tunnel_ready.set()
         return await _exit_response(session, InnerTLS(reader, writer, TRACE_NAME))
     finally:
-        session.drop(writer)
+        # Cancellation may arrive during observer shutdown, after CONNECT.
+        if writer is not None:
+            session.drop(writer)
 
 
 def _probe_reason(exc):

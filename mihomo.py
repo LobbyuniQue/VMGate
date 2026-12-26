@@ -1,4 +1,5 @@
 """VMGate's optional Windows x64 first hop. No shared daemon or management API."""
+import asyncio
 import ctypes
 from contextlib import contextmanager
 import hashlib
@@ -213,6 +214,8 @@ class FirstHop:
         self.transport = None
         self.certificate_issue = None
         self._first_peer = self._first_start = self._ready_at = self._reply_at = None
+        self._entry_peer = self._entry_tcp_at = None
+        self._tcp_pending = False
         self._issue = self._reader = None
         self._received = threading.Event()
         self.closed = threading.Event()
@@ -260,13 +263,53 @@ class FirstHop:
             self._reply_at = time.monotonic_ns()
             self._first_peer = None
 
+    async def observe_transport(self):
+        """Bounded sampling for the first speed-test tunnel, never for live traffic."""
+        if self.transport == "quic" or not self._entry_peer or not self.proc:
+            return
+        for delay in (.025, .075, .15, .25, .5, 1., 2.):
+            await asyncio.sleep(delay)
+            if self._ready_at is not None or self._reply_at is not None or not self.alive():
+                return
+            if self._first_start is None:
+                continue
+            peer = self._entry_peer
+            if not peer:
+                return
+            observed = await asyncio.to_thread(link_guard.entry_tcp_state, self.proc.pid, *peer)
+            if not self.alive() or self._ready_at is not None or self._reply_at is not None:
+                return
+            if observed == "tcpConnected":
+                self._entry_tcp_at = time.monotonic_ns()
+                return
+            self._tcp_pending |= observed == "tcpPending"
+
+    def entry_signal(self):
+        if self._first_start is None:
+            return None
+        if self._ready_at is not None or self._reply_at is not None:
+            return "adapterReady"
+        if self.transport != "quic" and self._entry_tcp_at is not None:
+            return "tcpConnected"
+        if self._issue == DIAL_REASONS["timeout"]:
+            return "quicTimeout" if self.transport == "quic" else "dialTimeout"
+        return "tcpPending" if self._tcp_pending else "notObserved"
+
     def first_timings(self):
         # Bound the estimate to the first response. A delayed or missing pipe
         # event cannot establish either side of the split.
         start, ready, reply = self._first_start, self._ready_at, self._reply_at
-        if start is None or ready is None or (reply is not None and ready > reply) or ready < start:
-            return {}
-        result = {"firstReady": (ready - start) // 1_000_000}
+        result = {}
+        if start is None:
+            return result
+        tcp = self._entry_tcp_at
+        if (self.transport != "quic" and tcp is not None and tcp >= start
+                and (ready is None or tcp <= ready) and (reply is None or tcp <= reply)):
+            # First observation is an upper bound, never a TCP round trip time.
+            result["entryTcp"] = (tcp - start) // 1_000_000
+        if ready is None or (reply is not None and ready > reply) or ready < start:
+            return result
+        result["firstReady"] = (ready - start) // 1_000_000
         if reply is not None:
             result["relayReply"] = (reply - ready) // 1_000_000
         return result
@@ -299,6 +342,8 @@ class FirstHop:
                 raise OSError
             user, secret = secrets.token_hex(12), secrets.token_hex(24)
             diagnostics = self._on_certificate_error is not None
+            if diagnostics and self.transport != "quic":
+                self._entry_peer = (ipaddress.ip_address(node["server"]), node["port"])
             data = _payload(node, relay, self.port, user, secret, diagnostics)
             with self._lock:
                 if self.closed.is_set() or self.proc:
@@ -342,6 +387,7 @@ class FirstHop:
         self.closed.set()
         with self._lock:
             self._first_peer = None
+            self._entry_peer = None
             self.config = None
             if self._job_close:
                 self._job_close()

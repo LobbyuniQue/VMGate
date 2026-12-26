@@ -1,6 +1,6 @@
 # VMGate 免 Guest 接入
 
-从 v1.5.0 开始提供此入口。使用 v1.5-rc.4 完整包时，另可选择[独立 Mihomo 双跳](nodes.md)。Lite 只提供外部代理。
+从 v1.5.0 开始提供此入口。使用 v1.5-rc.5 完整包时，另可选择[独立 Mihomo 双跳](nodes.md)。Lite 只提供外部代理。
 
 在 Windows x64 宿主机的 `VMGate.exe` 选择「免 Guest」，或运行 `VMGate.exe --agentless`。它只为指定 VMware 来宾提供网页访问，在来宾内无需安装 VMGate、设置系统代理或导出回执。已有 G6、G7 部署请继续使用对应入口。切换前先锁定并退出其他网关。
 
