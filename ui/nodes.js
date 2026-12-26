@@ -6,12 +6,12 @@ window.VMGateNodes = (() => {
   const region = cc => /^[A-Z]{2}$/.test(cc) ? regions.of(cc) + ' · ' + cc : '待解析';
   const time = ts => new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false});
   const stages = {firstHop:'本机内核接入',secondHop:'第二跳',exit:'出口核验',dns:'受保护的 DNS',targetTls:'目标 HTTPS'};
-  const relayStages = {entryTcp:'入口 TCP 建连',relayGreeting:'中继握手（含远端建链）',relayTls:'中继 TLS',relayAuth:'中继认证',relayConnect:'中继连接目标',
+  const relayStages = {entryTcp:'入口 TCP 建连观测上限',relayGreeting:'中继握手（含远端建链）',relayTls:'中继 TLS',relayAuth:'中继认证',relayConnect:'中继连接目标',
     firstReady:'首条隧道出站就绪（约）',relayReply:'首条隧道握手应答（约）'};
   const transports = {tcp:'TCP',tcpTls:'TCP / TLS',quic:'QUIC'};
   const routeHints = {tunnel:'隧道',virtual:'虚拟网卡',ethernet:'以太网',wifi:'Wi-Fi',other:'其他',unknown:'未识别'};
   const entrySignals = {
-    dialTimeout:'入口拨号超时',tcpPending:'已请求连接，尚未确认 TCP 建立',tcpConnected:'TCP 已连，中继未应答',quicTimeout:'QUIC 未获应答',
+    dialTimeout:'入口拨号超时',tcpPending:'已请求连接，尚未确认 TCP 建立',tcpConnected:'宿主已观测到 TCP 建连',quicTimeout:'QUIC 建链超时',
     notObserved:'未观测到入口事件',adapterReady:'已观测到出站就绪'
   };
   const certificateIssues = {
@@ -837,7 +837,7 @@ window.VMGateNodes = (() => {
       summary.append(tag('p','n-help','第一跳传输 '+transport+' · 宿主选路 '+route+(last.exit?' · 出口 '+region(last.exit):'')));
       if(known(entrySignals,last.entrySignal)){
         const timing=last.timingsMs?.entryTcp;
-        summary.append(tag('p','n-help','入口观测 · '+entrySignals[last.entrySignal]+(milliseconds(timing)?' · TCP '+timing+' ms':'')));
+        summary.append(tag('p','n-help','入口观测 · '+entrySignals[last.entrySignal]+(milliseconds(timing)?' · '+relayStages.entryTcp+' '+timing+' ms':'')));
       }
       panel.append(summary);
       if(!last.ok) panel.append(tag('p','n-warn',repair(last)));
@@ -875,7 +875,7 @@ window.VMGateNodes = (() => {
       panel.append(meter({...stages,total:'核验总耗时'}));
       const details=tag('details','n-measurements');
       details.append(tag('summary','','中继与内核明细'),meter(relayStages));
-      if(known(entrySignals,last.entrySignal))details.append(tag('p','','仅记录本次测速进程的入口事件。TCP 已连接并不代表证书核验通过，也不能据此判断中继是否故障。'));
+      if(known(entrySignals,last.entrySignal))details.append(tag('p','','仅记录本次测速进程的宿主入口事件。宿主 TCP 建连无法确认远端连接或证书核验结果，也不能据此判断中继是否故障。'));
       if(unknown.length) details.append(tag('p','','耗时未知 · '+unknown.join('、')));
       details.append(tag('p','','本机内核接入表示本地 CONNECT。出站就绪可能包含到中继的建链，不能据此拆分远端 TCP、QUIC 或 TLS 耗时。'));
       panel.append(details,tag('p','n-help','阶段可能重叠，不能相加。仅导出协议、选路类别、时间、阶段耗时与结果码。'));

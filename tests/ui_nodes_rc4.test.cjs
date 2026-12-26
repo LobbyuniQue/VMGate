@@ -370,8 +370,8 @@ const {matrix,checkLayout}=require('./ui_layout.cjs');
 
 test('Shared library at four sizes, keyboard inspection, selective entry signals and no automatic changes',async t=>{
   const signals=[
-    ['dialTimeout','入口拨号超时'],['tcpPending','尚未确认 TCP 建立'],['tcpConnected','TCP 已连，中继未应答'],
-    ['quicTimeout','QUIC 未获应答'],['notObserved','未观测到入口事件'],['adapterReady','已观测到出站就绪'],
+    ['dialTimeout','入口拨号超时'],['tcpPending','尚未确认 TCP 建立'],['tcpConnected','宿主已观测到 TCP 建连'],
+    ['quicTimeout','QUIC 建链超时'],['notObserved','未观测到入口事件'],['adapterReady','已观测到出站就绪'],
     ['PRIVATE_RAW','']
   ];
   const rows=[
@@ -399,7 +399,7 @@ test('Shared library at four sizes, keyboard inspection, selective entry signals
     await p.keyboard.press('Enter');
     assert((await p.innerText('#n-confirm')).includes(label));
     await p.click('.n-measurements summary');
-    assert.match(await p.innerText('#n-confirm'),/入口 TCP 建连[\s\S]*37 ms/);
+    assert.match(await p.innerText('#n-confirm'),/入口 TCP 建连观测上限[\s\S]*37 ms/);
     assert.doesNotMatch(await p.innerText('#n-confirm'),/PRIVATE_RAW|88888/);
     await checkLayout(p,['#n-dialog','#n-content','#n-confirm','.n-meter'],['.n-measurements summary']);
     const [download]=await Promise.all([p.waitForEvent('download'),press(p,'导出脱敏报告')]);
