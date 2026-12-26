@@ -17,11 +17,13 @@ import domain_policy
 import settings
 import geodb
 import link_guard
+import mihomo
+from node_service import NodeService
 from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
 from claude_rules import (catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids,
                           permanent, TEMPORARY_MINUTES)
-from core import ANTHROPIC_INGRESS, Engine, HeartbeatError
+from core import ANTHROPIC_INGRESS, Countries, Engine, HeartbeatError
 from deploy import identity, kit, observer
 from deploy.history import DeploymentHistory
 
@@ -101,6 +103,7 @@ class Controller:
         self.operation = threading.Lock()
         self.reviewing_link = False
         self.engine_shutdown = threading.Lock()
+        self.kernel = None  # Live or probing. Never persisted or exported to a Guest.
         self.disposed = False
         self.done = threading.Event()
         self.clock = clock
@@ -135,6 +138,7 @@ class Controller:
         self.verification = {k: check() for k in ("host", "upstream", "guest")}
         db = geodb.path_for(ROOT)
         self.db_path = db
+        self.nodes = NodeService(self.profiles.root, db)
         self.db_stamp = None
         self.country = dict(ready=False, version="2026-12", records=geodb.V4_COUNT + geodb.V6_COUNT)
         self.verify_country()
@@ -175,7 +179,8 @@ class Controller:
         # The relay checks the deadline itself, even between expiry worker ticks.
         with self.mutex:
             now = self.clock()
-            return (self.online and (self.link_mark is None or now < self.link_until)
+            return (self.online and (self.kernel is None or self.kernel.alive())
+                    and (self.link_mark is None or now < self.link_until)
                     and (not self.pulse_until or now < self.pulse_until)
                     and (self.vm_sample is None or now < self.vm_until)
                     and all(now < self.deadlines.get(k, 0) for k in HEALTH_NAMES))
@@ -389,7 +394,8 @@ class Controller:
         with self.mutex:
             if not self.online or self.link_mark is None:
                 return
-            epoch, cfg, previous = self.epoch, self.config, self.link_mark
+            cfg = self.kernel.config if self.kernel else self.config
+            epoch, previous = self.epoch, self.link_mark
             started = self.clock()
         try:
             current = self._sample_link(cfg)
@@ -559,9 +565,10 @@ class Controller:
                       "[已隐藏]", text)
         for field in ("upstream", "secondHop"):
             proxy = (getattr(self, "config", {}).get(field) or {})
-            secret = proxy.get("password")
-            if secret:
-                text = text.replace(secret, "[已隐藏]")
+            node = proxy.get("node", {})
+            for secret in (proxy.get("password"), node.get("password"), node.get("uuid"), node.get("username")):
+                if secret:
+                    text = text.replace(secret, "[已隐藏]")
         return " ".join(text.split())[:420]
 
     def public_error(self, error):
@@ -655,7 +662,9 @@ class Controller:
             activity = self.engine.rule_activity() if online and hasattr(self.engine, "rule_activity") else None
             expired = [r["domain"] for r in self.config["customRules"]
                        if "expiresAt" in r and r["expiresAt"] <= claude_rules.grant_now()]
-            return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
+            return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(),
+                                 kernel=dict(available=mihomo.installed(), version=mihomo.VERSION,
+                                             running=bool(self.kernel and self.kernel.alive())), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
                                  ruleActivity=activity, expiredRules=expired, temporaryMinutes=list(TEMPORARY_MINUTES),
                                  ruleSources=dict(domains=self.domain_info, ingressCount=len(ANTHROPIC_INGRESS),
                                                   domainSha256=domain_policy.SHA256, countryCsvSha256=geodb.CSV_SHA),
@@ -719,6 +728,7 @@ class Controller:
     def _revoke(self):
         # Caller holds mutex. Do not wait for the async engine under this lock.
         self.epoch += 1
+        self.nodes.cancel()
         self.online = False
         self.link_mark = None
         self.link_until = self.pulse_until = self.pulse_due = 0
@@ -734,8 +744,11 @@ class Controller:
     def _stop_engine(self):
         try:
             with self.engine_shutdown:
-                if not self.disposed:
-                    self.engine.stop()
+                try:
+                    if not self.disposed:
+                        self.engine.stop()
+                finally:
+                    self._close_kernel()
         finally:
             with self.mutex:
                 self.stopping -= 1
@@ -821,12 +834,60 @@ class Controller:
         self._record_deployment(cfg, result)
         return result
 
+    def _close_kernel(self, expected=None):
+        with self.mutex:
+            if not self.kernel or (expected and self.kernel is not expected):
+                return
+            kernel, self.kernel = self.kernel, None
+        kernel.close()
+
+    def _runtime_route(self, cfg, epoch):
+        if not mihomo.enabled(cfg):
+            return cfg
+        with self.mutex:
+            if self.stopping or self.done.is_set() or epoch != self.epoch:
+                raise ValueError("独立内核启动已取消。")
+            if self.online:
+                if not self.kernel or not self.kernel.alive() or cfg != self.config:
+                    raise ValueError("内核会话不匹配，保持锁定。")
+                return self.kernel.config
+            if self.kernel:
+                raise ValueError("独立内核仍在关闭，请稍后重试。")
+            kernel = self.kernel = mihomo.FirstHop()
+        try:
+            runtime = kernel.start(cfg, Countries(self.db_path),
+                                   lambda: self._link_failed(epoch, "Mihomo 已退出，网关已锁定。"))
+            with self.mutex:
+                if epoch != self.epoch or self.kernel is not kernel or not kernel.alive():
+                    raise ValueError("独立内核已停止，保持锁定。")
+            return runtime
+        except BaseException:
+            self._close_kernel(kernel)
+            raise
+
+    def _probe_route(self, cfg, epoch, *, sample=False):
+        # An online recheck must reuse the exact live credentials and process
+        # so Engine._probe_only can compare the live exit with the new probe.
+        with self.mutex:
+            temporary = not self.online
+        runtime = self._runtime_route(cfg, epoch)
+        kernel = runtime.get("_local_core")
+        try:
+            mark = self._sample_link(runtime) if sample else None
+            result = self.engine.probe(runtime)
+            if (sample and self._sample_link(runtime) != mark) or (kernel and not kernel.owns_port()):
+                raise ValueError("验证期间代理监听发生变化。")
+            return result
+        finally:
+            if temporary and kernel:
+                self._close_kernel(kernel)
+
     def probe(self, cfg):
         epoch = self.epoch
         try:
             if cfg["blockRegions"]:
                 self._require_region_data()
-            result = self.engine.probe(cfg)
+            result = self._probe_route(cfg, epoch)
             if not result.get("ok"):
                 raise ValueError("上游代理未通过 HTTPS 探测。")
             self._record_check("upstream", verified_link(result), epoch)
@@ -861,6 +922,7 @@ class Controller:
                     raise ValueError("启动已取消。")
             if hasattr(self.engine, "set_observer_key"):
                 self.engine.set_observer_key(observer.load(self.directory, self.pairing))
+            cfg = self._runtime_route(cfg, epoch)
             first = self._sample_link(cfg)
             def on_proxy_loss(stage, reason=None):
                 if reason == "auth":
@@ -897,7 +959,8 @@ class Controller:
             self._failed_check("upstream", exc, epoch)
             raise
         with self.mutex:
-            cancelled = self.epoch != epoch or self.clock() >= self.deadlines["host"]
+            cancelled = (self.epoch != epoch or self.clock() >= self.deadlines["host"]
+                         or self.kernel is not None and not self.kernel.alive())
             if not cancelled:
                 self._record_check("upstream", verified_link(result), epoch)
                 self.metrics.record(True, result)
@@ -914,6 +977,7 @@ class Controller:
                 self.pulse_wake.set()
         if cancelled:
             self.engine.stop()
+            self._close_kernel()
             raise ValueError("启动已取消或宿主复核已过期。")
 
     @property
@@ -1010,8 +1074,13 @@ class Controller:
                 if nic.get("alias") == payload.get("interfaceAlias") and nic.get("ip") == payload.get("listenIp"):
                     payload = {**payload, "prefixLength": nic["prefixLength"]}
                     break
+            if isinstance(payload.get("upstream"), dict):
+                payload = dict(payload, upstream=self.nodes.library.expand(payload["upstream"]))
             new = settings.validate(payload, cfg)
             self.profiles.ensure_available(new)
+            if mihomo.enabled(new):
+                self._require_region_data()
+                mihomo.validate_candidate(new, Countries(self.db_path))
             if changes.rebind(cfg, new):
                 # A once-only exception cannot follow a change in guest identity.
                 if any("expiresAt" in row and row not in cfg["customRules"] for row in new["customRules"]):
@@ -1081,6 +1150,9 @@ class Controller:
         return f"{self.revision}.{self.epoch}"
 
     def perform(self, action, payload, *, review=None):
+        if action == "nodes" and payload.get("op") == "cancel":
+            self.nodes.cancel()
+            return {"ok": True}
         if action == "stop":
             self.lock_gateway("已手动断网，活动连接已关闭。")
             return "已断网"
@@ -1102,6 +1174,13 @@ class Controller:
                 cfg = deepcopy(self.config)
             if self.profiles.error or (self.profile_error and action not in ("recheck-data","select-profile","refresh")):
                 raise ValueError(self.profiles.error or self.profile_error)
+            if action == "nodes":
+                with self.mutex:
+                    if self.stopping or epoch != self.epoch or self.done.is_set():
+                        raise RevisionConflict("网关状态变化，请重新打开节点库。")
+                    scope = f"{self.revision}.{epoch}"
+                    online = self.online
+                return self.nodes.command(payload, cfg, scope, online or self.engine.status().get("running"))
             if action == "recheck-data":
                 if set(payload) != {"revision"} or self.online or self.engine.status().get("running"):
                     raise ValueError("请先锁定网关，再检查数据和原档案。")
@@ -1198,6 +1277,8 @@ class Controller:
                 message = "上游 HTTPS 测试通过。"
             elif action == "region":
                 enabled = payload.get("enabled")
+                if enabled is False and mihomo.enabled(cfg):
+                    raise ValueError("独立内核强制开启地区封锁。如需修改请先切换到外部代理。")
                 if type(enabled) is not bool:
                     raise ValueError("请选择地区策略。")
                 with self.mutex:

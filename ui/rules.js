@@ -112,6 +112,7 @@ const rulePanel = (() => {
       : serverBusy() ? (state.status.reviewingLink ? '正在自动复核链路。' : '后台正在检查。') +
           '可以编辑草稿，检查结束后再核对保存。'
       : diffs.rules ? '白名单有未保存的改动。核对并确认后才会生效。'
+      : !savedConfig().blockRegions && usingKernel() ? '当前链路未开启地区封锁。保存独立内核链路后将强制开启。'
       : !savedConfig().blockRegions ? '地区封锁已关闭，当前不会使用 ECH 例外。'
       : locked ? '网关已锁定。可继续编辑，出网前请回到总览复核。' : '';
     banner.hidden = !message;

@@ -74,9 +74,12 @@ public sealed partial class Agentless : Form {
     readonly float scale;
     readonly Panel sheet = new Panel();
     Panel vmBox, linkBox;
-    Button pickProfile, configure, inspect, start, deploy, restore;
+    Button pickProfile, configure, inspect, start, deploy, restore, library;
+    string selectedNode, selectedName;
+    bool browsingNodes;
     Label manualHint, cableHint;
     object fixedHop;
+    readonly TextBox node = new TextBox { AccessibleName="单节点链接或 JSON", UseSystemPasswordChar=true, MaxLength=4096 };
     Label headline, details, metrics, note;
     Lifetime lifetime;
     Process worker;
@@ -163,12 +166,24 @@ public sealed partial class Agentless : Form {
         mode.AccessibleName="代理来源";
         mode.DropDownStyle=ComboBoxStyle.DropDownList;
         mode.Items.AddRange(new object[]{"读取已有档案","本机 + 固定二跳","固定 HTTPS 单跳"});
+        if (File.Exists(Path.Combine(root,"app","components","mihomo.exe"))) mode.Items.Add("独立 Mihomo 双跳");
         Place(linkBox,mode,18,52,174,31);
         FileRow(linkBox,profile,"代理档案路径",204,52,355);
         pickProfile=Btn(linkBox,"选配置",569,46,102,37,delegate {Browse(false);});
         port.AccessibleName = "127.0.0.1 代理端口";
         port.MaxLength=5;
         Place(linkBox,port,204,52,98,30);
+        Place(linkBox,node,204,52,207,30);
+        library=Btn(linkBox,"节点库",421,46,102,37,delegate {
+            if(worker!=null || mode.SelectedIndex!=3) return;
+            checking=browsingNodes=true;
+            RunWorker(new {action="nodes", nodeId=selectedNode, node=node.Text.Trim(), @fixed=fixedHop});
+        });
+        node.TextChanged += delegate {
+            selectedNode=selectedName=null;
+            if(mode.SelectedIndex==3) note.Text=ManagedNote();
+            ResetHint();
+        };
         manualHint=Txt(linkBox,"",314,47,215,34,14,Muted);
         configure=Btn(linkBox,"填写第二跳",536,46,135,37,Configure);
         note=Txt(linkBox,"",18,90,660,25,14,Muted);
@@ -215,21 +230,32 @@ public sealed partial class Agentless : Form {
             "先选 .vmx，首次使用请点“自动部署”。来宾 IPv4 和 DNS 需自动获取。" :
             "选择链路后点击“验证并开启”。发现多张网卡时将停止转发，其他网卡仍可能联网。","");
     }
+    string ManagedNote() {
+        string second=fixedHop==null?"待填写固定第二跳":"固定第二跳已填写";
+        string first=selectedNode!=null?"已选第一跳  ·  "+selectedName:
+            node.Text.Trim().Length>0?"已填写第一跳，开启前将验证。":"从节点库选择第一跳，或粘贴单个节点链接。";
+        return second+"     "+first;
+    }
     void ChangeRoute() {
-        bool saved = mode.SelectedIndex == 0, dual = mode.SelectedIndex == 1;
-        port.Visible = dual;
+        bool saved = mode.SelectedIndex == 0, managed = mode.SelectedIndex == 3;
+        bool dual = managed || mode.SelectedIndex == 1;
+        port.Visible = mode.SelectedIndex == 1;
+        node.Visible = library.Visible = managed;
+        if (!managed) { selectedNode=selectedName=null; node.Clear(); }
         profile.Visible = pickProfile.Visible = saved;
-        configure.Visible = manualHint.Visible = !saved;
+        configure.Visible = !saved;
+        manualHint.Visible = !saved && !managed;
         manualHint.Text = dual ? "← 本机 HTTP 端口" : "需要公网 IP 和有效证书";
         configure.Text = dual ? "填写第二跳" : "填写单跳";
         fixedHop = null;
-        note.Text = saved ? "只读取 config.json 中的代理链路。不会修改原配置，也不继承域名例外。" :
+        note.Text = managed ? ManagedNote() :
+            saved ? "只读取 config.json 中的代理链路。不会修改原配置，也不继承域名例外。" :
             dual ? "第一跳固定为 127.0.0.1 的 HTTP / Mixed 端口，第二跳必须是固定境外公网 IP。"
                  : "单跳必须使用境外 HTTPS 代理，证书需与固定 IP 匹配。";
         ResetHint();
     }
     void Configure() {
-        bool dual=mode.SelectedIndex==1;
+        bool dual=mode.SelectedIndex==1 || mode.SelectedIndex==3;
         using(var form=new Form()) {
             form.Font=Font;
             form.Text=dual?"设置固定第二跳":"设置 HTTPS 单跳";
@@ -289,6 +315,7 @@ public sealed partial class Agentless : Form {
                 fixedHop = new {scheme=protocol,host=address.ToString(),port=n,username=user.Text,password=password.Text};
                 manualHint.Text="已设置  ·  "+scheme.Text;
                 configure.Text=dual?"重填第二跳":"重填单跳";
+                if(mode.SelectedIndex==3)note.Text=ManagedNote();
                 form.DialogResult=DialogResult.OK;
             });
             if(form.ShowDialog(this)==DialogResult.OK)ResetHint();
@@ -347,7 +374,7 @@ public sealed partial class Agentless : Form {
         recent.BackColor=running ? Tint : Color.FromArgb(39,81,72);
         deploy.BackColor=running ? Tint : Green;
         start.Enabled = !(running && editing);
-        start.Text = running ? (editing?"正在处理网卡…":checking?"取消检查":"立即断开"):"验证并开启";
+        start.Text = running ? (browsingNodes?"关闭节点库":editing?"正在处理网卡…":checking?"取消检查":"立即断开"):"验证并开启";
         start.BackColor = running && !editing ? Danger : Green;
     }
     void Halt(bool notify) {
@@ -361,8 +388,12 @@ public sealed partial class Agentless : Form {
         if(old!=null) old.Dispose();
         CloseFlows();
         editing=false;
+        bool wasBrowsing=browsingNodes;
+        browsingNodes=false;
         Buttons(false);
-        if(notify) ShowState(checking?"idle":"locked",checking?"本次检查已取消。":"已停止转发。虚拟网卡可能仍显示连接，重新开启前会再次验证。","");
+        if(notify) ShowState(checking?"idle":"locked",wasBrowsing?"节点库已关闭，当前选择保持不变。":
+            checking?"本次检查已取消。":"已停止转发。虚拟网卡可能仍显示连接，重新开启前会再次验证。","");
+        checking=false;
     }
     int? PreferredNetwork() {
         return network.SelectedIndex==0 ? (int?)null : int.Parse(network.Text.Substring(5));
@@ -390,6 +421,9 @@ public sealed partial class Agentless : Form {
         if(!checkOnly && mode.SelectedIndex==1 && (!int.TryParse(port.Text,out p) || p<1 || p>65535)) {
             ShowState("error","请填写 1 至 65535 的有效本机代理端口。","");port.Focus();return;
         }
+        if(!checkOnly && mode.SelectedIndex==3 && selectedNode==null && node.Text.Trim().Length==0) {
+            ShowState("error","请从节点库选择第一跳，或粘贴单节点链接。","");library.Focus();return;
+        }
         if(!checkOnly && mode.SelectedIndex==0 && profile.Tag==null) {
             ShowState("error","请选择代理档案的 config.json。","");pickProfile.Focus();return;
         }
@@ -399,7 +433,9 @@ public sealed partial class Agentless : Form {
         checking=checkOnly;
         var request=new {action=checkOnly?"check":"open", vmx=(string)vmx.Tag,
             autoConnect=!checkOnly && autoConnect.Checked,
-            vmnet=PreferredNetwork(),proxy=new string[]{"profile","dual","https"}[mode.SelectedIndex],
+            vmnet=PreferredNetwork(),proxy=new string[]{"profile","dual","https","mihomo"}[mode.SelectedIndex],
+            node=(!checkOnly && mode.SelectedIndex==3)?node.Text.Trim():null,
+            nodeId=(!checkOnly && mode.SelectedIndex==3)?selectedNode:null,
             port=p, @fixed=checkOnly?null:fixedHop, profile=(!checkOnly && mode.SelectedIndex==0)?(string)profile.Tag:null};
         RunWorker(request);
     }
@@ -464,6 +500,25 @@ public sealed partial class Agentless : Form {
         try {
             var message=json.Deserialize<Dictionary<string,object>>(line);
             string state=(string)message["phase"];
+            if(browsingNodes && state=="library") {
+                string url=(string)message["entry"];
+                if(!System.Text.RegularExpressions.Regex.IsMatch(url,@"\Ahttp://127\.0\.0\.1:[0-9]{1,5}/open\?key=[A-Za-z0-9_-]{40,50}\z"))
+                    throw new InvalidOperationException();
+                Process.Start(new ProcessStartInfo(url){UseShellExecute=true});
+                ShowState("idle","节点库已在浏览器打开。选用后会返回这里，也可以随时关闭节点库。","");
+                return;
+            }
+            if(browsingNodes && (state=="selected" || state=="closed")) {
+                Halt(false);
+                if(state=="selected") {
+                    node.Clear();
+                    selectedNode=(string)message["id"];
+                    selectedName=(string)message["name"];
+                    note.Text=ManagedNote();
+                }
+                ShowState("idle","节点库已关闭。请确认固定第二跳，再验证并开启。","");
+                return;
+            }
             if(state=="flows") {
                 if(phase=="online" && flowForm!=null) RenderFlows(message);
                 return;
@@ -482,6 +537,7 @@ public sealed partial class Agentless : Form {
                     case "fixed": configure.Focus(); break;
                     case "profile": pickProfile.Focus(); break;
                     case "port": port.Focus(); break;
+                    case "node": node.Focus(); break;
                 }
             }
         } catch(Exception) {

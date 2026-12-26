@@ -59,6 +59,12 @@ class ProxyAuthDenied(Denied):
     pass
 
 
+class RelayDenied(Denied):
+    def __init__(self, error):
+        self.code = error.code
+        super().__init__(strict_upstream.RelayHandshakeError.MESSAGES[self.code])
+
+
 class _ResponseEnded(Denied):
     """The authenticated peer closed before the requested frame was complete."""
 
@@ -268,6 +274,7 @@ class Config:
     allowed_rule_ids: frozenset[str] = frozenset()
     custom_domains: frozenset[str] = frozenset()
     custom_deadlines: tuple[tuple[str, int], ...] = ()
+    local_core: object = field(default=None, repr=False)
 
     @classmethod
     def read(cls, value):
@@ -302,7 +309,7 @@ class Config:
             if second and second.address == host and second.port == up_port:
                 raise Denied("第一跳和第二跳不能是同一个代理")
             return cls(str(listen), port, str(guest), scheme, host, up_port, auth, regional,
-                       second, allowed_rule_ids, enabled, deadlines)
+                       second, allowed_rule_ids, enabled, deadlines, value.get("_local_core"))
         except Denied:
             raise
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -438,6 +445,8 @@ async def _upgrade_tls(writer, ip):
 
 def _check_chain(session):
     cfg = session.config
+    if cfg.local_core and (not cfg.regional or not cfg.second or not cfg.local_core.alive()):
+        raise Denied("独立内核或受保护的双跳链路已失效。")
     if cfg.regional and session.countries is None:
         raise Denied("地区数据库尚未就绪，拒绝出网")
     if cfg.second:
@@ -501,6 +510,10 @@ async def _open_chain(session, target, on_greeting=None):
                 kwargs = dict(ssl=ssl.create_default_context(), server_hostname=cfg.upstream)
             reader, stream = await asyncio.open_connection(cfg.upstream, cfg.upstream_port, limit=HEADER_LIMIT, **kwargs)
             writer = session.keep(stream)
+            # Do not send proxy credentials to a replacement listener between
+            # lease checks, including on probes and authenticated warm streams.
+            if cfg.local_core and not await asyncio.to_thread(cfg.local_core.owns_port):
+                raise Denied("独立内核监听身份已变化，拒绝连接。")
             first_target = (second.address, second.port) if second else target
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
         if second:
@@ -519,6 +532,8 @@ async def _open_chain(session, target, on_greeting=None):
                         await strict_upstream.socks5_connect(reader, writer, *target, second.auth, **options)
                     except strict_upstream.FixedRelayAuthError as exc:
                         raise ProxyAuthDenied(str(exc)) from None
+                    except strict_upstream.RelayHandshakeError as exc:
+                        raise RelayDenied(exc) from None
                     except strict_upstream.FixedRelayError as exc:
                         raise Denied(str(exc)) from None
                 else:
@@ -531,7 +546,8 @@ async def _open_chain(session, target, on_greeting=None):
         # to reach the configured peer, fixed relay, or authenticate is terminal.
         if (isinstance(exc, Exception) and not session.closed and session.link_failure and
                 ((stage == "firstHop" and (writer is None or second is not None)) or
-                 isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)))):
+                 isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)) or
+                 (isinstance(exc, RelayDenied) and exc.code in {"relayGreeting", "relayAuthReply", "relayProtocol"}))):
             if isinstance(exc, ProxyAuthDenied):
                 session.link_failure(session, stage, "auth")
             else:
@@ -842,16 +858,20 @@ async def _exit_response(session, tls):
     return _trace_country(await tls.body(headers, b"text/plain", 8192), session.countries, session)
 
 
-async def _verify_exit(session):
+async def _verify_exit(session, tunnel_ready=None):
     addr = _public_ip(RESOLVER_IP, session.countries)
     reader, writer = await _tunnel(session, addr, 443)
     try:
+        if tunnel_ready is not None:
+            tunnel_ready.set()
         return await _exit_response(session, InnerTLS(reader, writer, TRACE_NAME))
     finally:
         session.drop(writer)
 
 
 def _probe_reason(exc):
+    if isinstance(exc, RelayDenied):
+        return strict_upstream.RelayHandshakeError.MESSAGES[exc.code]
     if not isinstance(exc, Denied):
         return _message(exc)
     if isinstance(exc, ProxyAuthDenied):
@@ -893,11 +913,20 @@ async def _probe(session):
 
     target = "example.com"
 
+    # Mihomo acknowledges loopback CONNECT before dialing the remote node.
+    # Admit parallel DoH only after the first real relay tunnel succeeds.
+    # Reuse the exit tunnel itself, with no extra dial or timeout extension.
+    ready = asyncio.Event() if session.config.local_core and session.config.second else None
+
     async def verify_exit():
         with timer.stage("exit"):
+            if ready is not None:
+                return await _verify_exit(session, ready)
             return await _verify_exit(session)
 
     async def lookup():
+        if ready is not None:
+            await ready.wait()
         with timer.stage("dns"):
             return (await _resolve(session, target))[0]
 
@@ -927,8 +956,10 @@ async def _probe(session):
     except Exception as exc:
         stage = timer.failure_stages.get(id(exc)) or timer.interrupted or (
             "exit" if session.config.regional else "dns")
-        raise ProbeError(_probe_reason(exc), stage, timer.report(),
-                         failure_code="auth" if isinstance(exc, ProxyAuthDenied) else None) from None
+        code = exc.code if isinstance(exc, RelayDenied) else None
+        if isinstance(exc, ProxyAuthDenied):
+            code = "auth"
+        raise ProbeError(_probe_reason(exc), stage, timer.report(), failure_code=code) from None
     finally:
         session.probe_timings = None
 
@@ -1242,12 +1273,16 @@ class Engine:
                 self._events.put_nowait(dict(kind=kind, message=message, **fields))
 
     def _snapshot(self):
-        s = self._session
+        # The control thread may read status between any two instructions.
+        # Publish once, after all ingress-specific fields have been assembled.
+        self._view = self._status_view(self._session)
+
+    def _status_view(self, s):
         live = bool(s and not s.closed and s.server and s.server.is_serving())
-        self._view = dict(running=live, active=max(0, s.active - s.observers) if live else 0,
-                          connectionSession=s.traffic.session if live else None,
-                          listenIp=s.config.listen if live else "", listenPort=s.config.port if live else 0,
-                          exitCountry=s.exit_country if live else None)
+        return dict(running=live, active=max(0, s.active - s.observers) if live else 0,
+                    connectionSession=s.traffic.session if live else None,
+                    listenIp=s.config.listen if live else "", listenPort=s.config.port if live else 0,
+                    exitCountry=s.exit_country if live else None)
 
     def connections(self):
         session = self._session

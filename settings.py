@@ -1,6 +1,7 @@
 """Local configuration, validation and per-user protection of upstream credentials."""
 import base64
 import ctypes
+import contextlib
 from ctypes import wintypes
 from copy import deepcopy
 import ipaddress
@@ -12,6 +13,7 @@ import secrets
 import subprocess
 import tempfile
 
+import node_import
 from claude_rules import normalize_ids, normalize_custom, permanent
 
 LEGACY_CLAUDE_RULES = frozenset(normalize_ids({"claudeEch": True}))
@@ -31,6 +33,31 @@ def local_directory():
     if os.name == "nt":
         return Path(os.environ["LOCALAPPDATA"]) / ("VMGate-Preview" if preview else "VMGate")
     return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / ("vmgate-preview" if preview else "vmgate")
+
+
+@contextlib.contextmanager
+def instance_lock(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = (directory/"instance.lock").open("a+b")
+    if file.tell() == 0:
+        file.write(b"0")
+        file.flush()
+    try:
+        file.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        file.close()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        file.close()
 
 
 def atomic_write(path, data):
@@ -122,22 +149,7 @@ def selected_rule_ids(value, previous):
     return normalize_ids(value)
 
 
-def validate(value, previous=None, *, second_hop=False, proxy_listener=True):
-    if not isinstance(value, dict) or not isinstance(value.get("upstream"), dict):
-        raise ValueError("提交的配置不完整。")
-    alias = string(value.get("interfaceAlias"), "网卡名", 160).strip()
-    if not alias or any(c in alias for c in "*?[]"):
-        raise ValueError("请选择单一宿主网卡。")
-    listen, guest = (guest_link_ip(value.get(k)) for k in ("listenIp", "guestIp"))
-    if listen == guest:
-        raise ValueError("宿主与来宾需要使用两个不同的地址。")
-    lport = port(value.get("listenPort"))
-    if lport < 1024:
-        raise ValueError("网关监听端口应在 1024 至 65535 之间。")
-    if type(value.get("blockRegions")) is not bool:
-        raise ValueError("请选择地区封锁状态。")
-    allowed_rule_ids = selected_rule_ids(value, previous)
-    custom = normalize_custom(value.get("customRules", (previous or {}).get("customRules", [])))
+def _external(value, previous, second_hop, proxy_listener, listen, lport):
     up = value["upstream"]
     scheme = up.get("scheme")
     if scheme not in (("http", "https", "http-basic", "socks5") if second_hop else ("http", "https")):
@@ -182,6 +194,32 @@ def validate(value, previous=None, *, second_hop=False, proxy_listener=True):
         if not (1 <= len(upstream["username"].encode()) <= 255 and 1 <= len(pw.encode()) <= 255):
             raise ValueError("SOCKS5 用户名和口令须同时填写，各为 1 至 255 字节。")
     upstream["password"] = pw
+    return upstream
+
+
+def validate(value, previous=None, *, second_hop=False, proxy_listener=True):
+    if not isinstance(value, dict) or not isinstance(value.get("upstream"), dict):
+        raise ValueError("提交的配置不完整。")
+    alias = string(value.get("interfaceAlias"), "网卡名", 160).strip()
+    if not alias or any(c in alias for c in "*?[]"):
+        raise ValueError("请选择单一宿主网卡。")
+    listen, guest = (guest_link_ip(value.get(k)) for k in ("listenIp", "guestIp"))
+    if listen == guest:
+        raise ValueError("宿主与来宾需要使用两个不同的地址。")
+    lport = port(value.get("listenPort"))
+    if lport < 1024:
+        raise ValueError("网关监听端口应在 1024 至 65535 之间。")
+    if type(value.get("blockRegions")) is not bool:
+        raise ValueError("请选择地区封锁状态。")
+    allowed_rule_ids = selected_rule_ids(value, previous)
+    custom = normalize_custom(value.get("customRules", (previous or {}).get("customRules", [])))
+    up = value["upstream"]
+    if not second_hop and up.get("scheme") == "mihomo":
+        upstream = node_import.upstream(up, (previous or {}).get("upstream"))
+        if not value["blockRegions"] or not value.get("secondHop"):
+            raise ValueError("独立内核需要开启地区封锁，并填写固定境外第二跳。")
+    else:
+        upstream = _external(value, previous, second_hop, proxy_listener, listen, lport)
     prefix = value.get("prefixLength", (previous or DEFAULT)["prefixLength"])
     if type(prefix) is not int or not 8 <= prefix <= 30:
         raise ValueError("隔离子网前缀无效。")
@@ -212,6 +250,9 @@ def validate(value, previous=None, *, second_hop=False, proxy_listener=True):
 
 def display(config):
     result = deepcopy(config)
+    if result["upstream"]["scheme"] == "mihomo":
+        hop = result["upstream"]
+        hop["nodeType"] = hop.pop("node")["type"]
     for part in ("upstream", "secondHop"):
         if result.get(part):
             result[part]["passwordSet"] = bool(result[part].pop("password", ""))
@@ -230,6 +271,11 @@ def load(path, *, with_history=False, require_existing=False):
         return (*result, []) if with_history else result
     doc = json.loads(contents)
     raw = doc["config"]
+    if raw["upstream"].get("scheme") == "mihomo":
+        hop = raw["upstream"]
+        if set(hop) != {"scheme", "encryptedNode"}:
+            raise ValueError("内核档案不完整，请恢复原配置。")
+        hop["node"] = node_import.parse(protect(hop.pop("encryptedNode"), True))
     for part in ("upstream", "secondHop"):
         if raw.get(part):
             raw[part]["password"] = protect(raw[part].pop("encryptedPassword", ""), True)
@@ -250,6 +296,10 @@ def save(path, config, pairing, *, rule_history=()):
         raw["customRules"] = permanent(raw["customRules"])
     for part in ("upstream", "secondHop"):
         if raw.get(part):
+            if part == "upstream" and raw[part]["scheme"] == "mihomo":
+                node = node_import.upstream(raw[part])["node"]
+                raw[part] = {"scheme": "mihomo", "encryptedNode": protect(json.dumps(node))}
+                continue
             raw[part]["encryptedPassword"] = protect(raw[part].pop("password"))
             if part == "secondHop":
                 raw[part]["encryptedUsername"] = protect(raw[part].pop("username"))

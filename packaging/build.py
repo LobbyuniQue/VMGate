@@ -21,15 +21,17 @@ for directory in (ROOT / "packaging", ROOT):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 import geodb
+import mihomo
 import agentless_payload as agentless
 from host_version import VERSION
 
 INDEX = "data/country.vmg"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md",
-        "docs/agentless.md")
+        "docs/agentless.md", "docs/mihomo.md", "docs/nodes.md")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
-    "host_version.py", "core.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
+    "node_library.py", "subscriptions.py", "node_service.py", "ui/nodes.js", "ui/nodes.css",
+    "host_version.py", "core.py", "mihomo.py", "node_import.py", "controller.py", "changes.py", "settings.py", "app.py", "domain_policy.py", "strict_upstream.py", "claude_rules.py",
     "diagnostics.py", "profiles.py", "deploy/identity.py", "traffic.py",
     "deploy/observer.py", "deploy/Observer.cs", "deploy/Start-Observer.cmd",
     "data/cn-services.txt", "data/cn-services-LICENSE.txt", "ui/index.html", "ui/style.css", "ui/app.js", "ui/setup.js", "ui/traffic.js", "ui/changes.js", "ui/diagnose.js", "ui/rules.js",
@@ -268,7 +270,63 @@ def output_folder(out=None):
     return out
 
 
-def build(runtime, out, go="go"):
+COMPONENT = "app/components/mihomo.exe"
+LICENSE = "app/components/LICENSE-mihomo.txt"
+LICENSE_SHA = "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+
+
+def component_payload(archive):
+    """Accept only the pinned offline Windows release plus its exact license."""
+    with archive.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != mihomo.ZIP_SHA:
+            raise ValueError("Wrong Mihomo Windows x64 ZIP digest.")
+        with zipfile.ZipFile(file) as z:
+            if z.namelist() != ["mihomo-windows-amd64.exe"]:
+                raise ValueError("Unexpected Mihomo archive layout.")
+            exe = z.read("mihomo-windows-amd64.exe")
+    license = (archive.parent / f"LICENSE-mihomo-{mihomo.VERSION}.txt").read_bytes()
+    if (hashlib.sha256(exe).hexdigest() != mihomo.EXE_SHA or
+            hashlib.sha256(license).hexdigest() != LICENSE_SHA):
+        raise ValueError("Wrong Mihomo binary or license digest.")
+    return {COMPONENT: exe, LICENSE: license}
+
+
+YAML_SHA = "d76623373421df22fb4cf8817020cbb7ef15c725b9d5e45f17e189bfc384190f"
+
+
+def yaml_payload(archive):
+    """Only the pure Python modules and license. Never invoke setup or extract paths."""
+    if archive is None or archive.stat().st_size != 130960:
+        raise ValueError("The full Windows package requires --yaml-source pyyaml-6.0.3.tar.gz.")
+    raw = archive.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != YAML_SHA:
+        raise ValueError("Unexpected PyYAML archive.")
+    result = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as source:
+        for item in source:
+            if not item.isfile():
+                continue
+            match = re.fullmatch(r"pyyaml-6\.0\.3/lib/yaml/([a-z_]+\.py)", item.name)
+            if match:
+                result["app/yaml/" + match[1]] = source.extractfile(item).read()
+            elif item.name == "pyyaml-6.0.3/LICENSE":
+                result["app/yaml/LICENSE"] = source.extractfile(item).read()
+    if "app/yaml/LICENSE" not in result or "app/yaml/__init__.py" not in result:
+        raise ValueError("PyYAML archive is incomplete.")
+    return result
+
+
+def full_payload(mihomo_zip, yaml_source):
+    if mihomo_zip is None:
+        if yaml_source is not None:
+            raise ValueError("--yaml-source requires --mihomo-zip")
+        return {}
+    return {**component_payload(mihomo_zip), **yaml_payload(yaml_source),
+            **{"app/" + name: (ROOT / name).read_bytes() for name in ("node_panel.py", "ui/nodes.html")}}
+
+
+def build(runtime, out, go="go", mihomo_zip=None, yaml_source=None):
+    optional = full_payload(mihomo_zip, yaml_source)
     base, numeric = check_release(ROOT, VERSION)
     print(f"Building {VERSION} from {base}, Windows {numeric}.")
     out = output_folder(out)
@@ -299,6 +357,11 @@ def build(runtime, out, go="go"):
     windows_only, stamp = stage_windows_g7(dest)
     extra, network_stamp = stage_windows_agentless(dest, go)
     windows_only.extend(extra)
+    for name, data in optional.items():
+        path = dest / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+        windows_only.append(path)
     artwork = out / "VMGate.ico"
     artwork.write_bytes(icon())
     compile_launcher(dest, artwork)
@@ -333,5 +396,7 @@ if __name__ == "__main__":
     p.add_argument("runtime", type=Path)
     p.add_argument("--go", default="go", help="Path to the pinned Go compiler for the Workstation adapter.")
     p.add_argument("--out", type=Path, help="New or empty directory. Defaults to a dated workspace build.")
+    p.add_argument("--mihomo-zip", type=Path, help="Optional pinned offline Windows core with adjacent license.")
+    p.add_argument("--yaml-source", type=Path, help="Official PyYAML 6.0.3 sdist for the full Windows package.")
     args = p.parse_args()
-    build(args.runtime, args.out, args.go)
+    build(args.runtime, args.out, args.go, args.mihomo_zip, args.yaml_source)

@@ -116,6 +116,8 @@ body:has(dialog[open]){overflow:hidden}
 #proxyFields{margin-top:16px}
 #proxyFields.single{grid-template-columns:1fr}
 .proxy-pair{grid-template-columns:minmax(0,1fr) 36%;gap:12px}
+.proxy-pair.managed{grid-template-columns:1fr}
+.hop .node-entry[hidden],.hop label[hidden]{display:none}
 .hop{margin:0;padding:18px 20px;min-width:0;border:1px solid #d7e6df;border-radius:14px;background:#fff}
 .hop legend{float:left;width:100%;font-size:17px;font-weight:650}
 .hop-note,.auth-note,#proxyState,.proxy-body p{font-size:13px;line-height:1.55;color:#4b6c63}

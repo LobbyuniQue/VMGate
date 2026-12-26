@@ -97,10 +97,14 @@ def _endpoint(hop):
     if ":" in host:
         host = "[" + host + "]"
     protocol = "HTTP 账号登录" if hop["scheme"] == "http-basic" else hop["scheme"].upper()
+    if hop["scheme"] == "mihomo":
+        protocol = "Mihomo / " + hop["node"]["type"].upper()
     return f'{protocol} · {host}:{hop["port"]}'
 
 
 def _credentials(hop):
+    if hop and hop["scheme"] == "mihomo":
+        return "内核节点"
     if not hop or not hop.get("username"):
         return "未设置"
     return "已设账号和口令" if hop.get("password") else "仅有账号"
@@ -120,7 +124,7 @@ def describe(target, old, new, submitted):
             if _endpoint(before) != _endpoint(after):
                 rows.append(dict(kind="proxy", label=title, before=_endpoint(before), after=_endpoint(after)))
             supplied = submitted.get(key) or {}
-            updating = bool(supplied.get("password") or supplied.get("username") and
+            updating = bool(supplied.get("node") or supplied.get("nodeId") or supplied.get("password") or supplied.get("username") and
                             (key == "secondHop" or supplied["username"] != (before or {}).get("username")))
             if updating or _credentials(before) != _credentials(after):
                 value = _credentials(after)

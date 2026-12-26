@@ -180,6 +180,10 @@ function changedFields(base, next) {
       if (Boolean(old) !== Boolean(current)) fields.push(label + '开关');
       continue;
     }
+    if (current.scheme==='mihomo') {
+      if (old.scheme!=='mihomo' || current.node || current.nodeId) fields.push('独立内核节点（已隐藏）');
+      continue;
+    }
     for (const [name, title] of [['scheme','协议'], ['host','地址'], ['port','端口']]) {
       if (old[name] !== current[name]) fields.push(label + title);
     }
@@ -409,14 +413,37 @@ function fillRules() {
   rows.replaceChildren(fragment);
   ruleFingerprint = signature;
 }
+let externalDual = false;
+let pickedNode = null;
+function usingKernel() { return $('up-source').value === 'mihomo'; }
+function syncSource() {
+  const managed = usingKernel(), saved = formConfig().upstream || {};
+  const present = saved.scheme === 'mihomo';
+  $('external-first').hidden = $('external-first').disabled = managed;
+  $('managed-first').hidden = !managed;
+  $('node-input').required = managed && !present && !pickedNode;
+  $('chosen-node').textContent = pickedNode ? '已选 · ' + pickedNode.name : '导入、筛选与双跳测速';
+  $('node-input').placeholder = pickedNode ? '已选节点，粘贴可替换' : present ? '留空保留原节点，粘贴可替换' : '粘贴节点链接或 JSON';
+  $('hop-requirement').textContent = managed
+    ? '独立内核仅连接这个固定出口。保存后强制开启地区封锁，任一跳失效即锁网。'
+    : '开启地区封锁时，本机代理需要固定境外第二跳。使用固定境外公网 IP 的 HTTPS 上游可单跳连接。';
+  const kernel = state?.kernel;
+  const option = $('up-source').querySelector('[value="mihomo"]');
+  option.disabled = !kernel?.available && !managed;
+  option.textContent = kernel?.available ? '独立内核 · Mihomo' : '独立内核 · 需 Windows 完整包';
+  $('kernel-state').textContent = !kernel?.available ? '此程序包没有内核组件，请使用 Windows x64 完整包。' :
+    'Mihomo ' + kernel.version + (kernel.running ? ' · 运行中' : ' · 按需启动') +
+    (present ? ' · ' + saved.nodeType.toUpperCase() + ' · ' + saved.host + ':' + saved.port : ' · 仅监听本机');
+}
 function readForm() {
+  const node = $('node-input').value.trim();
   return {
     interfaceAlias: $('interface').value,
     listenIp: $('listen-ip').value.trim(),
     listenPort: Number($('listen-port').value),
     guestIp: $('guest-ip').value.trim(),
     prefixLength: Number($('prefix').value),
-    upstream: {
+    upstream: usingKernel() ? (pickedNode ? {scheme:'mihomo',nodeId:pickedNode.id} : node ? {scheme:'mihomo', node} : {scheme:'mihomo', keepNode:true}) : {
       scheme: $('up-scheme').value, host: $('up-host').value.trim(), port: $('up-port').value ? Number($('up-port').value) : null,
       username: $('up-user').value, password: $('up-pass').value, clearPassword: $('clear-pass').checked
     },
@@ -425,7 +452,7 @@ function readForm() {
       username:$('hop-user').value, usernameSet:Boolean(formConfig().secondHop?.usernameSet),
       password:$('hop-pass').value, clearPassword:$('clear-hop-pass').checked
     } : null,
-    blockRegions: Boolean(formConfig().blockRegions),
+    blockRegions: usingKernel() || Boolean(formConfig().blockRegions),
     allowedRuleIds: checkedRuleIds(), customRules:readCustom()
   };
 }
@@ -434,7 +461,8 @@ function editableFingerprint(config) {
   const hop = config.secondHop;
   return JSON.stringify([config.interfaceAlias || '', config.listenIp || '', Number(config.listenPort), config.guestIp || '', config.prefixLength ?? 24, Array.isArray(config.allowedRuleIds) ? [...config.allowedRuleIds].sort() : [],
     (config.customRules || []).map(item => [item.domain, item.enabled, item.expiresAt]),
-    upstream.scheme || 'http', upstream.host || '', Number(upstream.port), upstream.username || '', upstream.password || '', Boolean(upstream.clearPassword),
+    upstream.scheme === 'mihomo' ? ['mihomo', upstream.node || '', upstream.nodeId || ''] :
+      [upstream.scheme || 'http', upstream.host || '', Number(upstream.port), upstream.username || '', upstream.password || '', Boolean(upstream.clearPassword)],
     hop ? [hop.scheme, hop.host, Number(hop.port), hop.username || '', Boolean(hop.usernameSet),
       hop.password || '', Boolean(hop.clearPassword)] : null]);
 }
@@ -481,9 +509,13 @@ function fillForm() {
     $('listen-port').value = cfg.listenPort || '';
     $('guest-ip').value = cfg.guestIp || '';
     $('prefix').value = cfg.prefixLength ?? 24;
-    $('up-scheme').value = up.scheme || 'http';
-    $('up-host').value = up.host || '';
-    $('up-port').value = up.port || '';
+    const managed = up.scheme === 'mihomo';
+    pickedNode = null;
+    $('up-source').value = managed ? 'mihomo' : 'external';
+    $('node-input').value = '';
+    $('up-scheme').value = managed ? 'http' : (up.scheme || 'http');
+    $('up-host').value = managed ? '127.0.0.1' : (up.host || '');
+    $('up-port').value = managed ? '' : (up.port || '');
     $('up-user').value = up.username || '';
     $('up-pass').value = '';
     $('clear-pass').checked = false;
@@ -494,9 +526,11 @@ function fillForm() {
     $('hop-user').value = '';
     $('hop-pass').value = '';
     $('clear-hop-pass').checked = false;
-    showHopFields(Boolean(cfg.secondHop));
+    externalDual = Boolean(cfg.secondHop);
+    showHopFields(externalDual);
     formFingerprint = fingerprint;
   }
+  syncSource();
   $('up-pass').placeholder = up.passwordSet ? '留空以保留已存密码' : '未填写';
   $('clear-pass-row').hidden = !up.passwordSet;
   $('hop-user').placeholder = cfg.secondHop?.usernameSet ? '已保存，可填写新用户名' : '未填写';
@@ -682,11 +716,12 @@ function controls() {
   $('save-bottom').disabled = $('save').disabled = !writable || conflict || !rulesReady || !changed || busy;
   $('undo').disabled = !ok || (!changed && !conflict) || Boolean(pending) || (conflict && $('reload-config').disabled);
   $('undo').textContent = conflict ? '放弃草稿并载入新版' : onlyRules ? '撤销白名单编辑' : '撤销未保存编辑';
-  $('hop-toggle').disabled = !writable || Boolean(pending);
+  $('hop-toggle').disabled = !writable || Boolean(pending) || usingKernel();
   $('refresh-ifaces').disabled = !ok || busy;
   $('quit').disabled = !ok || pending === 'quit';
-  $('region-toggle').disabled = !writable || busy || dirty;
-  $('region-toggle').title = dirty ? '请先保存或撤销链路编辑'
+  const strictKernel = savedConfig().upstream?.scheme === 'mihomo';
+  $('region-toggle').disabled = !writable || busy || dirty || strictKernel;
+  $('region-toggle').title = strictKernel ? '独立内核要求开启地区封锁' : dirty ? '请先保存或撤销链路编辑'
     : (savedConfig().blockRegions ? '关闭地区封锁' : '开启地区封锁') + (active ? '。将关闭现有连接，通过复核后自动恢复出网。' : '。网关将保持锁定。');
   for (const id of ['audit','harden','undo-host','kit','attest','probe']) {
     $(id).disabled = !ok || readOnly || busy || dirty || (['harden','undo-host'].includes(id) && !writable);
@@ -714,6 +749,8 @@ function controls() {
   $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : issue || (busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。');
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
   for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
+  $('node-input').disabled ||= !usingKernel();
+  $('open-library').disabled = !state?.kernel?.available || !connected || Boolean(pending) || !writable || conflict;
   // A background audit owns the write lock, but check-rule is stateless.
   // Keep the draft independent while preview and save still require an idle service.
   const canEdit = !pending && writable && !conflict && rulesReady;
@@ -1029,7 +1066,7 @@ function render() {
   const hop = cfg.secondHop;
   document.querySelector('.flow').classList.toggle('with-hop',Boolean(hop));
   $('hop-wire').hidden = $('hop-node').hidden = !hop;
-  $('flow-up-name').textContent = hop ? '第一跳代理' : '上游出口';
+  $('flow-up-name').textContent = up.scheme === 'mihomo' ? 'Mihomo · ' + up.nodeType.toUpperCase() : hop ? '第一跳代理' : '上游出口';
   $('flow-hop-protocol').textContent = hop?.scheme === 'http-basic' ? 'HTTP 账号登录' : hop ? hop.scheme.toUpperCase() + ' 代理' : '第二跳';
   $('flow-hop').textContent = hop ? hop.host + ':' + hop.port : '—';
   $('region-toggle').setAttribute('aria-checked', String(Boolean(cfg.blockRegions)));
@@ -1301,6 +1338,11 @@ function submitForm() {
   }
   if (!$('config-form').reportValidity()) return;
   const cfg = readForm();
+  if (usingKernel() && !state.kernel?.available) {
+    notice('缺少匹配的独立内核。请使用 Windows x64 完整包或选择外部代理。','warning');
+    $('up-source').focus();
+    return;
+  }
   if (cfg.secondHop?.scheme === 'http-basic') {
     const prior = formConfig().secondHop, next = cfg.secondHop;
     const retain = prior?.scheme === next.scheme && prior.host === next.host && prior.port === next.port;
@@ -1401,6 +1443,33 @@ $('config-form').addEventListener('submit',event => { event.preventDefault(); su
 $('refresh-ifaces').addEventListener('click',() => action('refresh',{},'网卡列表已更新。'));
 $('recheck-data').addEventListener('click', () => {
   if (connected && !$('recheck-data').disabled) action('recheck-data', {revision:state.revision});
+});
+$('open-library').onclick = () => {
+  const rev = state.revision;
+  VMGateNodes.open({auth:() => token, fixed:() => readForm().secondHop,
+    lock:() => action('stop'), selected:pickedNode?.id,
+    choose:item => {
+      if (!connected || state.revision !== rev || !usingKernel() || pending) throw Error('出网配置已变化，请重新打开节点库。');
+      $('node-input').value = '';
+      pickedNode = item;
+      syncSource();
+      markDirty();
+    }});
+};
+$('node-input').addEventListener('input', () => { pickedNode = null; syncSource(); });
+$('up-source').addEventListener('change', () => {
+  pickedNode = null;
+  syncSource();
+  if (usingKernel()) {
+    externalDual = $('hop-toggle').getAttribute('aria-checked') === 'true';
+    showHopFields(true);
+    $('node-input').disabled = false;
+    $('node-input').focus();
+  } else {
+    $('node-input').value = '';
+    showHopFields(externalDual);
+  }
+  markDirty();
 });
 $('hop-toggle').addEventListener('click',() => { showHopFields($('hop-toggle').getAttribute('aria-checked') !== 'true'); markDirty(); });
 $('hop-scheme').addEventListener('change',() => {

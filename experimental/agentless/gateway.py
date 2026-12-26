@@ -8,7 +8,10 @@ import time
 
 import core
 from deploy import identity
+import geodb
 import link_guard
+import mihomo
+from pathlib import Path
 import settings
 
 from . import changes, pulse
@@ -56,6 +59,7 @@ class Gateway:
     def __init__(self, binding, config, binary, digest, on_event=None):
         self.target = binding
         self.config = strict_config(binding, config)
+        self.kernel = mihomo.FirstHop() if mihomo.enabled(self.config) else None
         self.binary, self.digest = binary, digest
         self.lock = threading.Lock()
         self.inventory_lock = threading.Lock()
@@ -74,8 +78,8 @@ class Gateway:
 
     def allowed(self):
         with self.lock:
-            return self.active and not self.stopped.is_set() and time.monotonic() < min(
-                self.host_until, self.vm_until, self.pulse_until)
+            return (self.active and not self.stopped.is_set() and (not self.kernel or self.kernel.alive())
+                    and time.monotonic() < min(self.host_until, self.vm_until, self.pulse_until))
 
     def peer_allowed(self):
         return not self.engine.cable_pending and self.allowed()
@@ -89,6 +93,17 @@ class Gateway:
             begin = time.monotonic()
             verify_adapter(self.binary, self.digest)
             self.target.confirm(first=True)
+            if self.kernel:
+                try:
+                    countries = core.Countries(geodb.path_for(Path(core.__file__).parent))
+                    self.config = self.kernel.start(self.config, countries, lambda: self.stop("kernel"))
+                except ValueError as exc:
+                    raise IsolationError(str(exc)) from None
+                if self.stopped.is_set():
+                    raise IsolationError("已取消独立内核启动。")
+                # Startup must not consume the live VM identity lease.
+                begin = time.monotonic()
+                self.target.confirm(first=True)
             link = link_guard.sample_private_switch(self.config)
             start = time.monotonic()
             self.timings["isolation"] = round((start - begin) * 1000)
@@ -258,7 +273,11 @@ class Gateway:
             self.reason = stage + ("."+detail if detail else "")
             self.active = False
             self.stopped.set()
-        self.engine.stop()
+        try:
+            self.engine.stop()
+        finally:
+            if self.kernel:
+                self.kernel.close()
 
     def close(self):
         self.stop()

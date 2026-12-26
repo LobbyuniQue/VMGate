@@ -154,15 +154,14 @@ class DualEngine(WebEngine):
         group.reserved.add(writer)
         return True
 
-    def _snapshot(self):
-        super()._snapshot()
-        s = self._session
-        if self._view["running"] and getattr(s, "control", None) is not None:
+    def _status_view(self, s):
+        view = super()._status_view(s)
+        if view["running"] and getattr(s, "control", None) is not None:
             ready = s.server.mode_ready()
-            self._view = dict(self._view, ingressMode=s.control.mode, modeReady=ready,
-                              active=0 if s.server.paused else self._view["active"],
-                              trafficPaused=s.server.paused,
-                              helperActive=s.control.active(), switching=not ready)
+            view.update(ingressMode=s.control.mode, modeReady=ready,
+                        active=0 if s.server.paused else view["active"],
+                        trafficPaused=s.server.paused, helperActive=s.control.active(), switching=not ready)
+        return view
 
     def status(self):
         view = super().status()

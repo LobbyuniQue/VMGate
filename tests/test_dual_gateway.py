@@ -35,6 +35,31 @@ class LocalEngine(DualEngine):
         return await super()._bind(session)
 
 
+class SnapshotTests(unittest.TestCase):
+    def test_reader_never_sees_a_running_session_without_the_mode_fields(self):
+        # Simulate a second thread reading while a control detail is being computed.
+        from types import SimpleNamespace
+        engine = DualEngine.__new__(DualEngine)
+        engine._view = dict(running=True, active=2, helperActive=True, modeReady=True, trafficPaused=False)
+        previous = engine.status()
+        observed = []
+        def ready():
+            observed.append(engine.status())
+            return True
+        engine._session = SimpleNamespace(
+            active=1, observers=0, closed=False, traffic=SimpleNamespace(session="next"),
+            config=SimpleNamespace(listen="127.0.0.1", port=18443), exit_country="US",
+            server=SimpleNamespace(tcp={}, mode_ready=ready, is_serving=lambda: True, paused=False),
+            control=SimpleNamespace(mode="transparent", active=lambda: False))
+        engine._snapshot()
+        self.assertEqual(observed, [previous])
+        current = engine.status()
+        self.assertTrue(current["modeReady"])
+        self.assertFalse(current["helperActive"])
+        self.assertEqual(current["active"], 1)
+        self.assertEqual(current["listenPort"], 0)
+
+
 class DualTests(unittest.TestCase):
     def setUp(self):
         self.key = secrets.token_bytes(32)

@@ -13,6 +13,7 @@ from deploy import identity
 import domain_policy
 import geodb
 import link_guard
+import node_import
 import settings
 
 from . import VERSION, cable, flows, offline
@@ -29,7 +30,7 @@ class RouteError(IsolationError):
 
 def route(request, target):
     """Use only the explicit source. No automatic discovery or fallback."""
-    if request["proxy"] in ("dual", "https"):
+    if request["proxy"] in ("dual", "https", "mihomo"):
         data = request["fixed"]
         remote = dict(scheme=data["scheme"], host=data["host"], port=data["port"],
                       username=data["username"], password=data["password"])
@@ -51,6 +52,19 @@ def route(request, target):
             if remote["scheme"] != "https":
                 raise IsolationError("固定单跳必须使用 HTTPS。")
             return dict(settings.DEFAULT, upstream=remote)
+        if request["proxy"] == "mihomo":
+            try:
+                if request.get("nodeId") is not None:
+                    from node_library import Library
+                    if request.get("node"):
+                        raise ValueError
+                    value = Library().node(request["nodeId"])
+                else:
+                    value = request.get("node")
+                node = node_import.upstream({"scheme": "mihomo", "node": value})
+            except ValueError:
+                raise RouteError("node", node_import.INVALID) from None
+            return dict(settings.DEFAULT, upstream=node, secondHop=remote)
         port = request["port"]
         if type(port) is not int or not 1 <= port <= 65535:
             raise RouteError("port", "请填写宿主机 HTTP 代理端口。")
@@ -109,6 +123,7 @@ def explain(cause):
         "vm": "虚拟机或网络清单变化，请检查唯一网卡与 VMnet。",
         "host": "宿主路由或本机代理发生变化，请复核第一跳。",
         "guard": "隔离信息过期或无法核验，请重新检查宿主机。",
+        "kernel": "Mihomo 已退出，网关已锁定。请重新验证。",
         "firstHop": "第一跳失联，请检查本机代理。",
         "secondHop": "第二跳失联，请检查代理链路。",
         "exit": "出口变化或心跳失效，请重新验证出网链路。",
@@ -262,7 +277,12 @@ def main():
         data = sys.stdin.buffer.readline(16385)
         if not data.endswith(b"\n") or len(data) > 16384:
             raise ValueError()
-        run(json.loads(data), binary, DIGEST)
+        request = json.loads(data)
+        if request.get("action") == "nodes":
+            from node_panel import serve
+            serve(request, send)
+        else:
+            run(request, binary, DIGEST)
         return 0
     except RouteError as exc:
         send("error", str(exc), field=exc.field)

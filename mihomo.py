@@ -1,0 +1,287 @@
+"""VMGate's optional Windows x64 first hop. No shared daemon or management API."""
+import ctypes
+from contextlib import contextmanager
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import link_guard
+import node_import
+
+VERSION = "v1.19.35"
+ZIP_SHA = "802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18"
+EXE_SHA = "ae3ac5ffb692123e0ab06a0a2620a73381d945a5222ed9c3a843038e0c203db0"
+EXE = Path(__file__).resolve().parent / "components" / "mihomo.exe"
+HOST = "127.0.0.1"
+MISSING = "未找到匹配的 Mihomo 内核，请使用完整的 Windows x64 预览包，或切回外部代理。"
+FAILED = "Mihomo 启动失败或监听不匹配，未开放出网。请核对节点和内核文件。"
+
+
+def installed():
+    return sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8 and EXE.is_file()
+
+
+def enabled(cfg):
+    return cfg["upstream"]["scheme"] == "mihomo"
+
+
+def check_route(cfg, countries):
+    import core
+    if not cfg.get("secondHop") or cfg.get("blockRegions") is not True or countries is None:
+        raise ValueError("独立内核需要地区封锁和固定境外第二跳。")
+    node = node_import.upstream(cfg["upstream"])["node"]
+    from subscriptions import check_node
+    check_node(node, countries)
+    relay = core.Hop.read(cfg["secondHop"])
+    for label, address in (("第一跳节点", node["server"]), ("固定第二跳", relay.address)):
+        try:
+            core._public_ip(address, countries)
+        except core.Denied as exc:
+            raise core.PolicyDenied(f"{label}未通过地区检查。{exc}") from None
+    if (node["server"], node["port"]) == (relay.address, relay.port):
+        raise ValueError("节点不能与第二跳相同。")
+    return node, relay
+
+
+def _payload(node, relay, port, user, password, diagnostics=False):
+    # A single literal outbound, no provider, group, API, or automatic fallback.
+    # Even a client with the per-run password can only CONNECT to this one relay.
+    peer = ipaddress.ip_address(relay.address)
+    if node["type"] == "socks5" and "sni" in node:
+        # The pinned SOCKS adapter exposes name-cert-verify, not HTTP's sni.
+        node = dict(node)
+        node["name-cert-verify"] = node.pop("sni")
+    match = f"AND,((NETWORK,TCP),(DST-PORT,{relay.port}),(IP-CIDR,{peer}/{peer.max_prefixlen},no-resolve)),VMGATE"
+    return json.dumps({
+        "port": port, "allow-lan": False, "bind-address": HOST, "mode": "rule",
+        "authentication": [user + ":" + password], "log-level": "warning" if diagnostics else "silent",
+        "tun": {"enable": False}, "dns": {"enable": False}, "sniffer": {"enable": False},
+        "find-process-mode": "off", "ipv6": peer.version == 6, "geo-auto-update": False,
+        "profile": {"store-selected": False, "store-fake-ip": False},
+        "proxies": [dict(node, name="VMGATE", udp=False)], "rules": [match, "MATCH,REJECT"]
+    }, separators=(",", ":")).encode()
+
+
+def _job(proc):
+    # x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION. Assign before providing stdin.
+    from ctypes import wintypes as w
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateJobObjectW.argtypes = (ctypes.c_void_p, w.LPCWSTR)
+    api.CreateJobObjectW.restype = w.HANDLE
+    api.SetInformationJobObject.argtypes = (w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD)
+    api.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+    api.CloseHandle.argtypes = (w.HANDLE,)
+    job = api.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError
+    limits = (w.DWORD * 36)()
+    limits[4] = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (not api.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+            or not api.AssignProcessToJobObject(job, int(proc._handle))):
+        api.CloseHandle(job)
+        raise OSError
+    return lambda: api.CloseHandle(job)
+
+
+@contextmanager
+def _verified_image():
+    # Keep the exact read-only executable open across validation and creation.
+    if not installed():
+        raise ValueError(MISSING)
+    import msvcrt
+    from ctypes import wintypes as w
+    open_file = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    open_file.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
+    open_file.restype = w.HANDLE
+    if EXE.resolve(strict=True) != EXE:
+        raise ValueError(MISSING)
+    handle = open_file(str(EXE), 0x80000000, 1, None, 3, 0x80, None)
+    if handle == w.HANDLE(-1).value:
+        raise OSError
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        ctypes.WinDLL("kernel32").CloseHandle(w.HANDLE(handle))
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != EXE_SHA:
+            raise ValueError("Mihomo 文件校验失败，已拒绝运行。请重新解压完整预览包。")
+        yield
+
+
+def validate_candidate(cfg, countries):
+    """Do not overwrite a working external route with an unusable local component."""
+    check_route(cfg, countries)
+    try:
+        with _verified_image():
+            return
+    except OSError:
+        raise ValueError(MISSING) from None
+
+
+CERTIFICATE_REJECTED = "入口证书未通过"
+
+
+def _dial_issue(line):
+    """Only return fixed labels. Input may contain addresses, usernames or URLs."""
+    data = line.lower()
+    if b"dial vmgate" not in data or b"error:" not in data:
+        return None
+    detail = data.partition(b"error:")[2]
+    if b"x509:" in detail or b"failed to verify certificate" in detail:
+        return CERTIFICATE_REJECTED
+    if b"timeout" in detail or b"deadline exceeded" in detail or b"timed out" in detail:
+        return "入口节点超时"
+    if b"connection refused" in detail or b"actively refused" in detail:
+        return "入口拒绝连接"
+    if b"no route to host" in detail or b"network is unreachable" in detail:
+        return "入口网络不可达"
+    if b"tls:" in detail or b"tls handshake" in detail:
+        return "入口 TLS 失败"
+    return None
+
+
+def _spawn(folder, diagnostics=False):
+    with _verified_image():
+        # Do not inherit CLASH_* overrides, proxy variables, startup hooks or a shared cache.
+        env = {"SystemRoot": os.environ["SystemRoot"], "TEMP": folder, "TMP": folder,
+               "USERPROFILE": folder, "LOCALAPPDATA": folder, "APPDATA": folder}
+        return subprocess.Popen([str(EXE), "-d", folder, "-f", "-"], cwd=folder, env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE if diagnostics else subprocess.DEVNULL,
+                                stderr=subprocess.STDOUT if diagnostics else subprocess.DEVNULL,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def _owners(port):
+    return tuple(link_guard._windows_listeners(ipaddress.ip_address(HOST), port))
+
+
+class FirstHop:
+    """One disposable process per activation or offline probe. Never restarted."""
+    def __init__(self, *, on_certificate_error=None):
+        self._on_certificate_error = on_certificate_error
+        self._issue = self._reader = None
+        self._received = threading.Event()
+        self.closed = threading.Event()
+        self._lock = threading.Lock()
+        self._job_close = self._temp = self.proc = self.config = None
+
+    def _drain_warnings(self, pipe):
+        # For offline checks only. Read bounded chunks continuously to avoid
+        # blocking the child. Keep no output or endpoint strings on the object.
+        with pipe:
+            while True:
+                raw = pipe.readline(4096)
+                if not raw:
+                    break
+                issue = _dial_issue(raw)
+                del raw
+                if issue and self._issue != CERTIFICATE_REJECTED:
+                    self._issue = issue
+                    self._received.set()
+                    # A failed TLS verification cannot be repaired by the
+                    # kernel's dial retries. Interrupt only this offline check.
+                    if issue == CERTIFICATE_REJECTED and not self.closed.is_set():
+                        self._on_certificate_error()
+
+    def dial_issue(self):
+        if self._reader:
+            self._received.wait(.05)
+        return self._issue
+
+    def alive(self):
+        return not self.closed.is_set() and self.proc is not None and self.proc.poll() is None
+
+    def owns_port(self):
+        try:
+            return (self.alive() and _owners(self.port) == ((socket.inet_aton(HOST), self.proc.pid),)
+                    and self.alive())
+        except (OSError, link_guard.Unavailable, ValueError):
+            return False
+
+    def start(self, cfg, countries, lost=None):
+        node, relay = check_route(cfg, countries)
+        if not installed():
+            raise ValueError(MISSING)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((HOST, 0))
+                self.port = s.getsockname()[1]
+            if self.port == cfg["listenPort"]:
+                raise OSError
+            user, secret = secrets.token_hex(12), secrets.token_hex(24)
+            diagnostics = self._on_certificate_error is not None
+            data = _payload(node, relay, self.port, user, secret, diagnostics)
+            with self._lock:
+                if self.closed.is_set() or self.proc:
+                    raise OSError
+                self._temp = tempfile.TemporaryDirectory(prefix="VMGate-mh-")
+                self.proc = _spawn(self._temp.name, diagnostics)
+                self._job_close = _job(self.proc)
+                if diagnostics:
+                    reader = threading.Thread(target=self._drain_warnings, args=(self.proc.stdout,),
+                                              name="VMGate offline diagnostics", daemon=True)
+                    reader.start()
+                    self._reader = reader
+                with self.proc.stdin as stream:
+                    stream.write(data)
+            deadline = time.monotonic() + 5
+            while self.alive() and time.monotonic() < deadline:
+                if self.owns_port():
+                    # Replace only the in-memory first hop. Preserve the original
+                    # second-hop negotiation, region checks, DNS and leases.
+                    up = dict(scheme="http", host=HOST, port=self.port, username=user, password=secret)
+                    self.config = dict(cfg, upstream=up, _local_core=self)
+                    if lost:
+                        threading.Thread(target=self._watch, args=(lost,), daemon=True,
+                                         name="VMGate Mihomo exit").start()
+                    return self.config
+                self.closed.wait(.025)
+        except ValueError:
+            self.close()
+            raise
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            pass
+        self.close()
+        raise ValueError(FAILED)
+
+    def _watch(self, lost):
+        self.proc.wait()
+        if not self.closed.is_set():
+            lost()
+
+    def close(self):
+        self.closed.set()
+        with self._lock:
+            self.config = None
+            if self._job_close:
+                self._job_close()
+                self._job_close = None
+            if self.proc is not None:
+                if self.proc.stdin and not self.proc.stdin.closed:
+                    self.proc.stdin.close()
+                if self.proc.poll() is None:
+                    self.proc.kill()
+                # poll() can observe the exit code while Windows still holds
+                # the working directory. Popen.wait() then returns its cached
+                # code immediately. Wait for the actual process handle too.
+                import _winapi
+                if _winapi.WaitForSingleObject(int(self.proc._handle), 3000) != _winapi.WAIT_OBJECT_0:
+                    raise OSError("Mihomo 退出超时，网关保持锁定。")
+                self.proc.wait(timeout=3)
+                if self._reader is not None:
+                    self._reader.join(timeout=1)
+                elif self.proc.stdout:
+                    self.proc.stdout.close()
+            if self._temp is not None:
+                self._temp.cleanup()
+                self._temp = None

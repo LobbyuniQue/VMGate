@@ -48,7 +48,8 @@ function openIssue(stage) {
     const auth=el(issue.field+'-auth');
     const {failureCode,heartbeatFailure}=state.verification.upstream;
     const denied=failureCode==='auth' || heartbeatFailure==='auth';
-    const input=denied && !auth.disabled ? auth : el(issue.field+'-host');
+    const input=issue.field==='first' && draft.first.scheme.value==='mihomo' ? el('first-node') :
+      denied && !auth.disabled ? auth : el(issue.field+'-host');
     input.focus({preventScroll:true});
     input.scrollIntoView({block:'center'});
   }
@@ -210,7 +211,8 @@ function render(s,reconnect=false) {
             (v.guest.ok && el('showReceiptSteps')))notice('');
   }
   put('vm',s.vm); put('guest',s.guest); put('gateway',s.gateway);
-  el('hops').firstElementChild.textContent = needsProxy()?'待设置':s.second ? '双跳代理' : '单跳代理';
+  el('hops').firstElementChild.textContent = needsProxy()?'待设置':s.proxy?.upstream?.scheme==='mihomo'
+    ? (s.kernel?.running ? 'Mihomo 双跳 · 运行中' : 'Mihomo 双跳') : s.second ? '双跳代理' : '单跳代理';
   put('link','●　控制台已连接');
   const issue=upstreamIssue(s);
   const ingress=issue?.stage==='ingress';
@@ -408,12 +410,46 @@ function makeHop(second, saved) {
     fields[key] = field;
   }
   const {scheme, host, port, auth, username, password} = fields;
-  if(!second) for (const item of Array.from(scheme.options).slice(2)) item.remove();
+  const nodeBox = box.querySelector('.node-entry');
+  const node = nodeBox.querySelector('input');
+  const savedNode = !second && saved?.scheme==='mihomo';
+  let picked = null;
+  const entry = document.createElement('div');
+  entry.className = 'n-entry';
+  const library = document.createElement('button'), chosen = document.createElement('span');
+  library.className = 'n-open';
+  library.type = 'button';
+  library.textContent = '节点库与订阅';
+  chosen.setAttribute('role','status');
+  if(!second) {
+    for (const item of Array.from(scheme.options).slice(2)) item.remove();
+    const option = new Option(state.kernel?.available ? 'Mihomo · 独立内核' : 'Mihomo · 需完整包','mihomo');
+    option.disabled = !state.kernel?.available && !savedNode;
+    scheme.add(option);
+    node.id = 'first-node';
+    library.id = 'open-library';
+    entry.append(library, chosen);
+    nodeBox.before(entry);
+    node.oninput = () => { picked = null; };
+    library.onclick = () => {
+      const active = draft;
+      VMGateNodes.open({auth:() => token, fixed:() => active.second.read(), selected:picked?.id,
+        lock:() => action('stop'), choose:item => {
+          if (!connected || draft!==active || state.revision!==draft.revision || pending || scheme.value!=='mihomo')
+            throw Error('代理设置已变化，请重新打开节点库。');
+          node.value = '';
+          picked = item;
+          showProxyError('');
+          renderDraft();
+        }});
+    };
+    node.placeholder = savedNode ? '留空保留已保存的节点' : '粘贴节点链接或 JSON';
+  }
   scheme.value = saved?.scheme || (second ? 'socks5' : 'http');
-  host.value = saved?.host || '';
-  port.value = saved?.port || '';
-  auth.querySelector('[value=keep]').hidden = !saved?.hasAuth;
-  auth.value = saved?.hasAuth ? 'keep' : 'none';
+  host.value = savedNode ? '127.0.0.1' : saved?.host || '';
+  port.value = savedNode ? '' : saved?.port || '';
+  auth.querySelector('[value=keep]').hidden = savedNode || !saved?.hasAuth;
+  auth.value = !savedNode && saved?.hasAuth ? 'keep' : 'none';
   const note = box.querySelector('.auth-note');
   const address = () => host.value.trim().toLowerCase();
   function sync(two) {
@@ -425,6 +461,27 @@ function makeHop(second, saved) {
     box.querySelector('.hop-note').textContent = second || single
       ? (scheme.value==='https' ? 'HTTPS 证书须包含所填的境外公网 IP。' : '仅接受可核验地区的境外公网 IP。')
       : '使用宿主机的 CONNECT 或 Mixed 端口。';
+    const managed = !second && two && scheme.value==='mihomo';
+    nodeBox.hidden = node.disabled = !managed;
+    entry.hidden = !managed;
+    library.disabled = !state.kernel?.available;
+    node.required = managed && !savedNode && !picked;
+    if (!managed) { node.value = ''; picked = null; }
+    chosen.textContent = picked ? '已选 · ' + picked.name : '导入、筛选与双跳测速';
+    for (const input of [host, port, auth]) {
+      input.disabled = managed;
+      input.closest('label').hidden = managed;
+    }
+    box.querySelector('.proxy-pair').classList.toggle('managed', managed);
+    if (managed) {
+      box.querySelector('legend').textContent = '第一跳 · 独立内核';
+      box.querySelector('.hop-note').textContent = state.kernel?.available ?
+        'Mihomo ' + state.kernel.version + (savedNode ? ' · '+saved.nodeType.toUpperCase()+' · '+saved.host+':'+saved.port : ' · 按需启动') :
+        '此程序包没有内核组件，请使用 Windows x64 完整包。';
+      box.querySelector('.auth-fields').hidden = username.disabled = password.disabled = true;
+      note.textContent = '单条链接或 JSON 须使用公网 IPv4。域名节点与订阅请从节点库导入。';
+      return;
+    }
     const changed = saved && (saved.host !== address() || saved.port !== Number(port.value) || saved.scheme !== scheme.value);
     const basic = scheme.value === 'http-basic';
     auth.querySelector('[value=none]').disabled = basic;
@@ -434,6 +491,7 @@ function makeHop(second, saved) {
     username.disabled = password.disabled = !editing;
     let hint = '';
     if(auth.value==='keep' && changed) hint=basic ? '代理已更改，请重新填写登录凭据。' : '代理已更改。请重新填写凭据或选择无需认证。';
+    else if(savedNode) hint='保存后将替换已保存的独立内核节点。';
     else if(auth.value==='none' && saved?.hasAuth) hint='保存后将移除此跳的账号和密码。';
     else if(editing && scheme.value!=='https') hint='此协议本身不加密认证信息，请确认代理链路可信。';
     note.textContent=hint;
@@ -442,6 +500,10 @@ function makeHop(second, saved) {
     port.setCustomValidity(Number(port.value)>=1 && Number(port.value)<=65535 ? '' : '端口范围为 1 至 65535。');
   }
   function read() {
+    if (!second && scheme.value==='mihomo') {
+      if (picked) return {scheme:'mihomo',nodeId:picked.id};
+      return node.value.trim() ? {scheme:'mihomo',node:node.value.trim()} : {scheme:'mihomo',keepNode:true};
+    }
     const value = {scheme:scheme.value, host:address(), port:Number(port.value), auth:auth.value};
     if (auth.value==='replace') Object.assign(value,{username:username.value,password:password.value});
     return value;
@@ -534,6 +596,11 @@ el('proxyForm').onsubmit=async event=>{
   if(!draft || el('saveOnly').disabled || pending)return;
   const test=event.submitter===el('saveTest');
   if(test && el('saveTest').disabled)return;
+  if(draft.first.scheme.value==='mihomo' && !state.kernel?.available) {
+    showProxyError('请使用 Windows x64 完整包，或切回外部代理。');
+    draft.first.scheme.focus();
+    return;
+  }
   const proxy={upstream:draft.first.read(),secondHop:draft.two?draft.second.read():null};
   if(state.proxy.secondHop && !proxy.secondHop &&
      !confirm('切换为单跳会删除第二跳地址和已保存的凭据，确定保存吗？'))return;

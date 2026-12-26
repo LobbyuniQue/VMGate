@@ -14,6 +14,8 @@ from experimental import g7, g7_switch
 from experimental.dual_gateway import DualEngine
 from experimental.g7_control import MODES
 import core
+import mihomo
+import node_import
 import settings
 
 
@@ -92,12 +94,12 @@ class PairedWebEngine(DualEngine):
             live.pulse_after_due_ms = round(1000 * (finished - (due if due is not None else started)))
             self._snapshot()
 
-    def _snapshot(self):
-        super()._snapshot()
-        if self._view["running"]:
-            s = self._session
-            self._view = dict(self._view, pulses=s.pulses, pulseMs=s.pulse_ms,
-                              pulseAfterDueMs=s.pulse_after_due_ms, dnsReused=s.dns_reused)
+    def _status_view(self, s):
+        view = super()._status_view(s)
+        if view["running"]:
+            view.update(pulses=s.pulses, pulseMs=s.pulse_ms, pulseAfterDueMs=s.pulse_after_due_ms,
+                        dnsReused=s.dns_reused)
+        return view
 
     def _check_listener(self, session):
         c = session.config
@@ -109,6 +111,9 @@ class PairedWebEngine(DualEngine):
 def _proxy_view(hop):
     if hop is None:
         return None
+    if hop["scheme"] == "mihomo":
+        return dict(scheme="mihomo", host=hop["host"], port=hop["port"],
+                    hasAuth=True, nodeType=hop["node"]["type"])
     return dict(scheme=hop["scheme"], host=hop["host"], port=hop["port"],
                 hasAuth=bool(hop["username"] or hop["password"]))
 
@@ -143,7 +148,7 @@ def _edit_hop(value, previous, label):
 
 class G7Controller(Controller):
     web_guest = True
-    actions = frozenset({"audit", "guest", "harden", "probe", "start", "stop", "undo-host", "save",
+    actions = frozenset({"nodes", "audit", "guest", "harden", "probe", "start", "stop", "undo-host", "save",
                          "switch-kit", "switch-mode", "g7-kit", "pause-traffic"})
 
     def __init__(self, directory, *, background=True, clock=time.monotonic):
@@ -458,7 +463,11 @@ class G7Controller(Controller):
         # Never accept a classic config, NIC, rule, pairing or region from the browser.
         if not isinstance(proxy, dict) or set(proxy) != {"upstream", "secondHop"}:
             raise ValueError("G7 仅允许修改两跳代理设置。")
-        first = _edit_hop(proxy["upstream"], cfg["upstream"], "第一跳")
+        up = proxy["upstream"]
+        if isinstance(up, dict) and up.get("scheme") == "mihomo":
+            first = node_import.upstream(self.nodes.library.expand(up), cfg["upstream"])
+        else:
+            first = _edit_hop(up, cfg["upstream"], "第一跳")
         second = proxy["secondHop"]
         if second is not None:
             second = _edit_hop(second, cfg["secondHop"], "第二跳")
@@ -473,6 +482,9 @@ class G7Controller(Controller):
         new = settings.validate(dict(cfg, upstream=first, secondHop=second))
         self._require_region_data()
         # Same IP policy as the live relay, without opening a socket or granting admission.
+        if mihomo.enabled(new):
+            mihomo.validate_candidate(new, core.Countries(self.db_path))
+            return new
         session = core.Session(core.Config.read(new))
         session.countries = core.Countries(self.db_path)
         core._check_chain(session)
@@ -509,11 +521,10 @@ class G7Controller(Controller):
                 if not self.audit(cfg).get("ok"):
                     raise ValueError("宿主隔离未通过，代理未更改。")
                 self._confirm_vm(cfg, epoch)
-                first = self._sample_link(new)
                 with self.mutex:
                     self._check_edit(epoch, True)
-                result = self.engine.probe(new)
-                if not result.get("ok") or not result.get("exitCountry") or self._sample_link(new) != first:
+                result = self._probe_route(new, epoch, sample=True)
+                if not result.get("ok") or not result.get("exitCountry"):
                     raise ValueError("出口未通过验证或链路发生变化，代理未更改。")
             with self.mutex:
                 self._check_edit(epoch, test)
@@ -540,7 +551,7 @@ class G7Controller(Controller):
     def perform(self, action, payload, *, review=None):
         if action not in self.actions:
             raise ValueError("G7 独立档案不支持这项操作。")
-        if action == "stop":
+        if action == "stop" or (action == "nodes" and payload.get("op") == "cancel"):
             return super().perform(action, payload)
         # Background verification may overlap a live switch. Manual operations
         # are serialized; emergency stop never waits for either operation lock.
@@ -550,6 +561,9 @@ class G7Controller(Controller):
             self._require_config()
             if review is not None:
                 raise ValueError("G7 不接受经典配置预览。")
+            if action == "nodes" and payload.get("fixed") is not None:
+                relay = _edit_hop(payload["fixed"], self.config["secondHop"], "第二跳")
+                payload = dict(payload, fixed=dict(relay, clearPassword=True))
             if action == "save":
                 return self._save_proxy(payload)
             if action == "pause-traffic":
@@ -594,7 +608,7 @@ class G7Controller(Controller):
                           canSwitch=available and not paused and paired and
                           (helper if self.online else not status.get("running")))
             return dict(mode="web-dns-v1", guestBuild=7, revision=s["revision"], startRevision=self._start_revision(),
-                        proxy=proxy, modeSwitch=switch,
+                        proxy=proxy, kernel=s["kernel"], modeSwitch=switch,
                         guest=cfg["guestIp"], gateway=cfg["listenIp"], second=bool(cfg["secondHop"]),
                         vm=identity.load(self._vm_path)["name"], remaining=remaining,
                         status=s["status"], health=s["health"], verification=v,

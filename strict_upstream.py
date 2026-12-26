@@ -14,6 +14,21 @@ class FixedRelayAuthError(FixedRelayError):
     """The relay rejected authentication before it received a destination."""
 
 
+class RelayHandshakeError(FixedRelayError):
+    """A protocol or transport failure, distinct from an explicit rejection."""
+    MESSAGES = {
+        "relayGreeting": "第二跳没有回复握手，请检查入口节点和中继连通性",
+        "relayProtocol": "第二跳握手协议不符，请核对协议和端口",
+        "relayAuthReply": "第二跳认证应答中断，未收到认证结果",
+        "relayConnect": "第二跳已完成认证，连接目标时中断",
+        "relayTarget": "第二跳未能连接目标，已阻断",
+    }
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(self.MESSAGES[code])
+
+
 def _public_address(value):
     try:
         address = ipaddress.ip_address(value)
@@ -41,6 +56,15 @@ def _web_target(address, port):
     return bytes((5, 1, 0, 1 if target.version == 4 else 4)) + target.packed + port.to_bytes(2, "big")
 
 
+async def _exchange(reader, writer, data, size, code):
+    try:
+        writer.write(data)
+        await writer.drain()
+        return await reader.readexactly(size)
+    except (asyncio.IncompleteReadError, OSError):
+        raise RelayHandshakeError(code) from None
+
+
 async def socks5_authenticate(reader, writer, basic_auth, *, on_greeting=None):
     """Negotiate only the configured method and credentials. No destination yet."""
     credentials = b""
@@ -55,16 +79,18 @@ async def socks5_authenticate(reader, writer, basic_auth, *, on_greeting=None):
         if not credentials:
             raise FixedRelayError("固定代理认证配置无效。")
     method = 2 if credentials else 0
-    writer.write(bytes((5, 1, method)))
-    await writer.drain()
-    if await reader.readexactly(2) != bytes((5, method)):
+    version, selected = await _exchange(reader, writer, bytes((5, 1, method)), 2, "relayGreeting")
+    if version != 5:
+        raise RelayHandshakeError("relayProtocol")
+    if selected != method:
         raise FixedRelayAuthError("固定 SOCKS5 第二跳拒绝所配置的认证方式。")
     if on_greeting is not None:
         on_greeting()
     if credentials:
-        writer.write(credentials)
-        await writer.drain()
-        if await reader.readexactly(2) != b"\x01\x00":
+        version, status = await _exchange(reader, writer, credentials, 2, "relayAuthReply")
+        if version != 1:
+            raise RelayHandshakeError("relayProtocol")
+        if status:
             raise FixedRelayAuthError("固定 SOCKS5 第二跳的用户名或密码未通过验证。")
 
 
@@ -85,14 +111,17 @@ async def socks5_finish(reader, writer, address, port):
 
 
 async def _send_connect(reader, writer, request):
-    writer.write(request)
-    await writer.drain()
-    version, reply, reserved, family = await reader.readexactly(4)
-    if (version, reply, reserved) != (5, 0, 0):
-        raise FixedRelayError("固定 SOCKS5 第二跳未能连接目标，已阻断。")
-    size = {1:4, 4:16}.get(family)
-    if family == 3:
-        size = (await reader.readexactly(1))[0]
-    if not size:
-        raise FixedRelayError("固定 SOCKS5 第二跳返回了无效地址。")
-    await reader.readexactly(size + 2)
+    version, reply, reserved, family = await _exchange(reader, writer, request, 4, "relayConnect")
+    if version != 5 or reserved != 0:
+        raise RelayHandshakeError("relayProtocol")
+    if reply:
+        raise RelayHandshakeError("relayTarget")
+    size = {1: 4, 4: 16}.get(family)
+    try:
+        if family == 3:
+            size = (await reader.readexactly(1))[0]
+        if not size:
+            raise RelayHandshakeError("relayProtocol")
+        await reader.readexactly(size + 2)
+    except (asyncio.IncompleteReadError, OSError):
+        raise RelayHandshakeError("relayConnect") from None

@@ -22,8 +22,69 @@ using System.Linq;
 using System.Windows.Forms;
 
 internal static class Probe {
+    static T Field<T>(Agentless panel, string name) where T: Control {
+        return (T)typeof(Agentless).GetField(name,
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(panel);
+    }
+    static void Routes(Agentless view) {
+        view.StartPosition = FormStartPosition.Manual;
+        view.Location = new System.Drawing.Point(-18000, -18000);
+        view.ShowInTaskbar = false;
+        view.Opacity = 0;
+        view.Show();
+        Application.DoEvents();
+        var mode=Field<ComboBox>(view,"mode");
+        var node=Field<TextBox>(view,"node");
+        var port=Field<TextBox>(view,"port");
+        var configure=Field<Button>(view,"configure");
+        var library=Field<Button>(view,"library");
+        var note=Field<Label>(view,"note");
+        var flags=System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        var selected=typeof(Agentless).GetField("selectedNode",flags);
+        mode.SelectedIndex=3;
+        if (!node.Visible || !node.UseSystemPasswordChar || port.Visible || !configure.Visible ||
+            !library.Visible || node.Right>library.Left || library.Right>configure.Left ||
+            !configure.Text.Contains("第二跳")) throw new Exception("Wrong managed proxy fields.");
+        node.Text="trojan://test-key@1.1.1.1:443?sni=example.org";
+        typeof(Agentless).GetField("browsingNodes",flags).SetValue(view,true);
+        typeof(Agentless).GetMethod("Receive",flags).Invoke(view,new object[]{
+            @"{""phase"":""selected"",""id"":""11111111111111111111111111111111"",""name"":""Osaka 02""}"});
+        if ((string)selected.GetValue(view)!="11111111111111111111111111111111" ||
+            node.TextLength!=0 || !note.Text.Contains("Osaka 02") || !note.Text.Contains("待填写固定第二跳"))
+            throw new Exception("Native picker did not replace the draft with a visible node reference.");
+        string outDir=Environment.GetEnvironmentVariable("VMGATE_SHOTS");
+        if (!String.IsNullOrEmpty(outDir)) {
+            using(var image=new System.Drawing.Bitmap(view.Width,view.Height)) {
+                view.DrawToBitmap(image,new System.Drawing.Rectangle(0,0,image.Width,image.Height));
+                image.Save(Path.Combine(outDir,"Agentless.png"),System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+        node.Text="trojan://different@1.1.1.1:443?sni=example.org";
+        if(selected.GetValue(view)!=null || note.Text.Contains("Osaka") || note.Text.Contains("different"))
+            throw new Exception("Manual replacement left a stale selection.");
+        mode.SelectedIndex=1;
+        if (node.Visible || library.Visible || node.Text.Length>0 || !port.Visible)
+            throw new Exception("The external proxy retained the node.");
+        mode.SelectedIndex=2;
+        if (node.Visible || port.Visible || !configure.Text.Contains("单跳"))
+            throw new Exception("Wrong fixed HTTPS controls.");
+        mode.SelectedIndex=0;
+        if (node.Visible || configure.Visible || !Field<Button>(view,"pickProfile").Visible)
+            throw new Exception("Wrong saved profile controls.");
+        view.Close();
+    }
     [STAThread]
     static void Main(string[] args) {
+        try {
+            Application.EnableVisualStyles();
+            Check(args);
+        } catch (Exception exc) {
+            Console.Error.WriteLine(exc.GetType().Name);
+            Console.Error.WriteLine(exc.Message);
+            Environment.ExitCode=1;
+        }
+    }
+    static void Check(string[] args) {
         string root = args[0], local = args[1];
         using (var form = VMGateLauncher.Selector()) {
             var buttons = form.Controls.OfType<Button>().ToArray();
@@ -44,9 +105,18 @@ internal static class Probe {
             VMGateLauncher.ValidArguments(new [] {"--g7", "--elevated", "config.json"}) ||
             VMGateLauncher.ValidArguments(new [] {"--other"}))
             throw new Exception("Unexpected launcher arguments.");
+        using (var lite = new Agentless(Path.Combine(local, "test.dat"))) {
+            if (Field<ComboBox>(lite,"mode").Items.Count!=3 || Directory.Exists(local))
+                throw new Exception("The lite package offered a missing component.");
+        }
+        // The selector only detects the component. No process can run this
+        // empty fixture and the backend separately enforces the pinned hash.
+        Directory.CreateDirectory(Path.Combine(root,"app","components"));
+        File.WriteAllBytes(Path.Combine(root,"app","components","mihomo.exe"),new byte[0]);
         using (var view = new Agentless(Path.Combine(local, "test.dat"))) {
             if (!view.Text.Contains("免 Guest") || Directory.Exists(local))
                 throw new Exception("Opening the third panel must not create a profile.");
+            Routes(view);
         }
         var record = new System.Collections.Generic.Dictionary<string,object>();
         record["stage"]="secondHop";record["firstByteMs"]=0;

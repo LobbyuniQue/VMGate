@@ -293,12 +293,12 @@ class WebEngine(core.Engine):
         self._check_listener(session)
         return await super()._verify(session)
 
-    def _snapshot(self):
-        super()._snapshot()
-        s = self._session
+    def _status_view(self, s):
+        view = super()._status_view(s)
         # Never advertise the classic proxy port for a web-only session.
-        ports = {k:s.server.port(k) for k in s.server.tcp} if self._view["running"] else {}
-        self._view = dict(self._view, listenPort=0, ingressPorts=ports, mode="web-lab")
+        ports = {k:s.server.port(k) for k in s.server.tcp} if view["running"] else {}
+        view.update(listenPort=0, ingressPorts=ports, mode="web-lab")
+        return view
 
     async def _bind(self, session):
         if not session.config.regional or session.countries is None:

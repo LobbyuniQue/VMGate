@@ -11,7 +11,7 @@ from win_icon import icon
 import geodb
 
 SOURCES = (
-    "core.py", "settings.py", "host_version.py", "domain_policy.py", "strict_upstream.py",
+    "core.py", "settings.py", "mihomo.py", "node_import.py", "subscriptions.py", "node_library.py", "host_version.py", "domain_policy.py", "strict_upstream.py",
     "geodb.py", "traffic.py", "link_guard.py", "claude_rules.py", "deploy/__init__.py",
     "deploy/identity.py", "data/cn-services.txt", "data/cn-services-LICENSE.txt",
     "experimental/__init__.py", "experimental/web_gateway.py",

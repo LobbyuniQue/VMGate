@@ -44,7 +44,7 @@ async function panel(t,read,post,setup=false){
     const r=route.request(),u=new URL(r.url());
     if(u.origin!=='http://vmgate.test')return route.abort();
     const name=setup && setup()?'g7-setup':'g7';
-    const file=new Map([['/',name+'.html'],['/'+name+'.js',name+'.js'],['/g7.css','g7.css']]).get(u.pathname);
+    const file=new Map([['/',name+'.html'],['/'+name+'.js',name+'.js'],['/g7.css','g7.css'],['/nodes.css','nodes.css'],['/nodes.js','nodes.js']]).get(u.pathname);
     if(file)return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if(u.pathname==='/api/state'){
       const state=await read();
@@ -60,6 +60,54 @@ async function panel(t,read,post,setup=false){
   await page.goto('http://vmgate.test/');
   return page;
 }
+
+test('Mihomo G7 switches between sources and keeps the second hop with no hidden credentials',async t=>{
+  const state=locked(),posts=[];
+  state.kernel={available:true,version:'v1.19.35'};
+  state.lastLock=null;
+  state.proxy.secondHop.host='8.8.8.8';
+  state.verification.upstream={ok:true};
+  const page=await panel(t,()=>state,(action,body)=>{
+    posts.push(body);
+    state.revision+='-v';
+    state.proxy.upstream={scheme:'mihomo',host:'1.1.1.1',port:443,nodeType:'trojan',hasAuth:true};
+    return {json:{ok:true,message:'已保存',state}};
+  });
+  await page.setViewportSize({width:1280,height:860});
+  await page.click('#hops');
+  await page.selectOption('#first-scheme','mihomo');
+  assert(await page.isVisible('#first-node') && await page.isHidden('#first-host'));
+  assert.equal(await page.getAttribute('#first-node','type'),'password');
+  assert.equal(await page.locator('#second-scheme option[value=mihomo]').count(),0);
+  const node='trojan://example-key@1.1.1.1:443?sni=example.org';
+  await page.fill('#first-node',node);
+  if(process.env.VMGATE_SHOTS) await page.screenshot({path:path.join(process.env.VMGATE_SHOTS,'G7.png')});
+  await page.click('#saveOnly');
+  await page.locator('#proxyPanel').waitFor({state:'hidden'});
+  assert.deepEqual(posts[0].proxy.upstream,{scheme:'mihomo',node});
+  assert.equal(posts[0].proxy.secondHop.auth,'keep');
+  await page.click('#hops');
+  assert.equal(await page.inputValue('#first-node'),'');
+  await page.click('#single');
+  assert.equal(await page.inputValue('#first-scheme'),'https');
+  assert(await page.isHidden('#first-node'));
+  await page.click('#double');
+  assert.equal(await page.inputValue('#first-scheme'),'mihomo');
+  await page.setViewportSize({width:375,height:766});
+  assert(await page.locator('#proxyPanel').evaluate(e=>e.scrollWidth<=e.clientWidth));
+  await page.click('#saveTest');
+  await page.locator('#proxyPanel').waitFor({state:'hidden'});
+  assert.deepEqual(posts[1].proxy.upstream,{scheme:'mihomo',keepNode:true});
+});
+
+test('Mihomo G7 lightweight package keeps its external settings editable',async t=>{
+  const state=locked();
+  state.kernel={available:false};
+  const page=await panel(t,()=>state,()=>assert.fail('no writes expected'));
+  await page.click('#hops');
+  assert(await page.locator('#first-scheme option[value=mihomo]').isDisabled());
+  assert(await page.isEnabled('#first-host') && await page.isEnabled('#first-port'));
+});
 
 test('G7 displays the current heartbeat limits while online and clears them on lock',async t=>{
   let s=locked('firstHop','timeout');

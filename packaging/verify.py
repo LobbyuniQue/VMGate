@@ -8,7 +8,7 @@ import zipfile
 
 from build import (APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release,
                    G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp, launcher_stamp,
-                   stable_number, agentless, adapter_stamp)
+                   stable_number, agentless, adapter_stamp, full_payload)
 from msi_audit import verify_msi
 
 PORTABLE = "VMGate-Windows-x64"
@@ -33,7 +33,7 @@ def require_data(source, size, expected):
         raise ValueError("Release file differs from the build inputs.")
 
 
-def verify(out, runtime):
+def verify(out, runtime, mihomo_zip=None, yaml_source=None):
     check_release(ROOT, VERSION)
     base = out / PORTABLE
     if digest(runtime) != RUNTIME_HASH:
@@ -59,6 +59,7 @@ def verify(out, runtime):
     windows.update({name:g7_source(ROOT, source) for name, source in G7_WINDOWS.items()})
     windows.update({"app/" + name:g7_source(ROOT, name) for name in agentless.MODULES})
     windows.update(agentless.licenses(base, g7_source))
+    windows.update(full_payload(mihomo_zip, yaml_source))
     adapter = g7_source(base, agentless.BINARY)
     windows[agentless.BINARY] = adapter
     windows[agentless.DIGEST] = agentless.adapter_digest(adapter)
@@ -121,7 +122,9 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--write-checksums", action="store_true")
+    parser.add_argument("--mihomo-zip", type=Path)
+    parser.add_argument("--yaml-source", type=Path)
     opts = parser.parse_args()
-    checksums = verify(opts.out, opts.runtime)
+    checksums = verify(opts.out, opts.runtime, opts.mihomo_zip, opts.yaml_source)
     check_manifest(opts.out, checksums, write_checksums=opts.write_checksums)
     print(checksums, end="")

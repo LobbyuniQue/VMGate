@@ -17,6 +17,7 @@ from experimental import g7, g7_switch
 from experimental.g7_console import G7Controller
 from deploy import identity
 import settings
+import mihomo
 from controller import RevisionConflict
 from core import Countries
 
@@ -221,6 +222,35 @@ class ConsoleTests(unittest.TestCase):
         return dict(revision=self.ctrl.revision, proxy=dict(
             upstream=dict(scheme="http", host="127.0.0.1", port=12450, auth="none"),
             secondHop=dict(scheme="socks5", host="8.8.8.8", port=1080, auth="none")))
+
+    @unittest.skipUnless(os.getenv("VMGATE_TEST_CORE"), "opt-in Windows component")
+    def test_mihomo_save_keep_reject_and_return_to_external(self):
+        c = self.ctrl
+        c.accept_receipt(self.receipt)
+        pin = c.pairing, c.expires, c._vm_path.read_bytes(), c.receipt_path.read_bytes()
+        source = self.proxy_request()
+        up = dict(scheme="mihomo", node="trojan://example-key@1.1.1.1:443?sni=test.example")
+        source["proxy"]["upstream"] = up
+        with (patch.object(mihomo, "EXE", Path(os.environ["VMGATE_TEST_CORE"])),
+              patch("experimental.g7_console.core.Countries") as countries):
+            countries.return_value.lookup.return_value = "US"
+            c.perform("save", source)
+            self.assertTrue(mihomo.enabled(c.config))
+            self.assertEqual(c.state()["proxy"]["upstream"]["nodeType"], "trojan")
+            self.assertNotIn("example-key", json.dumps(c.state()) + c.config_path.read_text("utf8"))
+            keep = self.proxy_request()
+            keep["proxy"]["upstream"] = dict(scheme="mihomo", keepNode=True)
+            c.perform("save", keep)
+            self.assertEqual(settings.load(c.config_path)[0]["upstream"]["node"]["password"], "example-key")
+            before = c.config_path.read_bytes()
+            countries.return_value.lookup.return_value = "HK"
+            with self.assertRaisesRegex(ValueError, "第一跳节点"):
+                c.perform("save", dict(source, revision=c.revision))
+            self.assertEqual(c.config_path.read_bytes(), before)
+            countries.return_value.lookup.return_value = "US"
+            c.perform("save", self.proxy_request())
+        self.assertFalse(c.online or c.kernel or mihomo.enabled(c.config))
+        self.assertEqual(pin, (c.pairing, c.expires, c._vm_path.read_bytes(), c.receipt_path.read_bytes()))
 
     @patch("experimental.g7_console.core.Countries", _countries)
     def test_g7_proxy_save_keeps_binding_and_hides_secrets(self):

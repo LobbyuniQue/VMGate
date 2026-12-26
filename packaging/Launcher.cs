@@ -8,8 +8,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
 [assembly: System.Reflection.AssemblyTitle("VMGate")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.3")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.3")]
 
 class VMGateLauncher {
     static Button Choice(string title, string detail, int top, DialogResult result) {
@@ -36,7 +36,7 @@ class VMGateLauncher {
             Font = new Font(form.Font.FontFamily, 16F, FontStyle.Bold), Left = 20, Top = 19 });
         form.Controls.Add(new Label { Text = "已有来宾请选原模式。新虚拟机可选免 Guest。", AutoSize = true,
             Left = 22, Top = 59 });
-        form.Controls.Add(Choice("G6    经典代理", "沿用正式版档案，管理白名单和来宾系统代理。", 97, DialogResult.OK));
+        form.Controls.Add(Choice("G6    经典代理", "独立预览档案，管理白名单和来宾系统代理。", 97, DialogResult.OK));
         form.Controls.Add(Choice("G7    双模式", "VMware VMnet1，可切换透明网关与系统代理。", 181, DialogResult.Yes));
         form.Controls.Add(Choice("免 Guest    独立网页网关", "VMware 单网卡免安装。只转发网页，其他网卡不受保护。", 265, DialogResult.Retry));
         form.Controls.Add(new Label { Text = "切换前先锁定并退出原网关。选择入口不会迁移配置。\nG6 和 G7 需要管理员权限核验宿主防火墙。",

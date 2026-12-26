@@ -13,6 +13,14 @@
 /docs/*
 !/docs/gateway-design.md
 !/core.py
+!/mihomo.py
+!/node_import.py
+!/node_library.py
+!/node_service.py
+!/subscriptions.py
+!/node_panel.py
+!/docs/nodes.md
+!/docs/mihomo.md
 !/geodb.py
 !/link_guard.py
 !/traffic.py

@@ -21,6 +21,7 @@ const setupPanel = (() => {
     addProfile:['profiles','profile-label','检查新档案'],
     upstream:['deploy','probe','测试出网链路'],
     firstHop:['route','up-host','检查上游代理'],
+    node:['route','node-input','检查内核节点'],
     upPort:['route','up-port','检查上游端口'],
     upLogin:['route','up-user','核对代理凭据'],
     secondHop:['route','hop-host','核对第二跳'],
@@ -55,6 +56,7 @@ const setupPanel = (() => {
   let pendingFocus, ring, ringTimer;
   function locate(key) {
     if (!connected) return sessionExpired || closed ? 'restart' : 'retry';
+    if (['firstHop','upPort','upLogin'].includes(key) && usingKernel()) return 'node';
     if (['secondHop','secondPort','secondLogin'].includes(key) && $('hop-fields').hidden) return 'hop';
     if (key === 'bind' && $('bind').hidden) return 'identify';
     if (key === 'confirm' && $('config-conflict').hidden) return 'save';

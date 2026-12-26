@@ -15,7 +15,8 @@ import webbrowser
 
 from controller import Controller, ROOT, RevisionConflict
 from claude_rules import check_custom
-from settings import atomic_write, local_directory
+from settings import atomic_write, local_directory, instance_lock
+from subscriptions import MAX_POST, PublicError
 
 
 class LocalPanel(ThreadingHTTPServer):
@@ -104,6 +105,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(303, headers={"Location":"/", "Set-Cookie":cookie})
         if not self.authenticated():
             return self.reply(403, "请通过本机 VMGate 启动器打开控制台。".encode(), "text/plain; charset=utf-8")
+        only_nodes = getattr(self.server.ctrl, "nodes_only", False)
+        if only_nodes and path.path not in ("/", "/nodes.js", "/nodes.css", "/api/state"):
+            return self.reply(404)
         if path.path == "/api/connections":
             return self.json_reply(200, self.server.ctrl.connections())
         if path.path == "/api/state":
@@ -121,6 +125,10 @@ class Handler(BaseHTTPRequestHandler):
                       "/index.html": (panel + ".html", "text/html; charset=utf-8"),
                       "/" + panel + ".js": (panel + ".js", "text/javascript; charset=utf-8"),
                       "/g7.css": ("g7.css", "text/css; charset=utf-8")}
+        static.update({"/nodes.js": ("nodes.js", "text/javascript; charset=utf-8"),
+                       "/nodes.css": ("nodes.css", "text/css; charset=utf-8")})
+        if only_nodes:
+            static["/"] = ("nodes.html", "text/html; charset=utf-8")
         if path.path not in static:
             return self.reply(404)
         name, mime = static[path.path]
@@ -150,8 +158,10 @@ class Handler(BaseHTTPRequestHandler):
                 and secrets.compare_digest(supplied, self.server.token)):
             return self.reject_post(403)
         action = self.path.removeprefix("/api/")
+        if getattr(self.server.ctrl, "nodes_only", False) and action != "nodes":
+            return self.reject_post(404)
         if not self.path.startswith("/api/") or action not in {
-                "preview","rule-history","clear-rule-history","recheck-data",
+                "nodes","preview","rule-history","clear-rule-history","recheck-data",
                 "save","save-rules","region","audit","harden","undo-host","probe","guest","start","stop","kit","removal-kit","refresh","quit",
                 "identify","bind","create-profile","select-profile","checkup","check-kit","guest-test","observer-kit","revoke-observer","check-rule",
                 "switch-kit","switch-mode","detect-g7","enroll-g7","g7-kit","pause-traffic"}:
@@ -163,11 +173,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reject_post(415)
         try:
             lengths = self.headers.get_all("Content-Length") or []
-            if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or int(lengths[0]) > 32768:
+            limit = MAX_POST if action == "nodes" else 32768
+            if (len(lengths) != 1 or len(lengths[0]) > 8 or not lengths[0].isascii()
+                    or not lengths[0].isdigit() or int(lengths[0]) > limit):
                 return self.reject_post(413)
             payload = json.loads(self.rfile.read(int(lengths[0])))
             if not isinstance(payload, dict):
                 raise ValueError("需要 JSON 对象。")
+            if action == "nodes" and payload.get("op") != "prepare" and int(lengths[0]) > 32768:
+                return self.reply(413)
             if action == "check-rule":
                 return self.json_reply(200, check_custom(payload))
             if action == "quit":
@@ -182,7 +196,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.ctrl.perform(action, payload, review=proof[0])
             else:
                 result = self.server.ctrl.perform(action, payload)
-            if action in ("preview", "rule-history"):
+            if action == "nodes" and getattr(self.server.ctrl, "nodes_only", False):
+                self.json_reply(200, result)
+                self.server.ctrl.delivered(result)
+                return
+            if action in ("preview", "rule-history", "nodes"):
                 return self.json_reply(200, result)
             if isinstance(result, bytes):
                 download = {"removal-kit":"VMGate-Guest-Remove.zip", "check-kit":"VMGate-Check.zip", "observer-kit":"VMGate-Observer.zip",
@@ -197,36 +215,14 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
         except Exception as exc:
+            if action == "nodes":
+                message = str(exc) if isinstance(exc, (PublicError, RevisionConflict)) else "节点操作失败。请核对输入、固定第二跳和控制台状态。"
+                return self.json_reply(400, {"ok": False, "message": message})
             conflict = isinstance(exc, RevisionConflict)
             error = dict(ok=False, message=self.server.ctrl.public_error(exc))
             if action not in ("preview", "rule-history"):
                 error["state"] = self.server.ctrl.state()
             self.json_reply(409 if conflict else 400, error)
-
-
-@contextlib.contextmanager
-def instance_lock(directory):
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    file = (directory/"instance.lock").open("a+b")
-    if file.tell() == 0:
-        file.write(b"0")
-        file.flush()
-    try:
-        file.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        file.close()
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        file.close()
 
 
 def run(directory, browse, emit=False, *, web_guest=False):

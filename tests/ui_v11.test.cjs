@@ -40,7 +40,7 @@ async function mock(t) {
   await ctx.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
-    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/app.js','app.js'],['/setup.js','setup.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js'],['/rules.js','rules.js']]).get(url.pathname);
+    const file = new Map([['/', 'index.html'],['/style.css','style.css'],['/nodes.css','nodes.css'],['/nodes.js','nodes.js'],['/app.js','app.js'],['/setup.js','setup.js'],['/traffic.js','traffic.js'],['/diagnose.js','diagnose.js'],['/changes.js','changes.js'],['/rules.js','rules.js']]).get(url.pathname);
     if (file) return route.fulfill({path:path.join(__dirname,'..','ui',file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
     if (url.pathname === '/api/connections') return route.fulfill({json:{revision:state.revision,online:state.status.online,traffic}});
@@ -85,7 +85,11 @@ async function mock(t) {
       state.status.running = state.status.online = false;
     } else if (action === 'save') {
       for (const key of ['listenPort','allowedRuleIds','customRules']) state.config[key] = body[key];
-      state.config.upstream.username = body.upstream.username;
+      if (body.upstream.scheme === 'mihomo') {
+        state.config.upstream = {scheme:'mihomo', nodeType:'trojan', host:'1.1.1.1', port:443, username:''};
+        state.config.blockRegions=body.blockRegions;
+        state.config.secondHop = {...body.secondHop, username:undefined, password:undefined};
+      } else state.config.upstream.username = body.upstream.username;
     } else if (action === 'region') state.config.blockRegions = body.enabled;
     if (writes.includes(action)) state.revision = 'rev-' + (requests.length + 1);
     if (action === 'start' || action === 'stop') state.status.running = state.status.online = action === 'start';
@@ -110,6 +114,62 @@ async function mock(t) {
 // Native dialog.close() queues a close event. Wait until its callback has
 // actually dispatched the POST before interpreting an idle page as success.
 const idle = page => page.waitForFunction(() => !dialogHandler && !pending && !fetching);
+
+test('Mihomo G6 can select, save, keep and discard a managed node without plaintext in the preview', async t=>{
+  const {open, state, previews, bodies} = await mock(t);
+  state.kernel = {available:true, version:'v1.19.35', running:false};
+  state.config.blockRegions=false;
+  const p=await open();
+  await p.setViewportSize({width:1440,height:940});
+  assert.equal(await p.inputValue('#up-source'),'external');
+  await p.selectOption('#up-source','mihomo');
+  await p.selectOption('#up-source','external');
+  assert.equal(await p.getAttribute('#hop-toggle','aria-checked'),'false');
+  assert.equal(await p.inputValue('#up-port'),'12450');
+  await p.selectOption('#up-source','mihomo');
+  assert(await p.isHidden('#external-first'));
+  assert(await p.isVisible('#hop-fields') && await p.isDisabled('#hop-toggle'));
+  assert.equal(await p.getAttribute('#node-input','type'),'password');
+  const node='trojan://sample-key@1.1.1.1:443?sni=example.org';
+  await p.fill('#node-input',node);
+  await p.selectOption('#hop-scheme','socks5');
+  await p.fill('#hop-host','8.8.8.8');
+  await p.fill('#hop-port','1080');
+  await p.evaluate(()=>window.scrollTo(0,0));
+  if(process.env.VMGATE_SHOTS) await p.screenshot({path:path.join(process.env.VMGATE_SHOTS,'G6.png'),fullPage:true});
+  await p.click('#save');
+  await p.locator('#confirm-dialog[open]').waitFor();
+  assert.deepEqual(previews[0].draft.upstream,{scheme:'mihomo',node});
+  assert.equal(previews[0].draft.blockRegions,true);
+  assert.doesNotMatch(await p.innerText('#confirm-dialog'),/sample-key/);
+  await p.click('#dialog-confirm');
+  await idle(p);
+  assert.equal(bodies[0].upstream.node,node);
+  assert(await p.isDisabled('#region-toggle'));
+  assert.equal(await p.inputValue('#node-input'),'');
+  assert.match(await p.innerText('#kernel-state'),/TROJAN/);
+  await p.fill('#hop-port','1081');
+  await p.click('#save');
+  await p.locator('#confirm-dialog[open]').waitFor();
+  assert.deepEqual(previews[1].draft.upstream,{scheme:'mihomo',keepNode:true});
+  await p.keyboard.press('Escape');
+  await p.fill('#node-input',node);
+  await p.selectOption('#up-source','external');
+  assert.equal(await p.inputValue('#node-input'),'');
+  assert(await p.isEnabled('#up-host') && await p.isEnabled('#hop-toggle'));
+  await p.setViewportSize({width:375,height:766});
+  await p.selectOption('#up-source','mihomo');
+  assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+});
+
+test('Mihomo G6 lightweight package keeps its external settings editable',async t=>{
+  const {open,state}=await mock(t);
+  state.kernel={available:false,version:'v1.19.35'};
+  const p=await open();
+  assert(await p.locator('#up-source option[value=mihomo]').isDisabled());
+  assert.equal(await p.inputValue('#up-source'),'external');
+  assert(await p.isEnabled('#up-host') && await p.isEnabled('#up-port'));
+});
 
 function labFixture(state) {
   state.profiles = {current:'default', items:[{id:'default',name:'原有配置'},{id:'other',name:'开发环境'}]};

@@ -3,10 +3,12 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>G7 双模式网关 · VMGate</title><link rel="stylesheet" href="/g7.css">
-<script src="/g7.js" defer></script>
+<link rel="stylesheet" href="/nodes.css">
+  <script src="/nodes.js" defer></script>
+  <script src="/g7.js" defer></script>
 </head>
 <body>
-<header><div><b><span class="mark">∨/</span> VMGate</b><span>G7 双模式 · v1.5.0</span><span id="link">连接控制台中</span>
+<header><div><b><span class="mark">∨/</span> VMGate</b><span>G7 双模式 · v1.5-rc.3</span><span id="link">连接控制台中</span>
 <button class="proxy-open" aria-haspopup="dialog" disabled>
 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>代理设置</button>
 <button id="stop" class="stop" disabled title="关闭全部入口并锁网。重新开启时会完整核验。"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v9M6 5a9 9 0 1 0 12 0"/></svg>立即断网</button>
@@ -107,6 +109,7 @@
         <option value="http-basic">HTTP 账号登录</option><option value="socks5">SOCKS5</option></select></label>
       <label>端口<input data-key="port" required inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" placeholder="1–65535"></label>
     </div>
+    <label class="node-entry" hidden>单个内核节点<input type="password" maxlength="4096" autocomplete="new-password" spellcheck="false"></label>
     <label><span class="address-label"></span><input data-key="host" required maxlength="255" spellcheck="false" autocapitalize="none"></label>
     <label>身份验证<select data-key="auth"><option value="keep">保留已保存的凭据</option><option value="none">无需认证</option><option value="replace">填写新凭据</option></select></label>
     <div class="auth-fields" hidden>

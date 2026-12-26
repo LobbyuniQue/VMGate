@@ -146,6 +146,10 @@ select { padding-right: 5px; }
 input:disabled,select:disabled { background: #f1f4f1; }
 .form-pair { display: grid; grid-template-columns: minmax(0,1.55fr) minmax(0,1fr); gap: 12px; }
 .proxy-pair .field { margin-top: 12px; }
+#external-first { min-width:0; border:0; margin:0; padding:0; }
+#managed-first .field-note { overflow-wrap:anywhere; color:var(--green); }
+#node-help { font-size:13px; color:var(--muted); margin-top:10px; line-height:1.65; }
+#up-source { text-overflow:ellipsis; }
 .field-note { display: flex; gap: 7px; margin-top: 18px; padding: 10px 12px; background: #f2f6f3; border-radius: 6px; font-size: 12px; align-items: flex-start; }
 .field-note svg { width: 15px; height: 15px; margin-top: 3px; }
 .auth { border-top: 1px solid var(--line); padding-top: 15px; margin-top: 17px; }

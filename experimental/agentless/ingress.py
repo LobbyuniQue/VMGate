@@ -458,13 +458,14 @@ class SwitchEngine(web.WebEngine):
                 live.traffic.disconnect(session, number)
         self._call(cancel())
 
-    def _snapshot(self):
-        super()._snapshot()
-        group = self._session.server if self._view["running"] else None
-        self._view = dict(self._view, mode="agentless", dhcp=bool(group and group.lease > time.monotonic()),
-                          dhcpStage=group.dhcp_stage if group else None,
-                          dhcpMs=group.dhcp_ms if group else None,
-                          adapterPid=group.process.pid if group else None)
+    def _status_view(self, s):
+        view = super()._status_view(s)
+        group = s.server if view["running"] else None
+        view.update(mode="agentless", dhcp=bool(group and group.lease > time.monotonic()),
+                    dhcpStage=group.dhcp_stage if group else None,
+                    dhcpMs=group.dhcp_ms if group else None,
+                    adapterPid=group.process.pid if group else None)
+        return view
 
     def counters(self):
         state = self._session
