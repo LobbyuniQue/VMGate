@@ -8,11 +8,11 @@ import zipfile
 
 from build import (APP_FILES, DOCS, INDEX, geodb, ROOT, RUNTIME_HASH, VERSION, check_release,
                    G7_WINDOWS, G7_HELPER, G7_SOURCE, g7_source, helper_stamp, launcher_stamp,
-                   stable_number, agentless, adapter_stamp, full_payload)
+                   stable_number, agentless, adapter_stamp, full_payload, PORTABLE, LITE_PORTABLE)
 from msi_audit import verify_msi
 
-PORTABLE = "VMGate-Windows-x64"
 WINDOWS = PORTABLE + ".zip"
+LITE = LITE_PORTABLE + ".zip"
 LINUX = "VMGate-Linux.tar.gz"
 INSTALLER = "VMGate-Setup-x64.msi"
 UNINSTALLER = "VMGate-Uninstall-x64.exe"
@@ -33,9 +33,24 @@ def require_data(source, size, expected):
         raise ValueError("Release file differs from the build inputs.")
 
 
+def check_installer_inputs(version, mihomo_zip, yaml_source):
+    if (mihomo_zip is None) != (yaml_source is None):
+        raise ValueError("Provide both --mihomo-zip and --yaml-source.")
+    if tuple(map(int, version.split("."))) >= (1, 6, 0) and mihomo_zip is None:
+        raise ValueError("VMGate 1.6+ MSI requires the full ZIP, --mihomo-zip and --yaml-source.")
+
+
 def verify(out, runtime, mihomo_zip=None, yaml_source=None):
     check_release(ROOT, VERSION)
-    base = out / PORTABLE
+    lite = (out / LITE_PORTABLE).exists() or (out / LITE).exists()
+    if lite and (mihomo_zip is not None or yaml_source is not None or
+                 any((out / name).exists() for name in (PORTABLE, WINDOWS, INSTALLER, UNINSTALLER))):
+        raise ValueError("Keep Full and Lite builds in separate output directories.")
+    base = out / (LITE_PORTABLE if lite else PORTABLE)
+    archive_name = LITE if lite else WINDOWS
+    if (not base.is_dir() or base.resolve() != out.resolve() / base.name or
+            any((out / name).is_symlink() for name in (archive_name, LINUX))):
+        raise ValueError("Missing or redirected portable package.")
     if digest(runtime) != RUNTIME_HASH:
         raise ValueError("Unexpected embedded Python archive.")
     shared = {"app/" + name:(ROOT / name).read_bytes() for name in APP_FILES}
@@ -71,8 +86,8 @@ def verify(out, runtime, mihomo_zip=None, yaml_source=None):
     windows["VMGate.exe"] = launcher
     windows["runtime/python314._pth"] = b"python314.zip\r\n.\r\n../app\r\n"
     require_names([p.relative_to(base).as_posix() for p in base.rglob("*") if p.is_file()], windows)
-    with zipfile.ZipFile(out / WINDOWS) as archive:
-        require_names(archive.namelist(), {PORTABLE + "/" + name for name in windows})
+    with zipfile.ZipFile(out / archive_name) as archive:
+        require_names(archive.namelist(), {base.name + "/" + name for name in windows})
         for entry in archive.infolist():
             if entry.is_dir() or stat.S_ISLNK(entry.external_attr >> 16):
                 raise ValueError("Windows package must only contain regular files.")
@@ -85,13 +100,15 @@ def verify(out, runtime, mihomo_zip=None, yaml_source=None):
                 raise ValueError("Windows launcher or source digest differs from this build.")
             expected = windows[name]
             path = base / name
-            if path.is_symlink() or base.resolve() not in path.resolve().parents or path.read_bytes() != expected:
+            if path.is_symlink() or path.resolve() != base.resolve() / name or path.read_bytes() != expected:
                 raise ValueError("Portable files do not match build inputs.")
             with archive.open(entry) as source:
                 require_data(source, entry.file_size, expected)
     print(f"Verified {len(windows)} Windows files, {len(linux)} Linux files, {len(shared)} shared files.")
-    artifacts = [WINDOWS, LINUX]
+    artifacts = [archive_name, LINUX]
     if (out/INSTALLER).exists() or (out/UNINSTALLER).exists():
+        version = stable_number(VERSION)
+        check_installer_inputs(version, mihomo_zip, yaml_source)
         for name, magic in [(INSTALLER, bytes.fromhex("d0cf11e0a1b11ae1")), (UNINSTALLER, b"MZ")]:
             if not (out/name).is_file() or (out/name).is_symlink():
                 raise ValueError("Missing installer companion.")
@@ -99,14 +116,15 @@ def verify(out, runtime, mihomo_zip=None, yaml_source=None):
                 if stream.read(len(magic)) != magic:
                     raise ValueError("Unexpected installer type.")
             artifacts.append(name)
-        sizes = {name:len(data) for name, data in windows.items()}
-        sizes[UNINSTALLER] = (out / UNINSTALLER).stat().st_size
-        verify_msi(out / INSTALLER, stable_number(VERSION), sizes)
+        windows[UNINSTALLER] = (out / UNINSTALLER).read_bytes()
+        verify_msi(out / INSTALLER, version, windows)
     return "".join(f"{digest(out/name)}  {name}\n" for name in artifacts)
 
 
 def check_manifest(out, checksums, *, write_checksums=False):
     manifest = out / "SHA256SUMS.txt"
+    if manifest.is_symlink():
+        raise ValueError("Redirected checksum manifest.")
     if manifest.exists():
         if manifest.read_text("ascii") != checksums:
             raise ValueError("Package checksums have changed.")

@@ -86,6 +86,7 @@ class WindowsG7(unittest.TestCase):
             base = out / verify.PORTABLE
             index = "app/" + build.INDEX
             files = {index: b"fixture", "VMGate.exe": IMAGE,
+                     "app/VMGate-Lite.txt": b"VMGate Lite\n",
                      "runtime/python314._pth": b"python314.zip\r\n.\r\n../app\r\n",
                      build.G7_HELPER: IMAGE}
             stamp = build.helper_stamp((ROOT / build.G7_SOURCE).read_bytes(), IMAGE)
@@ -124,6 +125,11 @@ class WindowsG7(unittest.TestCase):
                     patch.object(verify.geodb, "_compile", return_value=b"fixture"):
                 write_fixture()
                 self.assertIn(verify.WINDOWS, verify.verify(out, runtime))
+                files["app/VMGate-Lite.txt"] = b"VMGate Full\n"
+                write_fixture()
+                with self.assertRaisesRegex(ValueError, "Portable files"):
+                    verify.verify(out, runtime)
+                files["app/VMGate-Lite.txt"] = b"VMGate Lite\n"
                 files[adapter.BINARY] += b"changed"
                 files[adapter.DIGEST] = adapter.adapter_digest(files[adapter.BINARY])
                 write_fixture()

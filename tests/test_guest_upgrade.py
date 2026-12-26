@@ -109,8 +109,18 @@ class GuestPackages(unittest.TestCase):
                 write(patched + (tag,), guests + (tag,))
                 with self.assertRaises(ValueError):
                     check(root, tag)
+            # Promoting the host engine must preserve the classic G6 ledger and kit.
+            engine = patched + ("v1.5.0", "v1.5-rc.1", "v1.5-rc.2")
+            for tag in ("v1.6", "v1.6.0"):
+                write(engine + (tag,))
+                self.assertEqual(check(root, tag), (6, tag, "1.6.0.0"))
+                write(engine + (tag, "v1.6-rc.1"))
+                self.assertEqual(check(root, "v1.6-rc.1"), (6, tag, "1.6.0.1"))
+                write(engine + (tag,), guests + (tag,))
+                with self.assertRaises(ValueError):
+                    check(root, tag)
             # Simulate a future classic Guest advance, then a host-only RC.
-            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.6", "v1.6-rc.1")):
+            for stable, preview in (("v1.3.2", "v1.3-rc.5"), ("v1.7", "v1.7-rc.1")):
                 write(previews + (stable,), guests + (stable,))
                 (deploy/"guest-windows.ps1").write_text("$guestBuild=7\n")
                 (deploy/"linux-setup.sh").write_text("GUEST_BUILD = 6\n")

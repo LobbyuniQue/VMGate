@@ -26,6 +26,8 @@ import agentless_payload as agentless
 from host_version import VERSION
 
 INDEX = "data/country.vmg"
+PORTABLE = "VMGate-Windows-x64"
+LITE_PORTABLE = PORTABLE + "-Lite"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md",
         "docs/agentless.md", "docs/mihomo.md", "docs/nodes.md", "docs/operations.md",
         "docs/build.md", "docs/node-library.png")
@@ -177,7 +179,7 @@ def release_identity(versions):
 # G1/G2 predate the stable host history. G6 is the last guest revision cut on RC.
 G6_HISTORY = ("rc4-migration", "v1.2-rc.5", "v1.3", "v1.3.1", "v1.3-rc.1", "v1.3-rc.2")
 # G7 ships separately. Only these specific stable releases reuse classic G6.
-HOST_ONLY_STABLE = frozenset({"1.4.0", "1.4.1", "1.5.0"})
+HOST_ONLY_STABLE = frozenset({"1.4.0", "1.4.1", "1.5.0", "1.6.0"})
 G6_FILES = {
     "guest-windows.ps1": "15743a5075eb8cf227db1554de0344c485f9a129ed94419f822ad0966eb60fcf",
     "linux-setup.sh": "c60c52b576352609ff5d78bf9c20732b933c1c0ca15e3e58b4392975cad35cce",
@@ -318,15 +320,19 @@ def yaml_payload(archive):
 
 
 def full_payload(mihomo_zip, yaml_source):
+    """Bind a package to one edition even if its directory is later renamed."""
     if mihomo_zip is None:
         if yaml_source is not None:
             raise ValueError("--yaml-source requires --mihomo-zip")
-        return {}
-    return {**component_payload(mihomo_zip), **yaml_payload(yaml_source),
+        return {"app/VMGate-Lite.txt": b"VMGate Lite\n"}
+    return {"app/VMGate-Full.txt": b"VMGate Full\n",
+            **component_payload(mihomo_zip), **yaml_payload(yaml_source),
             **{"app/" + name: (ROOT / name).read_bytes() for name in ("node_panel.py", "ui/nodes.html")}}
 
 
-def build(runtime, out, go="go", mihomo_zip=None, yaml_source=None):
+def build(runtime, out, go="go", mihomo_zip=None, yaml_source=None, *, lite=False):
+    if lite and (mihomo_zip is not None or yaml_source is not None):
+        raise ValueError("Lite cannot include a Mihomo or YAML component.")
     optional = full_payload(mihomo_zip, yaml_source)
     base, numeric = check_release(ROOT, VERSION)
     print(f"Building {VERSION} from {base}, Windows {numeric}.")
@@ -335,7 +341,8 @@ def build(runtime, out, go="go", mihomo_zip=None, yaml_source=None):
         if hashlib.file_digest(f, "sha256").hexdigest() != RUNTIME_HASH:
             raise ValueError("Unexpected Python 3.14.11 x64 embedded ZIP.")
     from win_icon import icon
-    dest = out / "VMGate-Windows-x64"
+    # Keep legacy development output paths, but isolate both release ZIP roots.
+    dest = out / (LITE_PORTABLE if lite else PORTABLE)
     runtime_dir = dest / "runtime"
     app = dest / "app"
     dest.mkdir(parents=True)
@@ -367,7 +374,7 @@ def build(runtime, out, go="go", mihomo_zip=None, yaml_source=None):
     artwork.write_bytes(icon())
     compile_launcher(dest, artwork)
     verify_agentless(dest)
-    archive = out / "VMGate-Windows-x64.zip"
+    archive = out / (dest.name + ".zip")
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in sorted([*app_files, *runtime_files, *windows_only, dest/"VMGate.exe", *(dest/name for name in DOCS)]):
             z.write(path, path.relative_to(out))
@@ -397,7 +404,8 @@ if __name__ == "__main__":
     p.add_argument("runtime", type=Path)
     p.add_argument("--go", default="go", help="Path to the pinned Go compiler for the Workstation adapter.")
     p.add_argument("--out", type=Path, help="New or empty directory. Defaults to a dated workspace build.")
+    p.add_argument("--lite", action="store_true", help="Build the external-proxy ZIP with its own Lite root.")
     p.add_argument("--mihomo-zip", type=Path, help="Optional pinned offline Windows core with adjacent license.")
     p.add_argument("--yaml-source", type=Path, help="Official PyYAML 6.0.3 sdist for the full Windows package.")
     args = p.parse_args()
-    build(args.runtime, args.out, args.go, args.mihomo_zip, args.yaml_source)
+    build(args.runtime, args.out, args.go, args.mihomo_zip, args.yaml_source, lite=args.lite)
