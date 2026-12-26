@@ -6,10 +6,14 @@ window.VMGateNodes = (() => {
   const region = cc => /^[A-Z]{2}$/.test(cc) ? regions.of(cc) + ' · ' + cc : '待解析';
   const time = ts => new Date(ts * 1000).toLocaleString('zh-CN', {hour12:false});
   const stages = {firstHop:'本机内核接入',secondHop:'第二跳',exit:'出口核验',dns:'受保护的 DNS',targetTls:'目标 HTTPS'};
-  const relayStages = {relayGreeting:'中继握手（含远端建链）',relayTls:'中继 TLS',relayAuth:'中继认证',relayConnect:'中继连接目标',
+  const relayStages = {entryTcp:'入口 TCP 建连',relayGreeting:'中继握手（含远端建链）',relayTls:'中继 TLS',relayAuth:'中继认证',relayConnect:'中继连接目标',
     firstReady:'首条隧道出站就绪（约）',relayReply:'首条隧道握手应答（约）'};
   const transports = {tcp:'TCP',tcpTls:'TCP / TLS',quic:'QUIC'};
   const routeHints = {tunnel:'隧道',virtual:'虚拟网卡',ethernet:'以太网',wifi:'Wi-Fi',other:'其他',unknown:'未识别'};
+  const entrySignals = {
+    dialTimeout:'入口拨号超时',tcpPending:'已请求连接，尚未确认 TCP 建立',tcpConnected:'TCP 已连，中继未应答',quicTimeout:'QUIC 未获应答',
+    notObserved:'未观测到入口事件',adapterReady:'已观测到出站就绪'
+  };
   const certificateIssues = {
     name:'证书名称不匹配。核对节点的证书域名和 SNI，向提供方获取匹配的配置后重试。',
     authority:'证书签发机构不可信。请提供方核对完整证书链，并使用受信任的证书。',
@@ -58,6 +62,7 @@ window.VMGateNodes = (() => {
       protocol:protocolNames.has(node.type)?node.type:null,
       transport:known(transports,last.transport)?last.transport:null,
       routeHint:known(routeHints,last.routeHint)?last.routeHint:'unknown',
+      entrySignal:known(entrySignals,last.entrySignal)?last.entrySignal:undefined,
       failedStage:known(stages,last.failedStage)?last.failedStage:null,
       failureCode:reasonCodes.has(last.failureCode)?last.failureCode:null,
       certificateIssue:certificateIssue(last),
@@ -105,9 +110,9 @@ window.VMGateNodes = (() => {
     dialog.setAttribute('aria-labelledby','n-heading');
     dialog.innerHTML=`
       <div class="n-head">
-        <div class="n-logo">`+logo+`</div>
-        <div class="n-title"><h2 id="n-heading" tabindex="-1" autofocus>节点库</h2><span>独立 Mihomo · 第一跳</span></div>
-        <button type="button" id="n-lock" class="n-danger" hidden>立即锁定</button>
+        <div class="n-logo">`+(opts.native?'<span class="vm-mark" aria-hidden="true"><i></i><i></i><i></i></span>':logo)+`</div>
+        <div class="n-title"><h2 id="n-heading" tabindex="-1" autofocus>节点库</h2><span>独立 Mihomo · 只更换第一跳，保留固定第二跳</span></div>
+        <button type="button" id="n-lock" class="n-danger" hidden>立即锁网</button>
         <button type="button" id="n-add" class="n-primary">`+plus+`导入节点</button>
         <button type="button" id="n-close" aria-label="关闭节点库" title="关闭节点库" class="n-flat">`+closeIcon+`</button>
       </div>
@@ -127,7 +132,7 @@ window.VMGateNodes = (() => {
           <div id="n-start" hidden></div>
           <div id="n-list" hidden>
           <div class="n-filters">
-            <label class="n-search">`+searchIcon+`<input id="n-search" type="search" aria-label="搜索节点" placeholder="搜索名称、IP 或地区" autocomplete="off" spellcheck="false"></label>
+            <label class="n-search">`+searchIcon+`<input id="n-search" type="search" aria-label="搜索节点" placeholder="名称、IP 或地区" autocomplete="off" spellcheck="false"></label>
             <button id="n-toggle-filters" type="button" aria-controls="n-criteria" aria-expanded="false">筛选</button>
             <div id="n-criteria">
               <select id="n-source" aria-label="筛选来源"></select>
@@ -157,11 +162,19 @@ window.VMGateNodes = (() => {
             </div>
           </div>
           <p id="n-batch-hint" class="n-help" hidden></p>
+          <div class="n-columns" aria-hidden="true"><span></span><span>名称与地址</span><span>入口地区</span><span>协议</span><span>双跳 HTTPS</span><span>操作</span></div>
           <div id="n-rows" aria-label="节点列表"></div>
           <div id="n-pages" class="n-actions" hidden><button type="button" id="n-prev">上一页</button><span id="n-page"></span><button type="button" id="n-next">下一页</button></div>
           </div>
         </div>
-        <div id="n-sources" hidden><p class="n-help">在线订阅仅在你点击更新时下载。更新和移除来源都不会替换已保存的出网链路。</p><div id="n-groups"></div></div>
+        <div id="n-sources" hidden>
+          <div id="n-migration" hidden>
+            <div><b>预览版节点库</b><p class="n-help">只读取当前账户的预览版节点。先核对差异，再决定是否导入。</p></div>
+            <button id="n-migrate" type="button" class="n-secondary">从预览版导入</button>
+          </div>
+          <p class="n-help">在线订阅仅在你点击更新时下载。更新和移除来源都不会替换已保存的出网链路。</p>
+          <div id="n-groups"></div>
+        </div>
         <div id="n-import" class="n-form" hidden>
           <h3>导入节点</h3>
           <div class="n-switch"><button type="button" id="n-mode-text">粘贴内容</button><button type="button" id="n-mode-file">本地文件</button><button type="button" id="n-mode-url">订阅链接</button></div>
@@ -186,13 +199,14 @@ window.VMGateNodes = (() => {
         </div>
         <div id="n-confirm" class="n-form" hidden></div>
       </div>
-      <div class="n-foot"><div class="n-policy">`+lock+`<span id="n-policy"></span></div>
+      <div class="n-foot"><div class="n-policy">`+lock+`<div><span id="n-policy"></span><span class="n-close-note">关闭节点库不会锁网。</span></div></div>
         <label id="n-via-box">订阅与解析入口<select id="n-via" aria-label="订阅与解析入口" aria-describedby="n-policy"></select></label></div>`;
     document.body.append(dialog);
     const el = id => dialog.querySelector('#n-'+id);
     const auth = () => opts.auth();
     const native = Boolean(opts.native);
     const ready = () => state && !state.online;
+    const canMigrate = () => state?.migrateAvailable===true && state.online===false;
     const fixed = () => {
       if (native) return {};
       const hop=opts.fixed();
@@ -201,7 +215,7 @@ window.VMGateNodes = (() => {
     const routeReady = () => state?.fixedReady ?? (native ? opts.fixedReady : Boolean(fixed().fixed));
     const fixedAdvice = () => state?.fixedReason || '请先' + (native?'返回免 Guest 窗口':'返回链路设置') + '填写固定第二跳。';
     function routeAdvice() {
-      if(state.online) return '网关使用中。请先锁定网关，再联网、测速或选用节点。';
+      if(state.online) return '请先锁定网关，再联网、测速或选用节点。';
       if(via==='saved' && state.saved) return '';
       if(!routeReady()) return fixedAdvice();
       if(!via) return state.nodes.some(n=>n.country) ? '请选择一个可信的第一跳作为订阅与解析入口。' :
@@ -394,7 +408,8 @@ window.VMGateNodes = (() => {
       dialog.remove();
       if(native) {
         if(!selected) post('close').catch(()=>{});
-        document.getElementById('n-return').textContent = selected ? '第一跳已选好。请返回免 Guest 窗口确认第二跳并开启网关。' : '节点库已关闭，请返回免 Guest 窗口。';
+        document.getElementById('n-return').textContent = selected ? '第一跳已选好。请返回免 Guest 窗口确认固定第二跳，重新验证并开启。' :
+          '节点库已关闭。关闭网页不会锁网，请返回免 Guest 窗口核对网关状态。';
       }
     }
     function filters(select, values, label) {
@@ -437,7 +452,7 @@ window.VMGateNodes = (() => {
       if(view!=='confirm' && (state.online || (needRoute && reason) || needFixed)) {
         panel.hidden=false;
         const text=tag('div');
-        text.append(tag('b','',state.online?'网关已开启':needRoute && reason?'订阅与域名解析暂不可用':'测速需要固定第二跳'));
+        text.append(tag('b','',state.online?'请先确认锁网':needRoute && reason?'订阅与域名解析暂不可用':'测速需要固定第二跳'));
         text.append(tag('p','n-help',state.online || needRoute && reason ? reason : fixedAdvice()));
         panel.append(text);
         if(!state.online && !routeReady()) {
@@ -462,7 +477,7 @@ window.VMGateNodes = (() => {
       const steps=tag('div','n-steps');
       const routes=routeAdvice();
       const lines=[
-        ['导入第一批节点',routes?'粘贴分享链接或导入本地文件。优先准备可信的境外公网 IPv4 节点。':'粘贴内容、导入文件，或经可用双跳下载 HTTPS 订阅。'],
+        ['导入第一批节点',routes?'只有订阅链接时，请先配置已验证的双跳。也可以从本地导入可信的境外公网 IPv4 节点。':'可通过已保存的双跳下载 HTTPS 订阅，也可以粘贴内容或导入文件。'],
         ['核对入口和地址',routes?'固定第二跳和可信入口就绪后，才能下载订阅或解析域名。':'需要解析域名时，先通过双跳查询，再核对并保存候选地址。'],
         ['测速并选用',native?'核对中继信任，选用后返回免 Guest 窗口验证并开启。':'核对中继信任，测试双跳耗时。选用后回到链路设置保存。']
       ];
@@ -474,8 +489,9 @@ window.VMGateNodes = (() => {
       });
       const actions=tag('div','n-start-actions');
       actions.append(button('粘贴内容',()=>add('text'),'n-primary'),button('导入文件',()=>add('file')));
-      if(!routes) actions.append(button('订阅链接',()=>add('url')));
-      else if(!routeReady() && !state.online && !native) actions.append(button('填写第二跳',configureFixed));
+      actions.append(button('订阅链接',()=>add('url')));
+      if(!routeReady() && !state.online && !native) actions.append(button('填写第二跳',configureFixed));
+      if(canMigrate()) actions.append(button('从预览版导入',previewMigration,'n-secondary'));
       panel.append(steps,actions);
       if(routes && !state.online && state.savedReason) panel.append(tag('p','n-help',state.savedReason));
     }
@@ -530,6 +546,52 @@ window.VMGateNodes = (() => {
       while(state.sources.some(s=>s.name==='线路 '+i)) i++;
       el('name').value='线路 '+i;
       el(initial).focus();
+    }
+    function previewMigration() {
+      if(!canMigrate())return;
+      const back=view;
+      run(async call=>{
+        const {migration:m,proposal}=await call('migrate-preview');
+        const labels={added:'新增节点',duplicates:'已有节点',sources:'新增来源',conflicts:'冲突来源',clearedPins:'需重新解析',skipped:'其他跳过'};
+        if(!m || Object.keys(labels).some(key=>!Number.isSafeInteger(m[key]) || m[key]<0))
+          throw Error('预览数据不完整。请刷新列表后重试。');
+        pending=proposal;
+        const panel=confirmBox('核对预览版节点');
+        const counts=tag('dl','n-meter n-summary');
+        for(const [key,label] of Object.entries(labels)) {
+          const cell=tag('div');
+          cell.append(tag('dt','',label),tag('dd','',String(m[key])));
+          counts.append(cell);
+        }
+        panel.append(counts,tag('p','n-help','保留预览版原库、当前库中的同名和重复条目以及已保存的链路。不会自动选用节点，也不迁移测速成绩。'));
+        if(m.conflicts)panel.append(tag('p','n-warn','同一订阅链接的内容不同，跳过预览版中的冲突来源。请保留当前来源，按需手动更新。'));
+        if(m.clearedPins)panel.append(tag('p','n-help','域名地址需重新解析。请核对候选地址和地区后，重新进行双跳测速。'));
+        if((!m.added && !m.sources) || !proposal){
+          panel.append(tag('p','n-help',!m.added && !m.sources?'当前没有可新增的条目。节点库未改变。':'本次预览无法提交。请刷新列表后重试。'));
+          focusAfter=button('返回',()=>{show(back);el('tab-'+back).focus();});
+          panel.append(focusAfter);
+          return;
+        }
+        finishBox(panel,'确认导入',async finish=>{
+          try {
+            const next=await finish('confirm',{proposal:pending});
+            pending=null;
+            apply(next);
+            resetFilters();
+            show('nodes');
+            report('已从预览版导入 '+m.added+' 个新节点、'+m.sources+' 个来源。请重新核对地址、测速并选用。原链路未改变。');
+            focusAfter=el('tab-nodes');
+          } catch(error) {
+            // A lost response must never lead to a second write with the old proposal.
+            show(back);
+            focusAfter=el('refresh');
+            throw error;
+          }
+        },back);
+        // Start at the diff, especially when the confirmation is below the fold.
+        focusAfter=panel.querySelector('h3');
+        focusAfter.tabIndex=-1;
+      },'正在本机核对预览版节点库…');
     }
     function prepare(source,route) {
       const remote = Boolean(source) || mode==='url';
@@ -725,8 +787,8 @@ window.VMGateNodes = (() => {
       const addresses=new Set(rows.map(n=>n.address).filter(Boolean));
       for(const n of rows) {
         if(n.last.ok) continue;
-        const {failedStage,failureCode,certificateIssue}=diagnosticData(n);
-        const kind=[failedStage,failureCode,certificateIssue].join('/');
+        const {failedStage,failureCode,certificateIssue,entrySignal}=diagnosticData(n);
+        const kind=[failedStage,failureCode,certificateIssue,entrySignal].join('/');
         if(!failures.has(kind)) failures.set(kind,[]);
         failures.get(kind).push(n);
       }
@@ -773,6 +835,10 @@ window.VMGateNodes = (() => {
       const transport=known(transports,last.transport)?transports[last.transport]:'未识别';
       const route=known(routeHints,last.routeHint)?routeHints[last.routeHint]:routeHints.unknown;
       summary.append(tag('p','n-help','第一跳传输 '+transport+' · 宿主选路 '+route+(last.exit?' · 出口 '+region(last.exit):'')));
+      if(known(entrySignals,last.entrySignal)){
+        const timing=last.timingsMs?.entryTcp;
+        summary.append(tag('p','n-help','入口观测 · '+entrySignals[last.entrySignal]+(milliseconds(timing)?' · TCP '+timing+' ms':'')));
+      }
       panel.append(summary);
       if(!last.ok) panel.append(tag('p','n-warn',repair(last)));
       const actions=tag('div','n-end n-remedies');
@@ -792,7 +858,7 @@ window.VMGateNodes = (() => {
       }
       actions.append(retry);
       panel.append(actions);
-      if(['tunnel','virtual'].includes(last.routeHint)) panel.append(tag('p','n-warn','系统选路经过'+route+'，可能受宿主 TUN 影响。请核对该入口的宿主路由。'));
+      if(['tunnel','virtual'].includes(last.routeHint)) panel.append(tag('p','n-warn','系统选路经过'+route+'，可能受宿主 TUN 影响。仅凭选路无法判断原因，请核对该入口的宿主路由。'));
       const unknown=[];
       function meter(labels) {
         const table=tag('dl','n-meter');
@@ -809,6 +875,7 @@ window.VMGateNodes = (() => {
       panel.append(meter({...stages,total:'核验总耗时'}));
       const details=tag('details','n-measurements');
       details.append(tag('summary','','中继与内核明细'),meter(relayStages));
+      if(known(entrySignals,last.entrySignal))details.append(tag('p','','仅记录本次测速进程的入口事件。TCP 已连接并不代表证书核验通过，也不能据此判断中继是否故障。'));
       if(unknown.length) details.append(tag('p','','耗时未知 · '+unknown.join('、')));
       details.append(tag('p','','本机内核接入表示本地 CONNECT。出站就绪可能包含到中继的建链，不能据此拆分远端 TCP、QUIC 或 TLS 耗时。'));
       panel.append(details,tag('p','n-help','阶段可能重叠，不能相加。仅导出协议、选路类别、时间、阶段耗时与结果码。'));
@@ -832,6 +899,7 @@ window.VMGateNodes = (() => {
       return group;
     }
     function drawSources() {
+      el('migration').hidden=!canMigrate();
       const groups=el('groups');
       groups.replaceChildren();
       if(!state.sources.length) groups.append(empty('还没有来源','可从本地文件或文本添加，有可信双跳后也可下载 HTTPS 订阅。','添加来源',()=>add()));
@@ -1011,6 +1079,7 @@ window.VMGateNodes = (() => {
     el('close').onclick=()=>close();
     el('lock').onclick=()=>{close();opts.lock?.();};
     el('refresh').onclick=refresh;
+    el('migrate').onclick=previewMigration;
     el('add').onclick=()=>add();
     el('via').onchange=()=>{via=el('via').value;report();draw();};
     for(const name of ['nodes','sources']) el('tab-'+name).onclick=()=>show(name);
