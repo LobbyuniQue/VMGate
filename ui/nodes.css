@@ -1,3 +1,30 @@
+/* Loaded locally by all consoles, including the stand-alone node picker. */
+:root {
+  --vm-font: "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;
+  --vm-ink: #142744;
+  --vm-text: #314664;
+  --vm-muted: #556985;
+  --vm-page: #f5f7fb;
+  --vm-line: #dce3ed;
+  --vm-border: #bfccdc;
+  --vm-blue: #2058d8;
+  --vm-deep: #1644ae;
+  --vm-tint: #edf3ff;
+  --vm-focus: #3669ef;
+  --vm-red: #b52d3a;
+  --vm-red-bg: #fff1f2;
+  --vm-warn: #8b4b0b;
+  --vm-warn-bg: #fff6e5;
+  --vm-radius: 14px;
+  --vm-control: 8px;
+  --vm-shadow: 0 2px 5px #19346006;
+}
+.vm-mark {width:36px;height:36px;border-radius:10px;display:inline-flex;flex:none;position:relative;
+  background:var(--vm-blue);overflow:hidden;vertical-align:middle}
+.vm-mark i {width:4px;position:absolute;height:16px;top:10px;background:white;transform:skew(-20deg);border-radius:1px}
+.vm-mark i:first-child {left:9px;height:10px;transform:skew(20deg)}
+.vm-mark i:nth-child(2) {left:16px}
+.vm-mark i:last-child {left:23px;height:10px}
 /* The same picker is embedded in G6, G7 and the agentless control window. */
 .n-entry {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0}
 .n-entry[hidden], .n-panel [hidden]{display:none!important}
