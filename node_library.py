@@ -1,5 +1,6 @@
 """Private per-user library, shared by the standard RC consoles. No live route writes."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -43,10 +44,41 @@ def protocol(node):
     return node["type"]
 
 
-def record(item):
+def measurement_scope(data, fixed, *, create=False):
+    """Bind results to the effective relay, including retained credentials.
+
+    Both the random key and the opaque tag stay in the encrypted library. A
+    pre-RC4 measurement has no tag and is never eligible for ranking.
+    """
+    if not fixed:
+        return None
+    if create and "measurementKey" not in data:
+        data["measurementKey"] = secrets.token_hex(32)
+    if "measurementKey" not in data:
+        return None
+    values = [fixed.get(k, "") for k in ("scheme", "host", "port", "username", "password")]
+    return hashlib.blake2s(json.dumps(values).encode(), key=bytes.fromhex(data["measurementKey"]),
+                           digest_size=16).hexdigest()
+
+
+def remember(item, result, scope):
+    if not scope:
+        raise ValueError("缺少测速链路。")
+    if item.get("measurementScope") != scope:
+        item.pop("lastSuccess", None)
+    item.update(last=result, measurementScope=scope)
+    if result["ok"]:
+        item["lastSuccess"] = result["at"]
+
+
+def record(item, scope=None):
+    current = bool(scope and item.get("measurementScope") == scope)
     return {"id": item["id"], "name": item.get("alias") or item["name"], "type": protocol(item["node"]),
             "country": item["country"], "address": item.get("pin") or (item["node"]["server"] if item["country"] else ""),
-            "port": item["node"]["port"], "favorite": item["favorite"], "last": item.get("last"),
+            "port": item["node"]["port"], "favorite": item["favorite"],
+            "last": item.get("last") if current else None,
+            "lastSuccess": item.get("lastSuccess") if current else None,
+            "stale": bool(item.get("last") and not current),
             "domain": bool(item.get("pin") or not item["country"])}
 
 
@@ -71,7 +103,7 @@ class Library:
         except (OSError, KeyError, ValueError, TypeError, RecursionError):
             raise subscriptions.PublicError(UNREADABLE) from None
 
-    def save(self, data):
+    def save(self, data, *, before_write=None):
         # CAS under the existing process lock. Never keep the lock over network I/O.
         try:
             with settings.instance_lock(self.path.parent) as acquired:
@@ -82,16 +114,18 @@ class Library:
                 blob = settings.protect(raw).encode("ascii")
                 if not blob or len(blob) > MAX_DISK:
                     raise subscriptions.PublicError("节点库已满，请移除不再使用的来源。")
+                if before_write:
+                    before_write()
                 settings.atomic_write(self.path, blob)
                 data["revision"] = updated["revision"]
         except OSError:
             raise subscriptions.PublicError("无法写入加密节点库。请检查文件权限或稍后重试。") from None
 
     @staticmethod
-    def view(data):
+    def view(data, scope=None):
         sources = [dict(id=sid, name=s["name"], remote=bool(s["url"]), updated=s["updated"],
                         members=s["members"], forceVerify=s.get("forceVerify") is True) for sid, s in data["sources"].items()]
-        return dict(revision=data["revision"], nodes=list(map(record, data["nodes"].values())), sources=sources)
+        return dict(revision=data["revision"], nodes=[record(row, scope) for row in data["nodes"].values()], sources=sources)
 
     @staticmethod
     def find(data, ident, group="nodes"):
@@ -192,7 +226,8 @@ class Library:
         # Never silently substitute a changed address into an already open draft.
         replacement = _id()
         item.update(id=replacement, pin=ip, country=country)
-        item.pop("last", None)
+        for key in ("last", "lastSuccess", "measurementScope"):
+            item.pop(key, None)
         # Preserve the user's page while rotating the identity of this endpoint.
         data["nodes"] = {replacement if key == ident else key: value for key, value in data["nodes"].items()}
         for group in data["sources"].values():

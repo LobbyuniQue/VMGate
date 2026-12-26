@@ -115,6 +115,14 @@ def explain(cause):
             "switch.adapter": "网卡组件已退出或通信中断。请核对虚拟网卡，再重新验证。",
         }.get(cause, "网卡状态无法核实。请检查网卡和地址后重新验证。")
     stage, _, reason = cause.partition(".")
+    if stage in ("firstHop", "secondHop"):
+        hop = "第一跳" if stage == "firstHop" else "第二跳"
+        if reason == "auth":
+            return f"{hop}代理拒绝认证，已锁网。请核对认证方式和凭据。"
+        if reason == "tls":
+            return f"{hop}代理 TLS 握手失败，已锁网。请核对代理和证书。"
+        if reason == "kernel":
+            return core.HeartbeatError.REASONS["kernel"]
     if reason.startswith("heartbeat."):
         detail = core.HeartbeatError.REASONS.get(reason.removeprefix("heartbeat."))
         if detail:

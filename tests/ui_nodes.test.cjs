@@ -77,8 +77,10 @@ const shot = async(p,name)=>{
   if(shots) await p.screenshot({path:path.join(shots,name+'.png')});
 };
 const press=(p,name)=>p.getByRole('button',{name,exact:true}).click();
-async function prepare(p) {
-  await p.click('#n-prepare'); await idle(p);
+async function prepare(p,requiresTrust=false) {
+  await p.click('#n-prepare');
+  if(requiresTrust) await press(p,'信任并继续');
+  await idle(p);
   assert(await p.isVisible('#n-confirm'), await p.innerText('#n-status'));
 }
 async function accept(p) {
@@ -91,7 +93,20 @@ async function noOverflow(p,width,height) {
     all=>all.filter(e=>e.clientWidth && e.scrollWidth>e.clientWidth+1).map(e=>[e.id||e.className,e.clientWidth,e.scrollWidth]));
   assert.deepEqual(bad,[],'Horizontal overflow at '+width+'px '+JSON.stringify(bad));
 }
-test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests and immutable save',opts,async t=>{
+async function checkRelayDraft(p,host) {
+  const original=await p.inputValue(host);
+  await p.fill(host,'');
+  await p.click('#open-library');await idle(p);
+  assert(await p.isDisabled('#n-test'));
+  assert.deepEqual(await p.locator('.n-ms').allInnerTexts(),Array(10).fill('已失效'));
+  await press(p,'填写第二跳');
+  await p.waitForFunction(selector=>document.activeElement===document.querySelector(selector),host);
+  assert.equal(await p.inputValue(host),'');
+  await p.fill(host,original);
+  await p.click('#open-library');await idle(p);
+  assert.match(await p.innerText('#n-rows'),/128 ms/);
+}
+test('RC4 packaged G6/G7 shared node library, protected previews, filters, tests and immutable save',opts,async t=>{
   const {panel,child,read,exited}=await start(t,false);
   const p=await pageFor(t,panel.g6+'#route');
   let stage='opening';
@@ -101,18 +116,21 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     await p.selectOption('#up-source','mihomo');
     await p.click('#open-library'); await idle(p);
     assert.match(await p.innerText('#n-nodes'),/还没有节点/);
-    await shot(p,'RC3-Empty');
+    await shot(p,'RC4-Empty');
     stage='text';
     await p.click('#n-add');
     await p.fill('#n-name','本地示例');
     await p.fill('#n-text',raw);
     await noOverflow(p,390,800);
     await noOverflow(p,1280,890);
-    await shot(p,'RC3-Import');
+    await shot(p,'RC4-Import');
     await prepare(p);
     assert.match(await p.innerText('#n-confirm'),/地区限制 1/);
     assert.match(await p.innerText('#n-confirm'),/重复 1/);
-    await shot(p,'RC3-Confirm');
+    await p.click('#n-confirm summary');
+    assert.match(await p.innerText('#n-confirm details'),/1 条/);
+    assert.doesNotMatch(await p.innerText('#n-confirm details'),/127\.0\.0\.1|PRIVATE_NODE/);
+    await shot(p,'RC4-Confirm');
     await accept(p);
     assert.equal(await p.locator('.n-row').count(),6);
     stage='filter';
@@ -147,7 +165,7 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     await prepare(p);
     assert.match(await p.innerText('#n-confirm'),/公告 1/);
     assert.match(await p.innerText('#n-confirm'),/1 条已改用强制验签/);
-    await shot(p,'RC3-Verify');await accept(p);
+    await shot(p,'RC4-Verify');await accept(p);
     stage='plain addresses';
     await p.click('#n-add');await p.selectOption('#n-format','socks5');
     assert(!await p.isVisible('#n-verify'));
@@ -157,7 +175,12 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     assert.equal(await p.locator('.n-row').count(),2);
     assert(await p.isVisible('#n-resolve'));
     await noOverflow(p,320,640);await noOverflow(p,1280,890);
-    await p.click('#n-resolve');await idle(p);
+    await p.click('#n-resolve');
+    assert.match(await p.innerText('.n-trust'),/127\.0\.0\.1:12450/);
+    await press(p,'信任并继续');await idle(p);
+    assert.equal(await p.locator('.n-address select').count(),2);
+    await shot(p,'RC4-G6-Addresses');
+    await press(p,'确认地址 2 条');await idle(p);
     assert.match(await p.innerText('#n-status'),/共 2 条/);
     assert.equal(await p.locator('#n-rows .n-item small').allInnerTexts().then(t=>t.join(',')),'9.9.9.9:1080,9.9.9.9:2080');
     assert(!await p.isVisible('#n-resolve'));
@@ -169,25 +192,26 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     await p.click('#n-prepare');await idle(p);
     assert.match(await p.innerText('#n-status'),/HTTPS/);
     await p.fill('#n-url',url);
-    await prepare(p);await accept(p);
+    await prepare(p,true);await accept(p);
     await p.click('#n-tab-sources');
-    await shot(p,'RC3-Sources');
-    await press(p,'更新订阅');await idle(p);
+    await shot(p,'RC4-Sources');
+    await press(p,'更新订阅');await press(p,'信任并继续');await idle(p);
     await press(p,'确认更新');await idle(p);
     await p.selectOption('#n-source','');
     assert.equal(await p.locator('.n-row').count(),10);
     stage='resolve';
-    await press(p,'解析域名');await idle(p);
+    await press(p,'解析域名');await press(p,'信任并继续');await idle(p);
+    await press(p,'确认地址 1 条');await idle(p);
     assert.match(await p.innerText('#n-status'),/核对解析/);
     stage='cancel';
     let attempts=0;
     p.on('request',req=>{
-      if(req.url().endsWith('/api/nodes') && req.postDataJSON()?.op==='test') attempts++;
+      if(req.url().endsWith('/api/nodes') && req.postDataJSON()?.op==='test-batch') attempts++;
     });
     await p.click('#n-test');
     await p.locator('.n-trust[open]').waitFor();
     assert.equal(await p.locator('.n-peers .n-sample').count(),10);
-    await noOverflow(p,320,640);await noOverflow(p,1280,890);await shot(p,'RC3-Trust');
+    await noOverflow(p,320,640);await noOverflow(p,1280,890);await shot(p,'RC4-G6-Trust');
     await p.locator('.n-trust button').first().click();
     assert.equal(attempts,0);
     await p.click('#n-test');
@@ -195,25 +219,45 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     await p.click('#n-cancel');
     await idle(p);
     assert.match(await p.innerText('#n-status'),/已停止/);
+    assert.equal(attempts,1);
+    assert.equal(await p.locator('#n-rows button.n-ms').count(),0);
     assert.equal(await p.locator('.n-row').count(),10);
     stage='test';
-    await p.click('[aria-label="测速 Sydney · 常用"]');await idle(p);
+    await p.click('[aria-label="测速 Sydney · 常用"]');await press(p,'信任并继续');await idle(p);
     assert.match(await p.innerText('#n-status'),/1 \/ 1/);
     assert.match(await p.innerText('#n-rows'),/128 ms/);
-    await p.click('#n-test');await p.locator('#n-dialog[aria-busy="false"]').waitFor({timeout:20000});
+    await p.click('#n-test');await press(p,'信任并继续');
+    await p.locator('#n-dialog[aria-busy="false"]').waitFor({timeout:20000});
     assert.match(await p.innerText('#n-status'),/9 \/ 10/);
-    await p.click('#n-sort');
+    await p.selectOption('#n-sort','ms');
     const results=await p.locator('.n-ms').allInnerTexts();
     assert.match(results.pop(),/DNS 查询失败/);
     const latencies=results.map(text=>parseInt(text,10));
     assert.equal(latencies[0],92);
     assert.equal(latencies[latencies.length-1],167);
     assert.deepEqual(latencies,[...latencies].sort((a,b)=>a-b));
-    await noOverflow(p,1280,890);await shot(p,'RC3-Library');
-    await noOverflow(p,820,720);await noOverflow(p,390,790);await shot(p,'RC3-Mobile');
+    await noOverflow(p,1280,890);await shot(p,'RC4-G6-Library');
+    await noOverflow(p,820,720);await noOverflow(p,390,790);await shot(p,'RC4-Mobile');
     await noOverflow(p,320,640);await noOverflow(p,1280,890);
+    stage='diagnose';
+    await p.locator('.n-ms.n-failed').click();
+    assert.match(await p.innerText('#n-confirm'),/受保护的 DNS/);
+    assert.match(await p.innerText('#n-confirm'),/检查双跳/);
+    await shot(p,'RC4-G6-Diagnostic');
+    await press(p,'返回节点');
+    stage='relay-draft-g6';
+    await p.click('#n-close');
+    await p.fill('#hop-port','1081');
+    await p.click('#open-library');await idle(p);
+    assert(await p.isEnabled('#n-test'));
+    assert.deepEqual(await p.locator('.n-ms').allInnerTexts(),Array(10).fill('已失效'));
+    await shot(p,'RC4-Stale');
+    await p.click('#n-close');
+    await p.fill('#hop-port','1080');
+    await checkRelayDraft(p,'#hop-host');
     stage='select-g6';
     await p.click('[aria-label="选用 Sydney · 常用"]');
+    await press(p,'信任并继续');
     await p.locator('#n-dialog').waitFor({state:'detached'});
     assert.match(await p.innerText('#chosen-node'),/Sydney/);
     await p.click('#save');await p.locator('#confirm-dialog[open]').waitFor();
@@ -223,29 +267,30 @@ test('RC3 packaged G6/G7 shared node library, protected previews, filters, tests
     stage='g7';
     await p.goto(panel.g7);
     await p.click('#hops');await p.selectOption('#first-scheme','mihomo');
-    await p.click('#open-library');await idle(p);
+    await checkRelayDraft(p,'#second-host');
     assert.equal(await p.locator('.n-row').count(),10);
     await p.click('#n-stars');
     await p.click('#n-test');await p.locator('.n-trust[open]').waitFor();
     await press(p,'信任并继续');await idle(p);
     assert.match(await p.innerText('#n-status'),/1 \/ 1/);
-    await shot(p,'RC3-G7-Picker');
+    await shot(p,'RC4-G7-Picker');
     await p.click('[aria-label="选用 Sydney · 常用"]');
+    await press(p,'信任并继续');
     await p.locator('#n-dialog').waitFor({state:'detached'});
-    await shot(p,'RC3-G7-Chosen');
+    await shot(p,'RC4-G7-Chosen');
     await p.click('#saveOnly');
     await p.locator('#proxyPanel').waitFor({state:'hidden'});
     child.stdin.end('verify\n');
     assert.deepEqual(await read(),{verified:true});
     assert.equal((await exited)[0],0);
   } catch(e) {
-    await shot(p,'RC3-Diagnostic');
+    await shot(p,'RC4-Diagnostic');
     console.log('Failed stage',stage,await p.locator('#n-status').allTextContents());
     throw e;
   }
 });
 
-test('RC3 real agentless --pipe picker, private library, narrow API and selection return',opts,async t=>{
+test('RC4 real agentless --pipe picker, private library, narrow API and selection return',opts,async t=>{
   const {panel,read,exited}=await start(t,true);
   assert.equal(panel.phase,'library');
   const p=await pageFor(t,panel.entry);
@@ -254,9 +299,9 @@ test('RC3 real agentless --pipe picker, private library, narrow API and selectio
   await p.click('#n-add');
   await p.fill('#n-text',Buffer.from(raw).toString('base64url'));
   await prepare(p);await accept(p);
-  await p.click('#n-test');await idle(p);
-  assert.match(await p.innerText('#n-status'),/第二跳/);
-  await shot(p,'RC3-Agentless');
+  assert(await p.isDisabled('#n-test'));
+  assert.match(await p.innerText('#n-guide'),/第二跳/);
+  await shot(p,'RC4-Agentless');
   await p.click('[aria-label="选用 Sydney 01"]');
   const selection=await read();
   assert.equal(selection.phase,'selected');
@@ -266,7 +311,7 @@ test('RC3 real agentless --pipe picker, private library, narrow API and selectio
   assert.doesNotMatch(JSON.stringify(selection),/PRIVATE_NODE/);
 });
 
-test('RC3 agentless release the native picker on page close',opts,async t=>{
+test('RC4 agentless release the native picker on page close',opts,async t=>{
   const {panel,read,exited}=await start(t,true,{node:raw.split('\n')[0],
     fixed:{scheme:'socks5',host:'8.8.8.8',port:1080,username:'relay',password:'PRIVATE_RELAY'}});
   const p=await pageFor(t,panel.entry);

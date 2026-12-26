@@ -23,7 +23,7 @@ from diagnostics import Measurements, CHECK_TTL, REGION_HOSTS, evaluate
 from profiles import Profiles
 from claude_rules import (catalog, MAX_CUSTOM_RULES, normalize_custom, normalize_ids,
                           permanent, TEMPORARY_MINUTES)
-from core import ANTHROPIC_INGRESS, Countries, Engine, HeartbeatError
+from core import ANTHROPIC_INGRESS, Countries, Engine, HeartbeatError, PROBE_STAGES, probe_fields
 from deploy import identity, kit, observer
 from deploy.history import DeploymentHistory
 
@@ -33,7 +33,6 @@ CHECK_INTERVAL = 20
 VALID_FOR = 75
 RECEIPT_CLOCK_TOLERANCE = timedelta(minutes=5)
 HEALTH_NAMES = {"host": "宿主隔离", "upstream": "上游出口"}
-PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
 VERSIONED_ACTIONS = {"recheck-data", "removal-kit", "preview", "rule-history", "clear-rule-history", "save", "save-rules", "region", "harden", "undo-host", "start",
                      "identify", "bind", "create-profile", "select-profile", "checkup", "check-kit", "guest-test",
                      "observer-kit", "revoke-observer"}
@@ -45,13 +44,7 @@ def _probe_details(exc):
     timings = getattr(exc, "timings_ms", {})
     if stage not in PROBE_STAGES or not isinstance(timings, dict):
         return {}
-    details = dict(failedStage=stage, timingsMs={
-        key: timings[key] for key in (*PROBE_STAGES, "total")
-        if type(timings.get(key)) is int and timings[key] >= 0
-    })
-    if stage in ("firstHop", "secondHop") and getattr(exc, "failure_code", None) == "auth":
-        details["failureCode"] = "auth"
-    return details
+    return probe_fields(timings, stage, getattr(exc, "failure_code", None))
 
 
 class RevisionConflict(ValueError):
@@ -179,7 +172,7 @@ class Controller:
         # The relay checks the deadline itself, even between expiry worker ticks.
         with self.mutex:
             now = self.clock()
-            return (self.online and (self.kernel is None or self.kernel.alive())
+            return (self.online and (self.kernel.alive() if self.kernel else not mihomo.enabled(self.config))
                     and (self.link_mark is None or now < self.link_until)
                     and (not self.pulse_until or now < self.pulse_until)
                     and (self.vm_sample is None or now < self.vm_until)
@@ -658,13 +651,14 @@ class Controller:
     def state(self):
         with self.mutex:
             eng = self.engine.status()
+            kernel_running = bool(self.kernel and self.kernel.alive())
             online = self._admit() and eng.get("running", False)
             activity = self.engine.rule_activity() if online and hasattr(self.engine, "rule_activity") else None
             expired = [r["domain"] for r in self.config["customRules"]
                        if "expiresAt" in r and r["expiresAt"] <= claude_rules.grant_now()]
             return deepcopy(dict(config=settings.display(self.config), ruleCatalog=catalog(),
                                  kernel=dict(available=mihomo.installed(), version=mihomo.VERSION,
-                                             running=bool(self.kernel and self.kernel.alive())), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
+                                             running=kernel_running), guestBuild=kit.GUEST_BUILD, interfaces=self.interfaces,
                                  ruleActivity=activity, expiredRules=expired, temporaryMinutes=list(TEMPORARY_MINUTES),
                                  ruleSources=dict(domains=self.domain_info, ingressCount=len(ANTHROPIC_INGRESS),
                                                   domainSha256=domain_policy.SHA256, countryCsvSha256=geodb.CSV_SHA),
@@ -856,7 +850,8 @@ class Controller:
             kernel = self.kernel = mihomo.FirstHop()
         try:
             runtime = kernel.start(cfg, Countries(self.db_path),
-                                   lambda: self._link_failed(epoch, "Mihomo 已退出，网关已锁定。"))
+                                   lambda: self._link_failed(epoch, HeartbeatError.REASONS["kernel"],
+                                                             heartbeatFailure="kernel"))
             with self.mutex:
                 if epoch != self.epoch or self.kernel is not kernel or not kernel.alive():
                     raise ValueError("独立内核已停止，保持锁定。")
@@ -925,7 +920,13 @@ class Controller:
             cfg = self._runtime_route(cfg, epoch)
             first = self._sample_link(cfg)
             def on_proxy_loss(stage, reason=None):
-                if reason == "auth":
+                if reason == "kernel":
+                    self._link_failed(epoch, HeartbeatError.REASONS["kernel"], stage, heartbeatFailure="kernel")
+                elif reason == "tls":
+                    hop = "第二跳" if stage == "secondHop" else "第一跳"
+                    self._link_failed(epoch, f"{hop}代理 TLS 握手失败，已锁网。请核对代理和证书。",
+                                      stage, heartbeatFailure="tls")
+                elif reason == "auth":
                     hop = "第二跳" if stage == "secondHop" else "第一跳"
                     self._link_failed(epoch, f"{hop}代理认证未通过，已锁网。请核对凭据。",
                                       stage, heartbeatFailure="auth")
@@ -1150,6 +1151,10 @@ class Controller:
         return f"{self.revision}.{self.epoch}"
 
     def perform(self, action, payload, *, review=None):
+        if action == "nodes" and payload.get("op") == "progress":
+            # A running batch holds the operation lock. Progress has its own
+            # scoped read and must never queue behind the batch or a stop.
+            return self.nodes.progress(payload)
         if action == "nodes" and payload.get("op") == "cancel":
             self.nodes.cancel()
             return {"ok": True}

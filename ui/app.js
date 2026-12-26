@@ -1448,6 +1448,11 @@ $('open-library').onclick = () => {
   const rev = state.revision;
   VMGateNodes.open({auth:() => token, fixed:() => readForm().secondHop,
     lock:() => action('stop'), selected:pickedNode?.id,
+    onConfigureFixed:() => {
+      if (!connected || state.revision !== rev || !usingKernel() || pending) return;
+      showHopFields(true);
+      $('hop-host').focus();
+    },
     choose:item => {
       if (!connected || state.revision !== rev || !usingKernel() || pending) throw Error('出网配置已变化，请重新打开节点库。');
       $('node-input').value = '';

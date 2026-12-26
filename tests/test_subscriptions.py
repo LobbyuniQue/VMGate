@@ -278,14 +278,14 @@ class LibraryTest(unittest.TestCase):
             with self.assertRaises(sub.PublicError):
                 self.op("prepare", name="local", text=doc, forceVerify=value)
         with patch.object(self.service, "_exchange", return_value=doc):
-            check = self.op("prepare", name="remote", url=URL, via="saved", forceVerify=True)
+            check = self.op("prepare", name="remote", url=URL, via="saved", trusted=True, forceVerify=True)
             self.assertEqual(check["preview"]["verifiedOnUse"], 1)
             self.assertEqual(check["preview"]["skipped"], {"insecure": 1, "blocked": 1})
             self.op("confirm", proposal=check["proposal"])
             self.reload()
             group = self.state["sources"][0]
             self.assertTrue(group["forceVerify"])
-            updated = self.op("update", id=group["id"], via="saved")
+            updated = self.op("update", id=group["id"], via="saved", trusted=True)
             self.assertEqual(updated["preview"]["verifiedOnUse"], 1)
             self.op("confirm", proposal=updated["proposal"])
         self.assertEqual(len(self.state["nodes"]), 1)
@@ -369,7 +369,7 @@ class LibraryTest(unittest.TestCase):
 
     def test_subscription_refresh_does_not_implicitly_change_active_snapshot(self):
         with patch.object(self.service, "_exchange", return_value=NODE + "\n" + LINKS["HTTP"]) as fetch:
-            p = self.op("prepare", name="remote", url=URL, via="saved")
+            p = self.op("prepare", name="remote", url=URL, via="saved", trusted=True)
             data = self.op("confirm", proposal=p["proposal"])
             self.assertNotIn("private-url", json.dumps(data))
             self.assertNotIn("private-url", self.library.path.read_text("ascii"))
@@ -380,10 +380,10 @@ class LibraryTest(unittest.TestCase):
             initial = self.library.path.read_bytes()
             fetch.return_value = "not-a-subscription"
             with self.assertRaises(ValueError):
-                self.op("update", id=source, via="saved")
+                self.op("update", id=source, via="saved", trusted=True)
             self.assertEqual(self.library.path.read_bytes(), initial)
             fetch.return_value = LINKS["HTTP"] + "\n" + NODE.replace("sample-secret", "replaced")
-            p = self.op("update", id=source, via="saved")
+            p = self.op("update", id=source, via="saved", trusted=True)
             self.assertEqual((p["preview"]["added"], p["preview"]["removed"]), (1, 1))
             self.assertEqual(self.library.path.read_bytes(), initial)
             self.op("confirm", proposal=p["proposal"])
@@ -397,19 +397,19 @@ class LibraryTest(unittest.TestCase):
     def test_pinned_address_requires_reselection_and_checks_all_names(self):
         staged = self.add()["nodes"][1]
         with patch.object(self.service, "_exchange", return_value="9.9.9.9"):
-            item = self.op("resolve", id=staged["id"], via="saved")["nodes"][-1]
+            item = self.op("resolve", id=staged["id"], via="saved", trusted=True)["nodes"][-1]
         self.assertNotEqual(item["id"], staged["id"])
         pinned = self.library.node(item["id"])
         self.assertEqual(pinned["server"], "9.9.9.9")
         self.assertEqual(pinned["sni"], "gateway.example.org")
         with patch.object(self.service, "_exchange", return_value="192.168.1.2"), self.assertRaises(ValueError):
-            self.op("resolve", id=item["id"], via="saved")
+            self.op("resolve", id=item["id"], via="saved", trusted=True)
         self.assertEqual(pinned, self.library.node(item["id"]))
 
     def test_test_cannot_run_live_or_with_an_invalid_or_missing_second(self):
         data = self.add(text=NODE)
         ident = data["nodes"][0]["id"]
-        test = dict(op="test", token=data["token"], revision=data["revision"], id=ident)
+        test = dict(op="test", token=data["token"], revision=data["revision"], id=ident, trusted=True)
         with patch.object(self.service, "_exchange") as network:
             with self.assertRaisesRegex(ValueError, "先锁定"):
                 self.service.command(test, self.cfg, "a", True)
@@ -437,7 +437,7 @@ class LibraryTest(unittest.TestCase):
 
         def work():
             try:
-                self.op("test", id=row["id"])
+                self.op("test", id=row["id"], trusted=True)
             except Exception as exc:
                 errors.append(exc)
 
@@ -453,7 +453,7 @@ class LibraryTest(unittest.TestCase):
             self.assertEqual(str(errors[0]), node_service.CANCELLED)
             first.return_value.close.assert_called_once()
             with self.assertRaisesRegex(ValueError, "停止"):
-                self.op("test", id=row["id"])
+                self.op("test", id=row["id"], trusted=True)
         self.assertIsNone(self.library.read()["nodes"][row["id"]].get("last"))
 
     def test_failed_core_cleanup_still_releases_the_operation(self):
@@ -462,7 +462,7 @@ class LibraryTest(unittest.TestCase):
             first.return_value.start.side_effect = ValueError("start failed")
             first.return_value.close.side_effect = OSError("synthetic cleanup error")
             with self.assertRaisesRegex(ValueError, "无法处理节点数据"):
-                self.op("test", id=item["id"])
+                self.op("test", id=item["id"], trusted=True)
         self.assertIsNone(self.service._active)
         self.reload()
         self.assertIsNone(self.state["nodes"][0]["last"])
@@ -478,14 +478,14 @@ class LibraryTest(unittest.TestCase):
         with (patch.object(mihomo, "FirstHop") as first, patch.object(core, "_probe", side_effect=probe),
               patch.object(asyncio, "start_server", side_effect=AssertionError)):
             first.return_value.start.return_value = strict()
-            result = self.op("test", id=item["id"])
+            result = self.op("test", id=item["id"], trusted=True)
             self.assertEqual(result["nodes"][0]["last"]["ms"], 124)
             self.assertEqual(first.return_value.start.call_args.args[0]["secondHop"], SECOND)
             self.assertTrue(first.return_value.start.call_args.args[0]["blockRegions"])
         with (patch.object(mihomo, "FirstHop") as first,
               patch.object(core, "_probe", side_effect=core.ProbeError("sample-secret", "secondHop", {}))):
             first.return_value.start.return_value = strict()
-            result = self.op("test", id=item["id"])
+            result = self.op("test", id=item["id"], trusted=True)
             self.assertFalse(result["nodes"][0]["last"]["ok"])
             self.assertNotIn("sample-secret", json.dumps(result))
 

@@ -258,9 +258,14 @@ class Gateway:
         # Never publish an online state with missing per-session counters.
         health = self.engine.dns_health() if state["running"] else {}
         online = bool(health and self.peer_allowed())
+        # stop() can win just after the peer check. Project its reason, lock
+        # and the disappearance of live counters from the same observation.
+        with self.lock:
+            locked, cause, probes = self.stopped.is_set(), self.reason, self.probes
+            online = online and not locked
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
-                    locked=self.stopped.is_set(), cause=self.reason, probes=self.probes,
-                    active=state["active"], country=state["exitCountry"] if online else None,
+                    locked=locked, cause=cause, probes=probes,
+                    active=state["active"] if online else 0, country=state["exitCountry"] if online else None,
                     frames=self.engine.counters(), timings=dict(self.timings, dhcp=state.get("dhcpMs")),
                     dhcpStage=state.get("dhcpStage"),
                     dnsHealth=health if online else {},

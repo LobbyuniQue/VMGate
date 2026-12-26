@@ -1,6 +1,6 @@
 # 独立 Mihomo 第一跳
 
-VMGate v1.5-rc.3 的 Windows x64 完整预览包包含一个独立进程。无需额外安装 FlClash，也不用让宿主系统代理或 TUN 接管来宾。VMGate 不会修改其他代理客户端。宿主已有的路由、TUN 和安全软件仍可能影响节点连接。
+VMGate v1.5-rc.4 的 Windows x64 完整预览包包含一个独立进程。无需额外安装 FlClash，也不用让宿主系统代理或 TUN 接管来宾。VMGate 不会修改其他代理客户端。宿主已有的路由、TUN 和安全软件仍可能影响节点连接。
 
 ## 如何选择
 
@@ -46,6 +46,12 @@ SS、Trojan、VLESS 也接受相同结构的单节点 JSON。SS 使用 cipher �
 5. 免 Guest 只能管控专用交换机，无法阻断来宾另外连接的其他网卡。原有 G6、G7 保护的前提与限制仍适用。
 
 **找不到内核或者校验失败**　重新解压完整 Windows x64 包。不要从其他软件目录复制同名程序。轻量构建和 Linux 包只提供原外部代理运行方式。
+
+## 诊断读数
+
+「本机内核接入」记录回环 CONNECT。内核可能先应答本机，再开始远端建链。「出站就绪」与「握手应答」来自首次隧道的可用事件，只能估计部分区间。内核没有给出明确事件时，对应字段留空。遇到首跳超时且宿主选路显示「隧道」时，先查看现有代理的选路和节点可达性。程序不会擅自绑定物理网卡。
+
+证书名称和协议列表会在导入时校验。可参考内核对应版本的 [Trojan](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/adapter/outbound/trojan.go) 与 [Hysteria2](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/adapter/outbound/hysteria2.go) 实现。更多排查步骤见[节点库诊断](nodes.md#测速失败时)。
 
 ## 本地离线构建
 

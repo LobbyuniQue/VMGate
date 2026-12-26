@@ -8,8 +8,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
 [assembly: System.Reflection.AssemblyTitle("VMGate")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.3")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.3")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.4")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.4")]
 
 class VMGateLauncher {
     static Button Choice(string title, string detail, int top, DialogResult result) {

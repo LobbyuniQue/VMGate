@@ -5,6 +5,7 @@ machine. Both SOCKS authentications and nested TLS run over actual sockets.
 Only the first outbound's transport address is substituted. The test CA lives
 in this process; no key, certificate, or profile enters the operating system.
 """
+import argparse
 import asyncio
 from collections import Counter
 import gzip
@@ -13,25 +14,33 @@ import json
 import os
 from pathlib import Path
 import ssl
+import statistics
 import subprocess
 import tempfile
+import time
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 import core
+from host_version import VERSION
 import mihomo
 from node_service import NodeService, PublicError
 import settings
 
-spec = importlib.util.spec_from_file_location("local_hops", Path(__file__).with_name("smoke_mihomo.py"))
-local_hops = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(local_hops)
+
+def fixture(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+local_hops = fixture("smoke_mihomo")
 
 HOST = "127.0.0.1"
 PROVIDER = "provider.example.org"
 URI = "https://" + PROVIDER + "/offline?key=sample"
 TARGET = "example.com"
-NODES = "socks5://primary:node-only@9.9.9.9:1234#Local"
 SECOND = local_hops.FIXED
 
 
@@ -49,14 +58,25 @@ def contexts(tmp):
     return server, client
 
 
-async def rejected_first_certificate(tmp, tls):
+def expired_context(tmp):
+    """Re-sign the isolated fixture with a fixed validity window, without changing the clock."""
+    key, expired = tmp / "temporary.key", tmp / "expired.crt"
+    subprocess.run([os.environ["VMGATE_OPENSSL"], "x509", "-in", tmp / "temporary.crt", "-signkey", key,
+                    "-not_before", "190101000000Z", "-not_after", "200101000000Z", "-out", expired],
+                   check=True, timeout=12, capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(expired, key)
+    return server
+
+
+async def rejected_first_certificate(tmp, tls, *, issue="authority", sni=PROVIDER):
     """Feed the real kernel a provider's opt-in upgrade. TLS must fail before application data."""
     names, accepted, ports = [], [], []
     tls.set_servername_callback(lambda sslobj, name, ctx: names.append(name))
     async def invalid(reader, writer):
         accepted.append(True)
         writer.close()
-    service = NodeService(tmp / "bad-entry")
+    service = NodeService(tmp / ("bad-entry-" + issue))
     cfg = dict(settings.DEFAULT, secondHop=SECOND)
     state = service.command({"op": "list"}, cfg, "isolated")
     def command(op, **values):
@@ -68,31 +88,36 @@ async def rejected_first_certificate(tmp, tls):
     raw = """proxies:
   - {type: trojan, name: Strict, server: 9.9.9.9, sni: provider.example.org, port: 1443, password: test, skip-cert-verify: true}
 """
-    proposal = command("prepare", text=raw, name="strict", forceVerify=True)
+    proposal = command("prepare", text=raw.replace(PROVIDER, sni), name="strict", forceVerify=True)
     assert proposal["preview"]["verifiedOnUse"] == 1
     command("confirm", proposal=proposal["proposal"])
     async with await asyncio.start_server(invalid, HOST, 0, ssl=tls) as server:
         port = server.sockets[0].getsockname()[1]
         payload = mihomo._payload
         def local(node, *args):
-            assert node["server"] == "9.9.9.9" and node["sni"] == PROVIDER
+            assert node["server"] == "9.9.9.9" and node["sni"] == sni
             assert not node.get("skip-cert-verify")
             ports.append(args[1])
             return payload(dict(node, server=HOST, port=port), *args)
         with patch.object(mihomo, "_payload", local):
-            await asyncio.to_thread(command, "test", id=state["nodes"][0]["id"])
+            await asyncio.to_thread(command, "test", id=state["nodes"][0]["id"], trusted=True)
         last = state["nodes"][0]["last"]
-        assert not last["ok"] and names and set(names) == {PROVIDER} and not accepted, (last, len(names))
+        assert not last["ok"] and names and set(names) == {sni} and not accepted, (last, len(names))
         assert last["reason"] == "入口证书未通过", last
+        assert (last["failedStage"], last["failureCode"], last["certificateIssue"]) == ("firstHop", "certificate", issue)
+        assert sni not in json.dumps(last) and "x509:" not in json.dumps(last)
         assert not any(mihomo._owners(port) for port in ports)
-        print("Real Mihomo rejected untrusted Trojan TLS before application data; SNI intact:",last["reason"])
+        print("Real Mihomo rejected untrusted Trojan TLS before application data; SNI intact:", issue, last["total"])
     tls.set_servername_callback(None)
 
 
-async def main(tmp):
+async def main(tmp, benchmark=None, guest=False):
     assert mihomo.installed()
     server_tls, client_tls = contexts(tmp)
-    await rejected_first_certificate(tmp, server_tls)
+    if not benchmark and not guest:
+        await rejected_first_certificate(tmp, server_tls)
+        await rejected_first_certificate(tmp, server_tls, issue="name", sni="other.example.org")
+        await rejected_first_certificate(tmp, expired_context(tmp), issue="validity")
     events, errors, kernels = Counter(), [], []
     scenario = ""
     paused = asyncio.Event()
@@ -104,11 +129,15 @@ async def main(tmp):
         mode = scenario
         try:
             async with asyncio.timeout(8):
+                if benchmark:
+                    await asyncio.sleep(.050)
                 peer = await local_hops.accept_socks(reader, writer, b"primary", b"node-only")
                 assert peer == local_hops.RELAY
                 events["node"] += 1
                 if mode == "lost-second":
                     return
+                if benchmark:
+                    await asyncio.sleep(.050)
                 address, port = await local_hops.accept_socks(reader, writer, b"relay", b"double-only")
                 assert port == 443 and address in {core.RESOLVER_IP, "8.8.4.4", "9.9.9.9"}
                 events["fixed"] += 1
@@ -125,7 +154,7 @@ async def main(tmp):
                     query = parse_qs(urlsplit(target).query)
                     qtype = 1 if query["type"] == ["A"] else 28
                     qname = query["name"][0]
-                    assert qname in {TARGET, PROVIDER, "edge.example.org", "badcert.example.org"}
+                    assert qname in {TARGET, PROVIDER, "edge.example.org", "badcert.example.org", core.RESOLVER_NAME}
                     ip = "9.9.9.9" if qname != TARGET else "8.8.4.4"
                     question = dict(name=qname, type=qtype)
                     records = [dict(question, data=ip)] if qtype == 1 else []
@@ -146,6 +175,13 @@ async def main(tmp):
                         await release.wait()
                     else:
                         await asyncio.sleep(.020)
+                elif mode == "guest":
+                    assert host == PROVIDER and method == "GET" and address == "9.9.9.9"
+                    events["guest"] += 1
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nOK")
+                    await writer.drain()
+                    await release.wait()
+                    return
                 else:
                     assert host==PROVIDER and address=="9.9.9.9" and method=="GET" and target=="/offline?key=sample"
                     events["provider"] += 1
@@ -164,6 +200,8 @@ async def main(tmp):
                 writer.write(head.encode()+body)
                 await writer.drain()
         except (OSError, asyncio.IncompleteReadError):
+            if mode == "guest" and paused.is_set():
+                return  # The disposable core was interrupted mid-stream.
             if mode not in {"pause", "region", "badcert", "lost-second", "mixed"}:
                 errors.append("unexpected connection failure")
         except Exception as exc:
@@ -184,7 +222,42 @@ async def main(tmp):
             state = result
         return result
 
-    proposal = await action("prepare",name="offline",text=NODES)
+    async def measure(mode):
+        ids = [row["id"] for row in state["nodes"]]
+        assert len(set(ids)) == len(ids) == 6
+        expected = Counter(node=24, fixed=24, target=6, doh=12, exit=6)
+        await action("test", id=ids[0], trusted=True)  # Warm up outside the timings.
+        assert state["nodes"][0]["last"]["ok"]
+        durations = []
+        for sample in range(1, 4):
+            events.clear()
+            kernels.clear()
+            start = time.perf_counter()
+            if mode == "batch":
+                result = await action("test-batch", ids=ids, trusted=True)
+                assert result["progress"]["success"] == 6 and result["progress"]["active"] == []
+            else:
+                for entry in ids:
+                    await action("test", id=entry, trusted=True)
+            elapsed = round((time.perf_counter() - start) * 1000)
+            await asyncio.sleep(.09)  # Let local peer shutdown callbacks finish.
+            assert all(row["last"]["ok"] for row in state["nodes"])
+            assert events == expected and len(kernels) == 6, (events, len(kernels))
+            assert not errors and not opened, (errors, len(opened))
+            assert not any(mihomo._owners(p) for p in set(kernels))
+            durations.append(elapsed)
+            print(json.dumps(dict(version=VERSION, mode=mode, sample=sample, verified=6,
+                                  ms=elapsed, events=events, listenerLeak=False)), flush=True)
+        print(json.dumps(dict(version=VERSION, mode=mode, medianMs=statistics.median(durations))))
+
+    # These IPs are identifiers for the real region policy. The only actual
+    # outbound is the loopback fixture selected below, for every lane.
+    addresses = ("9.9.9.9", "1.1.1.1", "8.8.4.4")
+    entries = [dict(local_hops.UP, server=addresses[i // 2], port=1234 + i)
+               for i in range(6 if benchmark else 1)]
+    rows = "\n".join(f"socks5://{n['username']}:{n['password']}@{n['server']}:{n['port']}#Local{i}"
+                     for i, n in enumerate(entries))
+    proposal = await action("prepare", name="offline", text=rows)
     await action("confirm",proposal=proposal["proposal"])
     ident = state["nodes"][0]["id"]
     async with await asyncio.start_server(emulator,HOST,0) as server:
@@ -193,7 +266,7 @@ async def main(tmp):
         connect = asyncio.open_connection
 
         def local(node, *args):
-            assert node == dict(local_hops.UP, server="9.9.9.9")
+            assert node in entries
             kernels.append(args[1])
             return real(dict(node,server=HOST,port=port), *args)
 
@@ -203,19 +276,44 @@ async def main(tmp):
 
         with (patch.object(mihomo,"_payload",local), patch.object(asyncio,"open_connection",loopback),
               patch.object(ssl,"create_default_context",return_value=client_tls)):
-            await action("test",id=ident)
+            if benchmark:
+                await measure(benchmark)
+                return
+            if guest:
+                pipe = fixture("smoke_agentless_pipe")
+                upstream = dict(scheme="mihomo", node=service.library.node(ident))
+                route = dict(cfg, upstream=upstream)
+                scenario = "region"
+                await pipe.reject(tmp, route)
+                assert events["exit"] == 1 and events["guest"] == events["target"] == 0
+                scenario = "guest"
+                await pipe.run(tmp, route, PROVIDER, paused, release)
+                await asyncio.sleep(.1)
+                assert events["guest"] == 1 and events["exit"] >= 3
+                assert not errors and not opened, (errors, len(opened))
+                assert len(kernels) == 2 and not any(mihomo._owners(port) for port in kernels)
+                return
+            await action("test",id=ident,trusted=True)
             sample = state["nodes"][0]["last"]
             assert sample["ok"] and sample["ms"] >= 15, (sample,errors)
             assert events["node"]==events["fixed"]==4 and events["doh"]==2
+            timings = sample["timingsMs"]
+            for key in ("firstHop", "secondHop", "relayGreeting", "relayAuth", "relayConnect",
+                        "exit", "dns", "targetTls", "total"):
+                assert type(timings[key]) is int and 0 <= timings[key] <= timings["total"]
+            assert sample["transport"] == "tcp"
+            assert ("firstReady" in timings) == ("relayReply" in timings)
+            assert not {"firstTcp", "firstQuic", "firstTls"}.intersection(timings)
+            print("Offline stage intervals, ms", timings)
             print("First real local HTTPS measurement, ms:",sample["ms"],"including checks:",sample["total"])
-            result = await action("prepare",name="remote",url=URI,via=ident)
+            result = await action("prepare",name="remote",url=URI,via=ident,trusted=True)
             assert events["provider"]==1 and result["preview"]["pending"]==1
             await action("confirm",proposal=result["proposal"])
-            await action("resolve",id=state["nodes"][-1]["id"],via=ident)
+            await action("resolve",id=state["nodes"][-1]["id"],via=ident,trusted=True)
             assert state["nodes"][-1]["address"]=="9.9.9.9"
             print("Verified two-hop TLS GET, YAML import, protected DNS pin and source isolation.")
             scenario="gzip-html"
-            update = await action("update",id=state["sources"][-1]["id"],via=ident)
+            update = await action("update",id=state["sources"][-1]["id"],via=ident,trusted=True)
             assert update["preview"]["accepted"] == 1
             await action("confirm",proposal=update["proposal"])
             print("Verified real nested TLS, gzip and text/html with a YAML body.")
@@ -225,9 +323,9 @@ async def main(tmp):
                 attempts = events["node"]
                 try:
                     if scenario=="badcert":
-                        await action("prepare",name="wrong-host",url="https://badcert.example.org/",via=ident)
+                        await action("prepare",name="wrong-host",url="https://badcert.example.org/",via=ident,trusted=True)
                     else:
-                        await action("update",id=state["sources"][-1]["id"],via=ident)
+                        await action("update",id=state["sources"][-1]["id"],via=ident,trusted=True)
                 except PublicError:
                     assert service.library.path.read_bytes()==saved
                     assert events["provider"]-before == int(scenario in ("redirect", "login"))
@@ -237,7 +335,7 @@ async def main(tmp):
                     raise AssertionError("Accepted "+scenario)
                 print("Fail closed without replacing the library:",scenario)
             scenario="pause"
-            request = asyncio.create_task(action("test",id=ident))
+            request = asyncio.create_task(action("test",id=ident,trusted=True))
             await asyncio.wait_for(paused.wait(),6)
             service.cancel()
             try:
@@ -255,5 +353,14 @@ async def main(tmp):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Smoke checks require Python assertions")
+    cli = argparse.ArgumentParser(description=__doc__)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--benchmark", choices=("serial", "batch"),
+                      help="Run only the 6-node loopback benchmark with one warm-up and 3 samples.")
+    mode.add_argument("--guest", action="store_true",
+                      help="Run an in-memory guest against the agentless pipe and interrupt the test core.")
+    options = cli.parse_args()
     with tempfile.TemporaryDirectory(prefix="vmgate-chain-") as folder:
-        asyncio.run(main(Path(folder)))
+        asyncio.run(main(Path(folder), options.benchmark, options.guest))

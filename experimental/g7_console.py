@@ -551,7 +551,7 @@ class G7Controller(Controller):
     def perform(self, action, payload, *, review=None):
         if action not in self.actions:
             raise ValueError("G7 独立档案不支持这项操作。")
-        if action == "stop" or (action == "nodes" and payload.get("op") == "cancel"):
+        if action == "stop" or (action == "nodes" and payload.get("op") in ("cancel", "progress")):
             return super().perform(action, payload)
         # Background verification may overlap a live switch. Manual operations
         # are serialized; emergency stop never waits for either operation lock.
@@ -561,9 +561,21 @@ class G7Controller(Controller):
             self._require_config()
             if review is not None:
                 raise ValueError("G7 不接受经典配置预览。")
-            if action == "nodes" and payload.get("fixed") is not None:
-                relay = _edit_hop(payload["fixed"], self.config["secondHop"], "第二跳")
-                payload = dict(payload, fixed=dict(relay, clearPassword=True))
+            if action == "nodes" and "fixed" in payload:
+                try:
+                    relay = _edit_hop(payload["fixed"], self.config["secondHop"], "第二跳")
+                except ValueError:
+                    # The library is useful even with a half-filled draft.
+                    # Pass an explicitly invalid hop so it can never silently
+                    # inherit saved credentials or reuse that route's scores.
+                    if (payload.get("op") in ("test", "test-batch")
+                            or (payload.get("via") != "saved"
+                                and (payload.get("op") in ("resolve", "resolve-preview", "update")
+                                     or "url" in payload))):
+                        raise
+                    payload = dict(payload, fixed={})
+                else:
+                    payload = dict(payload, fixed=dict(relay, clearPassword=True))
             if action == "save":
                 return self._save_proxy(payload)
             if action == "pause-traffic":

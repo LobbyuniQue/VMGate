@@ -1,5 +1,6 @@
 """Bounded imports. Parse data, never load a third party Mihomo configuration."""
 from collections import Counter
+from copy import deepcopy
 import ipaddress
 import json
 import re
@@ -152,22 +153,8 @@ def _singbox(raw):
 def _normalise_fields(item):
     if not isinstance(item, dict):
         return item
-    node = dict(item)
-    if "server_port" in node:
-        node = _singbox(node)
-    if node.get("type") == "hy2":
-        node["type"] = "hysteria2"
-    if node.get("type") in ("trojan", "hysteria2", "tuic", "vmess", "vless", "http", "socks5"):
-        expected = "servername" if node["type"] in ("vmess", "vless") else "sni"
-        alias = "sni" if expected == "servername" else "servername"
-        if alias in node:
-            if expected in node:
-                raise ValueError
-            node[expected] = node.pop(alias)
-    for key in ("skip-cert-verify", "tls"):
-        if isinstance(node.get(key), str) and node[key].lower() in ("false", "true"):
-            node[key] = node[key].lower() == "true"
-    node["port"] = node_import._number(node.get("port"))
+    # sing-box conversion consumes nested TLS and transport dictionaries.
+    node = _singbox(deepcopy(item)) if "server_port" in item else dict(item)
     if node.get("type") == "vmess":
         if "alterId" not in node and "alter-id" in node:
             node["alterId"] = node.pop("alter-id")
@@ -247,7 +234,7 @@ def _notice(name):
     return isinstance(name, str) and NOTICE.search(name[:256]) is not None
 
 
-def parse(text, countries, *, format="auto", force_verify=False):
+def parse(text, countries, *, format="auto", force_verify=False, invalid_reasons=None):
     if format == "auto":
         items = _items(_content(text))
     else:
@@ -257,6 +244,7 @@ def parse(text, countries, *, format="auto", force_verify=False):
     if len(items) > MAX_ITEMS:
         raise PublicError("每次最多导入 1,000 条节点。请拆分后重试。")
     seen, accepted, skipped = set(), [], Counter()
+    failures = Counter()
     for item in items:
         try:
             if isinstance(item, dict) and _notice(item.get("name", item.get("tag"))):
@@ -267,8 +255,8 @@ def parse(text, countries, *, format="auto", force_verify=False):
             # A source cannot turn this on. The canonical node never contains a
             # skip toggle, and the same strict parser is used at pin/save/start.
             upgraded = (force_verify is True and isinstance(entry, dict)
-                        and entry.get("type") in ("trojan", "hysteria2")
-                        and entry.get("skip-cert-verify") is True)
+                        and entry.get("type") in ("trojan", "hysteria2", "hy2")
+                        and node_import._tls_bool(entry.get("skip-cert-verify")) is True)
             if upgraded:
                 entry["skip-cert-verify"] = False
             node, raw_name = node_import.parse_item(entry, allow_domain=True)
@@ -294,10 +282,17 @@ def parse(text, countries, *, format="auto", force_verify=False):
             skipped["insecure"] += 1
         except core.PolicyDenied:
             skipped["blocked"] += 1
-        except (ValueError, TypeError, AttributeError, KeyError):
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
             skipped["invalid"] += 1
+            failures[exc.category if isinstance(exc, node_import.InvalidNode) else "other"] += 1
+    if invalid_reasons is not None:
+        invalid_reasons.update(failures)
     if not accepted:
         hint = " 可勾选「改用强制验签」重试兼容的 Clash 配置。" if skipped["insecure"] and not force_verify else ""
+        if failures:
+            labels = {"endpoint": "地址或端口", "protocol": "协议", "transport": "传输",
+                      "tls": "证书或 ALPN", "extension": "额外参数", "other": "节点格式或认证"}
+            hint += " 请检查" + labels[failures.most_common(1)[0][0]] + "。"
         raise PublicError(f"没有可导入的节点。地区限制 {skipped['blocked']} 条，跳过证书校验 {skipped['insecure']} 条，"
                           f"公告 {skipped['notice']} 条，格式不支持 {skipped['invalid']} 条。原节点库未变。" + hint)
     return accepted, dict(skipped)

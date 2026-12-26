@@ -24,6 +24,7 @@ import claude_rules
 import domain_policy
 import geodb
 import link_guard
+import mihomo
 import strict_upstream
 from traffic import Traffic, HELLO, elapsed
 
@@ -34,6 +35,12 @@ DNS_IDLE_SECONDS = 10
 DNS_REUSE_TIMEOUT = 1.4
 DNS_PAIR_WAIT = .35
 SETUP_TIMEOUT = 18
+SPEED_FIRST_TUNNEL_TIMEOUT = 8
+PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
+RELAY_TIMINGS = ("relayGreeting", "relayAuth", "relayConnect", "relayTls")
+PROBE_TIMINGS = (*PROBE_STAGES, *RELAY_TIMINGS, "firstReady", "relayReply", "total")
+PROBE_FAILURES = (*mihomo.DIAL_REASONS, *strict_upstream.RelayHandshakeError.MESSAGES,
+                  "auth", "network", "policy", "unverified")
 IDLE_TIMEOUT = 120
 MAX_CLIENTS = 64
 RESOLVER_IP = "1.1.1.1"
@@ -57,6 +64,13 @@ class Denied(ValueError):
 
 class ProxyAuthDenied(Denied):
     pass
+
+
+class KernelLost(Denied):
+    gateway_stage = "firstHop"
+
+    def __init__(self):
+        super().__init__("Mihomo 内核已退出或监听身份已变化，拒绝连接。")
 
 
 class RelayDenied(Denied):
@@ -98,9 +112,64 @@ class ProbeError(Denied):
         self.failure_code = failure_code
 
 
+def probe_fields(timings, stage=None, code=None):
+    """One public allowlist for the control panel and the node library."""
+    out = {}
+    if isinstance(timings, dict):
+        out["timingsMs"] = {k: timings[k] for k in PROBE_TIMINGS
+                            if type(timings.get(k)) is int and 0 <= timings[k] <= 3_600_000}
+    if stage in PROBE_STAGES:
+        out["failedStage"] = stage
+        if code in PROBE_FAILURES and (code != "auth" or stage in ("firstHop", "secondHop")):
+            out["failureCode"] = code
+    return out
+
+
+def probe_diagnostics(session, result=None):
+    """Publish only measured intervals and known codes, never peer or kernel text."""
+    kernel = getattr(getattr(session, "config", None), "local_core", None)
+    transport = getattr(kernel, "transport", None)
+    out = {}
+    if transport in ("tcp", "tcpTls", "quic"):
+        out["transport"] = transport
+    stage = code = None
+    if isinstance(result, dict):
+        raw = result.get("timingsMs")
+    elif isinstance(result, ProbeError):
+        raw = result.timings_ms
+        stage, code = result.failed_stage, result.failure_code
+    else:
+        raw = getattr(session, "cancelled_probe_ms", None)
+    timings = dict(raw) if isinstance(raw, dict) else {}
+    if kernel:
+        capture = getattr(kernel, "first_timings", None)
+        split = capture() if callable(capture) else None
+        if isinstance(split, dict):
+            timings.update({k: split[k] for k in ("firstReady", "relayReply") if k in split})
+        # The local proxy can acknowledge CONNECT before dialing. A genuine
+        # relay reply or explicit auth failure takes precedence over warnings.
+        if (result is None or (stage == "secondHop" and code in ("relayGreeting", "timeout")
+                               and "relayAuth" not in timings and "relayConnect" not in timings)):
+            issue = getattr(kernel, "dial_issue", None)
+            label = issue() if callable(issue) else None
+            observed = next((k for k, v in mihomo.DIAL_REASONS.items() if v == label), None)
+            alive = getattr(kernel, "alive", None)
+            if observed:
+                stage, code = "firstHop", observed
+            elif callable(alive) and alive() is False:
+                stage, code = "firstHop", "kernel"
+    if stage == "firstHop" and code == "certificate":
+        issue = getattr(kernel, "certificate_issue", None)
+        if issue in ("name", "authority", "validity"):
+            out["certificateIssue"] = issue
+    out.update(probe_fields(timings if timings or isinstance(raw, dict) else None, stage, code))
+    return out
+
+
 class HeartbeatError(ProbeError):
     """Only fixed public labels cross from the heartbeat into the control panel."""
     REASONS = {
+        "kernel": "Mihomo 内核已退出或监听身份已变化，已锁网。请重新验证链路。",
         "changed": "出口 IP 或地区与启用时不同，已锁网。请核对代理节点，再测试链路。",
         "timeout": "出口心跳超时，已锁网。请检查代理连通性，再测试链路。",
         "auth": "出口心跳时代理拒绝认证，已锁网。请核对相应代理的凭据。",
@@ -128,15 +197,16 @@ class _ProbeTimings:
         # Count the union of intervals for this stage, not both DNS waits.
         start, count = self.active.get(name, (monotonic_ns(), 0))
         self.active[name] = (start, count + 1)
+        stage = "secondHop" if name in RELAY_TIMINGS else name
         try:
             yield
         except asyncio.CancelledError:
-            self.interrupted = self.interrupted or name
+            self.interrupted = self.interrupted or stage
             raise
         except Exception as exc:
             # A and AAAA can both fail before gather propagates one error.
             # Match its innermost stage without retaining exception payloads.
-            self.failure_stages.setdefault(id(exc), name)
+            self.failure_stages.setdefault(id(exc), stage)
             raise
         finally:
             start, count = self.active[name]
@@ -211,6 +281,8 @@ class Countries:
 
 
 def _public_ip(value, countries):
+    if not isinstance(value, str) or "%" in value:
+        raise PolicyDenied("解析返回了无效 IP")
     try:
         addr = ipaddress.ip_address(value)
     except ValueError:
@@ -221,9 +293,11 @@ def _public_ip(value, countries):
         raise PolicyDenied("内网、保留或转换地址不可达")
     if countries is not None:
         cc = countries.lookup(addr)
-        if cc in BLOCKED_COUNTRIES:
+        if isinstance(cc, str) and cc in BLOCKED_COUNTRIES:
             raise PolicyDenied("目标 IP 属于已封锁地区 " + cc)
-        if cc in UNKNOWN_COUNTRIES:
+        codes = getattr(countries, "country_codes", None)
+        if (not isinstance(cc, str) or cc in UNKNOWN_COUNTRIES or not re.fullmatch("[A-Z]{2}", cc)
+                or isinstance(codes, (set, frozenset)) and cc not in codes):
             raise PolicyDenied("目标 IP 地区未知，拒绝出网")
     return str(addr)
 
@@ -369,6 +443,8 @@ class Session:
         self.pulse_due = None
         self.pulse_hops = None
         self.probe_timings = None
+        self.cancelled_probe_ms = None
+        self.speed_test = False
         self.writers = set()
         self.server = None
         self.closed = False
@@ -445,8 +521,12 @@ async def _upgrade_tls(writer, ip):
 
 def _check_chain(session):
     cfg = session.config
-    if cfg.local_core and (not cfg.regional or not cfg.second or not cfg.local_core.alive()):
+    if cfg.local_core and (not cfg.regional or not cfg.second):
         raise Denied("独立内核或受保护的双跳链路已失效。")
+    if cfg.local_core and not cfg.local_core.alive():
+        if session.link_failure and not session.closed:
+            session.link_failure(session, "firstHop", "kernel")
+        raise KernelLost()
     if cfg.regional and session.countries is None:
         raise Denied("地区数据库尚未就绪，拒绝出网")
     if cfg.second:
@@ -495,12 +575,14 @@ async def _open_chain(session, target, on_greeting=None):
     _check_chain(session)
     cfg = session.config
     second = cfg.second
+    diagnostics = session.probe_timings if cfg.local_core else None
     if session.closed:
         raise Denied("网关已锁定")
     if target is None and (not session.guard_token or not cfg.regional or not second or second.scheme != "socks5"
                            or session.pulse_due is not None or session.probe_timings is not None):
         raise Denied("当前链路不能提前准备代理连接")
     writer = None
+    relay_tls = False
     stage = "firstHop"
     try:
         async with _hop_window(session, stage):
@@ -513,20 +595,29 @@ async def _open_chain(session, target, on_greeting=None):
             # Do not send proxy credentials to a replacement listener between
             # lease checks, including on probes and authenticated warm streams.
             if cfg.local_core and not await asyncio.to_thread(cfg.local_core.owns_port):
-                raise Denied("独立内核监听身份已变化，拒绝连接。")
+                raise KernelLost()
             first_target = (second.address, second.port) if second else target
+            if diagnostics and hasattr(cfg.local_core, "observe_first"):
+                cfg.local_core.observe_first(writer)
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
         if second:
             stage = "secondHop"
             async with _hop_window(session, stage):
                 if second.scheme == "https":
-                    await _upgrade_tls(writer, second.address)
+                    relay_tls = True
+                    with diagnostics.stage("relayTls") if diagnostics else contextlib.nullcontext():
+                        await _upgrade_tls(writer, second.address)
+                    relay_tls = False
                 if second.scheme == "socks5":
                     try:
                         if target is None:
                             await strict_upstream.socks5_authenticate(reader, writer, second.auth)
                             return reader, writer
                         options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
+                        if diagnostics:
+                            options["measure"] = diagnostics.stage
+                            if on_greeting is None:
+                                on_greeting = getattr(cfg.local_core, "relay_greeted", None)
                         if on_greeting is not None:
                             options["on_greeting"] = on_greeting
                         await strict_upstream.socks5_connect(reader, writer, *target, second.auth, **options)
@@ -537,7 +628,8 @@ async def _open_chain(session, target, on_greeting=None):
                     except strict_upstream.FixedRelayError as exc:
                         raise Denied(str(exc)) from None
                 else:
-                    await _connect_request(reader, writer, *target, second.auth, "第二跳")
+                    with diagnostics.stage("relayConnect") if diagnostics else contextlib.nullcontext():
+                        await _connect_request(reader, writer, *target, second.auth, "第二跳")
         return reader, writer
     except BaseException as exc:
         if writer is not None:
@@ -546,9 +638,13 @@ async def _open_chain(session, target, on_greeting=None):
         # to reach the configured peer, fixed relay, or authenticate is terminal.
         if (isinstance(exc, Exception) and not session.closed and session.link_failure and
                 ((stage == "firstHop" and (writer is None or second is not None)) or
-                 isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)) or
+                 relay_tls or isinstance(exc, (ProxyAuthDenied, ssl.SSLCertVerificationError)) or
                  (isinstance(exc, RelayDenied) and exc.code in {"relayGreeting", "relayAuthReply", "relayProtocol"}))):
-            if isinstance(exc, ProxyAuthDenied):
+            if isinstance(exc, KernelLost):
+                session.link_failure(session, stage, "kernel")
+            elif relay_tls or isinstance(exc, ssl.SSLCertVerificationError):
+                session.link_failure(session, stage, "tls")
+            elif isinstance(exc, ProxyAuthDenied):
                 session.link_failure(session, stage, "auth")
             else:
                 session.link_failure(session, stage)
@@ -691,6 +787,54 @@ async def _dns_head(tls, request):
     return await tls.until(b"\r\n\r\n", HEADER_LIMIT)
 
 
+def _dns_fields(pairs):
+    # Duplicate Answer/data keys could otherwise discard a denied address
+    # before the address-family and country checks ever see it.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise Denied("加密 DNS 响应含重复字段")
+    return fields
+
+
+def _dns_addresses(session, host, typ, records):
+    """Validate every address and bind it to the single queried CNAME chain."""
+    if not isinstance(records, list) or len(records) > 128:
+        raise Denied("加密 DNS 记录异常")
+    aliases, owners, addresses = {}, set(), []
+    for record in records:
+        if (not isinstance(record, dict) or type(record.get("type")) is not int
+                or not isinstance(record.get("name"), str) or not isinstance(record.get("data"), str)):
+            raise Denied("加密 DNS 记录异常")
+        owner = _hostname(record["name"], session.config.regional)
+        if record["type"] == 5:
+            target = _hostname(record["data"], session.config.regional)
+            try:
+                ipaddress.ip_address(target)
+            except ValueError:
+                pass
+            else:
+                raise Denied("加密 DNS 别名不能指向 IP 字面量")
+            if aliases.setdefault(owner, target) != target:
+                raise Denied("加密 DNS 别名指向多个目标")
+        elif record["type"] in (1, 28):
+            ip = _public_ip(record["data"], session.countries)
+            if record["type"] != typ or (":" in ip) != (typ == 28):
+                raise Denied("加密 DNS 地址类型错误")
+            owners.add(owner)
+            addresses.append(ip)
+    # Answers can be unordered. Consume each reachable edge exactly once,
+    # rejecting loops, unrelated branches, and data on intermediate aliases.
+    terminal, seen = host, set()
+    while terminal in aliases:
+        if terminal in seen:
+            raise Denied("加密 DNS 别名循环")
+        seen.add(terminal)
+        terminal = aliases[terminal]
+    if len(seen) != len(aliases) or owners - {terminal}:
+        raise Denied("加密 DNS 地址与查询名称不匹配")
+    return addresses
+
+
 async def _dns(session, host, qtype):
     resolver = _public_ip(RESOLVER_IP, session.countries)
     persistent = session.dns_idle is not None
@@ -729,7 +873,8 @@ async def _dns(session, host, qtype):
         status, headers = _parse_headers(head)
         if not re.fullmatch(rb"HTTP/1\.[01] 200(?: .*)?", status):
             raise Denied("加密 DNS 不可用")
-        answer = json.loads(await tls.body(headers, b"application/dns-json", DNS_LIMIT))
+        answer = json.loads(await tls.body(headers, b"application/dns-json", DNS_LIMIT),
+                            object_pairs_hook=_dns_fields)
         if (not isinstance(answer, dict) or type(answer.get("Status")) is not int
                 or answer["Status"] != 0 or answer.get("TC") is not False):
             raise Denied("加密 DNS 未返回完整的成功响应")
@@ -740,22 +885,7 @@ async def _dns(session, host, qtype):
                 or not isinstance(question[0].get("name"), str)
                 or _hostname(question[0].get("name"), session.config.regional) != host):
             raise Denied("加密 DNS 问题与目标不匹配")
-        records = answer.get("Answer", [])
-        if not isinstance(records, list) or len(records) > 128:
-            raise Denied("加密 DNS 记录异常")
-        addresses = []
-        for record in records:
-            if (not isinstance(record, dict) or type(record.get("type")) is not int
-                    or not isinstance(record.get("name"), str) or not isinstance(record.get("data"), str)):
-                raise Denied("加密 DNS 记录异常")
-            _hostname(record["name"], session.config.regional)
-            if record["type"] == 5:
-                _hostname(record["data"], session.config.regional)
-            elif record["type"] in (1, 28):
-                ip = _public_ip(record["data"], session.countries)
-                if record["type"] != typ or (":" in ip) != (typ == 28):
-                    raise Denied("加密 DNS 地址类型错误")
-                addresses.append(ip)
+        addresses = _dns_addresses(session, host, typ, answer.get("Answer", []))
         # Only authenticated, fully framed responses can return to this session.
         # Never cache an answer or downgrade the resolver transport.
         if (persistent and status.startswith(b"HTTP/1.1 ") and
@@ -839,9 +969,9 @@ def _trace_country(body, countries, session=None):
             fields[key] = value.decode("ascii")
     loc = fields.get(b"loc", "")
     if loc in BLOCKED_COUNTRIES:
-        raise Denied("探测到已封锁地区的出口 " + loc)
+        raise PolicyDenied("探测到已封锁地区的出口 " + loc)
     if countries is None or loc not in countries.country_codes or loc in UNKNOWN_COUNTRIES:
-        raise Denied("出口地区无法确认，已阻断")
+        raise PolicyDenied("出口地区无法确认，已阻断")
     address = _public_ip(fields.get(b"ip", ""), countries)
     if session is not None:
         # Only compare within this process. The observed IP never enters the panel or disk.
@@ -860,7 +990,13 @@ async def _exit_response(session, tls):
 
 async def _verify_exit(session, tunnel_ready=None):
     addr = _public_ip(RESOLVER_IP, session.countries)
-    reader, writer = await _tunnel(session, addr, 443)
+    # The cold tunnel of a user-initiated speed test gates both DNS requests.
+    # Bound a silent entry without shortening activation or heartbeat budgets.
+    if tunnel_ready is not None and session.speed_test:
+        async with asyncio.timeout(SPEED_FIRST_TUNNEL_TIMEOUT):
+            reader, writer = await _tunnel(session, addr, 443)
+    else:
+        reader, writer = await _tunnel(session, addr, 443)
     try:
         if tunnel_ready is not None:
             tunnel_ready.set()
@@ -870,6 +1006,8 @@ async def _verify_exit(session, tunnel_ready=None):
 
 
 def _probe_reason(exc):
+    if isinstance(exc, KernelLost):
+        return str(exc)
     if isinstance(exc, RelayDenied):
         return strict_upstream.RelayHandshakeError.MESSAGES[exc.code]
     if not isinstance(exc, Denied):
@@ -910,6 +1048,7 @@ async def _probe(session):
     # A new Session owns each probe. The three operations include their tunnels,
     # so the separate hop totals must not be added to the wall-clock total.
     timer = session.probe_timings = _ProbeTimings()
+    session.cancelled_probe_ms = None
 
     target = "example.com"
 
@@ -946,6 +1085,8 @@ async def _probe(session):
             addr = await lookup()
         with timer.stage("targetTls"):
             status = await _probe_target(session, target, addr)
+        if session.config.local_core:
+            _check_chain(session)
         result = dict(ok=True, target=target, address=addr, status=status, timingsMs=timer.report())
         if exit_country:
             result["exitCountry"] = exit_country
@@ -953,12 +1094,31 @@ async def _probe(session):
 
     try:
         return await asyncio.wait_for(check(), SETUP_TIMEOUT)
+    except asyncio.CancelledError:
+        # Certificate rejection may interrupt a live probe. Keep only public
+        # durations for the owner, never turn user cancellation into a result.
+        session.cancelled_probe_ms = timer.report()
+        raise
     except Exception as exc:
         stage = timer.failure_stages.get(id(exc)) or timer.interrupted or (
             "exit" if session.config.regional else "dns")
-        code = exc.code if isinstance(exc, RelayDenied) else None
-        if isinstance(exc, ProxyAuthDenied):
+        if isinstance(exc, KernelLost):
+            stage, code = "firstHop", "kernel"
+        elif isinstance(exc, TimeoutError):
+            stage = getattr(exc.__cause__, "gateway_stage", stage)
+            code = "timeout"
+        elif isinstance(exc, ProxyAuthDenied):
             code = "auth"
+        elif isinstance(exc, RelayDenied):
+            code = exc.code
+        elif isinstance(exc, ssl.SSLError):
+            code = "tls"
+        elif isinstance(exc, PolicyDenied):
+            code = "policy"
+        elif isinstance(exc, (OSError, EOFError)):
+            code = "network"
+        else:
+            code = "unverified"
         raise ProbeError(_probe_reason(exc), stage, timer.report(), failure_code=code) from None
     finally:
         session.probe_timings = None
@@ -1420,6 +1580,8 @@ class Engine:
                 raise TimeoutError
             if self._session is not live or live.closed:
                 raise Denied("网关会话已结束")
+            if session.config.local_core:
+                _check_chain(session)
             live.pulse_hops = session.pulse_hops
         except Exception as exc:
             if self._session is live:
@@ -1429,7 +1591,8 @@ class Engine:
             if isinstance(exc, HeartbeatError):
                 raise
             stage = getattr(exc, "gateway_stage", getattr(exc.__cause__, "gateway_stage", stage))
-            code = ("timeout" if isinstance(exc, TimeoutError) else
+            code = ("kernel" if isinstance(exc, KernelLost) else
+                    "timeout" if isinstance(exc, TimeoutError) else
                     "auth" if isinstance(exc, ProxyAuthDenied) else
                     "tls" if isinstance(exc, ssl.SSLError) else
                     "network" if isinstance(exc, (OSError, EOFError)) else "unverified")

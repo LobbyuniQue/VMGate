@@ -1,9 +1,12 @@
 """Offline packaging invariants. No Windows Installer calls, writes or elevation."""
 from pathlib import Path
+import posixpath
+import re
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -11,11 +14,33 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "packaging"))
 import installer
 import msi_audit
-from build import G6_FILES, check_release, release_identity, stable_number
+from build import DOCS, G6_FILES, check_release, release_identity, stable_number
 from win_icon import icon
 
 
 class InstallerTest(unittest.TestCase):
+    def test_offline_guide_links_resolve_in_both_packages(self):
+        # The Windows and Linux archives share DOCS. A link that works in the
+        # source tree can still point to a file missing from the offline ZIP.
+        guides = {name: (ROOT / name).read_text("utf-8-sig")
+                  for name in DOCS if name.endswith(".md")}
+        anchors = {
+            name: {re.sub(r"[^\w -]", "", h.strip().lower()).replace(" ", "-")
+                   for h in re.findall(r"^#{1,6} +(.+)$", text, re.MULTILINE)}
+            for name, text in guides.items()
+        }
+        for name, text in guides.items():
+            for href in re.findall(r"\]\(([^)\n]+)\)", text):
+                url = urlsplit(href)
+                if url.scheme or url.netloc:
+                    continue
+                path = (posixpath.normpath(posixpath.join(posixpath.dirname(name), unquote(url.path)))
+                        if url.path else name)
+                with self.subTest(guide=name, link=href):
+                    self.assertIn(path, DOCS)
+                    if url.fragment:
+                        self.assertIn(unquote(url.fragment), anchors.get(path, set()))
+
     def test_current_product_and_downgrade_guard(self):
         self.assertEqual(installer.product("1.3.1"), "{60A2289D-14F1-53B2-96B9-3DEB3CBC838D}")
         self.assertNotEqual(installer.product("1.3.1"), installer.product("1.3.2"))

@@ -434,6 +434,10 @@ function makeHop(second, saved) {
     library.onclick = () => {
       const active = draft;
       VMGateNodes.open({auth:() => token, fixed:() => active.second.read(), selected:picked?.id,
+        onConfigureFixed:() => {
+          if (connected && draft === active && state.revision === active.revision && !pending)
+            el('second-host').focus();
+        },
         lock:() => action('stop'), choose:item => {
           if (!connected || draft!==active || state.revision!==draft.revision || pending || scheme.value!=='mihomo')
             throw Error('代理设置已变化，请重新打开节点库。');

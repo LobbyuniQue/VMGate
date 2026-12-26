@@ -63,7 +63,7 @@ def _payload(node, relay, port, user, password, diagnostics=False):
     match = f"AND,((NETWORK,TCP),(DST-PORT,{relay.port}),(IP-CIDR,{peer}/{peer.max_prefixlen},no-resolve)),VMGATE"
     return json.dumps({
         "port": port, "allow-lan": False, "bind-address": HOST, "mode": "rule",
-        "authentication": [user + ":" + password], "log-level": "warning" if diagnostics else "silent",
+        "authentication": [user + ":" + password], "log-level": "info" if diagnostics else "silent",
         "tun": {"enable": False}, "dns": {"enable": False}, "sniffer": {"enable": False},
         "find-process-mode": "off", "ipv6": peer.version == 6, "geo-auto-update": False,
         "profile": {"store-selected": False, "store-fake-ip": False},
@@ -129,6 +129,25 @@ def validate_candidate(cfg, countries):
 
 
 CERTIFICATE_REJECTED = "入口证书未通过"
+DIAL_REASONS = {
+    "certificate": CERTIFICATE_REJECTED,
+    "timeout": "入口节点超时",
+    "refused": "入口拒绝连接",
+    "unreachable": "入口网络不可达",
+    "tls": "入口 TLS 失败",
+    "quic": "入口 QUIC 失败",
+    "tcp": "入口 TCP 失败",
+    "kernel": "入口内核已停止",
+}
+
+
+def _transport(node):
+    """Configured transport only. A local CONNECT says nothing about remote latency."""
+    if node["type"] in ("tuic", "hysteria2"):
+        return "quic"
+    if node["type"] == "trojan" or node.get("tls"):
+        return "tcpTls"
+    return "tcp"
 
 
 def _dial_issue(line):
@@ -140,13 +159,35 @@ def _dial_issue(line):
     if b"x509:" in detail or b"failed to verify certificate" in detail:
         return CERTIFICATE_REJECTED
     if b"timeout" in detail or b"deadline exceeded" in detail or b"timed out" in detail:
-        return "入口节点超时"
+        return DIAL_REASONS["timeout"]
     if b"connection refused" in detail or b"actively refused" in detail:
-        return "入口拒绝连接"
+        return DIAL_REASONS["refused"]
     if b"no route to host" in detail or b"network is unreachable" in detail:
-        return "入口网络不可达"
+        return DIAL_REASONS["unreachable"]
     if b"tls:" in detail or b"tls handshake" in detail:
-        return "入口 TLS 失败"
+        return DIAL_REASONS["tls"]
+    if b"quic:" in detail or b"quic handshake" in detail:
+        return DIAL_REASONS["quic"]
+    if b"dial tcp " in detail:
+        return DIAL_REASONS["tcp"]
+    return None
+
+
+def _certificate_issue(line):
+    """Only classify an explicit x509 reason. Never retain names or certificate data."""
+    _, marker, reason = line.lower().partition(b"error:")[2].partition(b"x509:")
+    if not marker or b"x509:" in reason:
+        return None
+    reason = reason.lstrip()
+    if reason.startswith(b"certificate signed by unknown authority"):
+        return "authority"
+    if reason.startswith((b"certificate has expired", b"certificate is not yet valid")):
+        return "validity"
+    if ((reason.startswith(b"certificate is valid for ") and b", not " in reason)
+            or reason.startswith(b"certificate is not valid for any names, but wanted to match ")
+            or (reason.startswith(b"cannot validate certificate for ") and
+                b"because it doesn't contain any ip sans" in reason)):
+        return "name"
     return None
 
 
@@ -169,6 +210,9 @@ class FirstHop:
     """One disposable process per activation or offline probe. Never restarted."""
     def __init__(self, *, on_certificate_error=None):
         self._on_certificate_error = on_certificate_error
+        self.transport = None
+        self.certificate_issue = None
+        self._first_peer = self._first_start = self._ready_at = self._reply_at = None
         self._issue = self._reader = None
         self._received = threading.Event()
         self.closed = threading.Event()
@@ -177,21 +221,55 @@ class FirstHop:
 
     def _drain_warnings(self, pipe):
         # For offline checks only. Read bounded chunks continuously to avoid
-        # blocking the child. Keep no output or endpoint strings on the object.
+        # blocking the child. Keep no output or remote endpoint on the object.
         with pipe:
             while True:
                 raw = pipe.readline(4096)
                 if not raw:
                     break
+                peer = self._first_peer
+                if (peer and self._ready_at is None and peer in raw and b" using VMGATE" in raw
+                        and b"level=info" in raw):
+                    # This event is an adapter boundary, NOT a TCP, TLS or QUIC
+                    # handshake timestamp. Never keep the log line or its target.
+                    self._ready_at = time.monotonic_ns()
                 issue = _dial_issue(raw)
+                if issue == CERTIFICATE_REJECTED and self._issue != CERTIFICATE_REJECTED:
+                    self.certificate_issue = _certificate_issue(raw)
                 del raw
                 if issue and self._issue != CERTIFICATE_REJECTED:
                     self._issue = issue
                     self._received.set()
                     # A failed TLS verification cannot be repaired by the
                     # kernel's dial retries. Interrupt only this offline check.
-                    if issue == CERTIFICATE_REJECTED and not self.closed.is_set():
+                    if issue == CERTIFICATE_REJECTED and self._on_certificate_error and not self.closed.is_set():
                         self._on_certificate_error()
+
+    def observe_first(self, writer):
+        # Only the first probe tunnel in this disposable process is eligible.
+        # No pending metrics from a prior port owner or a parallel DNS tunnel.
+        if not self._reader or self._first_start is not None:
+            return
+        local = writer.get_extra_info("sockname")
+        if isinstance(local, tuple) and len(local) == 2 and local[0] == HOST and type(local[1]) is int:
+            self._first_peer = f"[TCP] {HOST}:{local[1]} --> ".encode("ascii")
+            self._first_start = time.monotonic_ns()
+
+    def relay_greeted(self):
+        if self._first_peer is not None:
+            self._reply_at = time.monotonic_ns()
+            self._first_peer = None
+
+    def first_timings(self):
+        # Bound the estimate to the first response. A delayed or missing pipe
+        # event cannot establish either side of the split.
+        start, ready, reply = self._first_start, self._ready_at, self._reply_at
+        if start is None or ready is None or (reply is not None and ready > reply) or ready < start:
+            return {}
+        result = {"firstReady": (ready - start) // 1_000_000}
+        if reply is not None:
+            result["relayReply"] = (reply - ready) // 1_000_000
+        return result
 
     def dial_issue(self):
         if self._reader:
@@ -210,6 +288,7 @@ class FirstHop:
 
     def start(self, cfg, countries, lost=None):
         node, relay = check_route(cfg, countries)
+        self.transport = _transport(node)
         if not installed():
             raise ValueError(MISSING)
         try:
@@ -262,6 +341,7 @@ class FirstHop:
     def close(self):
         self.closed.set()
         with self._lock:
+            self._first_peer = None
             self.config = None
             if self._job_close:
                 self._job_close()

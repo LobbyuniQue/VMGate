@@ -6,6 +6,7 @@ import ctypes as ct
 from functools import lru_cache
 import ipaddress
 from pathlib import Path
+import re
 import socket
 import struct
 import sys
@@ -127,7 +128,8 @@ class _Adapter(ct.Structure):
 
 
 _Adapter._fields_ = [("length", _U32), ("index", _U32), ("next", ct.POINTER(_Adapter)),
-                     ("name", _P), ("unicast", ct.POINTER(_Unicast)), ("unused", _P * 6),
+                     ("name", _P), ("unicast", ct.POINTER(_Unicast)), ("unused", _P * 4),
+                     ("description", ct.c_wchar_p), ("friendly", ct.c_wchar_p),
                      ("mac", _U8 * 8), ("maclen", _U32), ("flags", _U32), ("mtu", _U32),
                      ("type", _U32), ("status", _U32), ("index6", _U32), ("zone", _U32 * 16),
                      ("prefix", _P), ("tx", _U64), ("rx", _U64), ("wins", _P), ("gateway", _P),
@@ -159,6 +161,47 @@ def _buffer(read, initial):
         if result not in (111, 122):  # ERROR_BUFFER_OVERFLOW / INSUFFICIENT_BUFFER
             break
     raise Unavailable("无法读取当前网络状态，请检查网卡和本机代理。")
+
+
+def _route_kind(dev):
+    # The IP Helper type for a virtual driver can be Ethernet. Never return
+    # its description, friendly name, interface index or an address.
+    name = f"{dev.description or ''} {dev.friendly or ''}".casefold()
+    if (dev.type == 131 or (dev.type == 53 and "tun" in name)
+            or re.search(r"wintun|wireguard|openvpn|\b(?:tun|tap|vpn)\b|tun adapter|隧道", name)):
+        return "tunnel"
+    if dev.type == 53 or re.search(r"virtual|vmware|vbox|hyper-v|虚拟", name):
+        return "virtual"
+    return {6: "ethernet", 71: "wifi"}.get(dev.type, "other")
+
+
+def route_hint(address):
+    """Best-interface hint at test start. Never a route instruction or proof of transit."""
+    ip = _ip(address) if isinstance(address, str) else None
+    if (sys.platform != "win32" or not isinstance(ip, ipaddress.IPv4Address)
+            or not ip.is_global or ip.is_reserved or ip.is_multicast):
+        return "unknown"
+    try:
+        lib = _iphlp()
+        target = _Inet.from_buffer_copy(struct.pack("=H2x4s20x", socket.AF_INET, ip.packed))
+        index = _U32()
+        best = lib.GetBestInterfaceEx
+        best.argtypes = [ct.POINTER(_Inet), ct.POINTER(_U32)]
+        if best(ct.byref(target), ct.byref(index)) or not index.value:
+            return "unknown"
+        # No unicast, anycast, multicast or DNS server address lists needed.
+        buf = _buffer(lambda b, n: lib.GetAdaptersAddresses(socket.AF_INET, 15, None, b, n), 32768)
+        adapters = ct.cast(buf, ct.POINTER(_Adapter))
+        while adapters:
+            dev = adapters.contents
+            if dev.length < ct.sizeof(_Adapter):
+                break
+            if dev.index == index.value:
+                return _route_kind(dev) if dev.status == 1 else "unknown"
+            adapters = dev.next
+    except (AttributeError, OSError, ValueError, ct.ArgumentError):
+        pass  # A missing diagnostic never changes admission or the live guard.
+    return "unknown"
 
 
 def _windows_network(address, listen, *, private_switch=False):

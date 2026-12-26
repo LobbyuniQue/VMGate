@@ -12,6 +12,13 @@
 !/docs/
 /docs/*
 !/docs/gateway-design.md
+!/docs/build.md
+!/docs/operations.md
+!/.github/
+/.github/*
+!/.github/ISSUE_TEMPLATE/
+/.github/ISSUE_TEMPLATE/*
+!/.github/ISSUE_TEMPLATE/connection.md
 !/core.py
 !/mihomo.py
 !/node_import.py
@@ -71,6 +78,8 @@
 **/*.key
 **/*.pfx
 **/*.png
+# Deliberate documentation fixture rendered from synthetic data only.
+!/docs/node-library.png
 **/.env*
 /release/
 

@@ -25,6 +25,29 @@ class InsecureTLS(ValueError):
     """The source explicitly requested that the client skip authentication."""
 
 
+class InvalidNode(ValueError):
+    """Stable import category, never the supplied key, value or endpoint."""
+    def __init__(self, category):
+        super().__init__(INVALID)
+        self.category = category
+
+
+def _tls_bool(value):
+    if isinstance(value, str) and value.lower() in ("false", "true"):
+        return value.lower() == "true"
+    return value
+
+
+def _alpn(value):
+    if isinstance(value, str) and value.isprintable():
+        value = [item.strip(" ") for item in value.split(",")]
+    if (not isinstance(value, list) or not 1 <= len(value) <= 4 or
+            any(item not in ("h2", "http/1.1", "h3") for item in value)
+            or len(set(value)) != len(value)):
+        raise InvalidNode("tls")
+    return value.copy()
+
+
 def _unique(pairs):
     obj = {}
     for key, value in pairs:
@@ -81,7 +104,7 @@ def _transport(node, query):
     if "fp" in query:
         node["client-fingerprint"] = query.pop("fp")
     if "alpn" in query:
-        node["alpn"] = query.pop("alpn").split(",")
+        node["alpn"] = _alpn(query.pop("alpn"))
 
 
 def _vmess(encoded):
@@ -180,7 +203,7 @@ def _uri(text):
             _transport(node, query)
         else:
             if "alpn" in query:
-                node["alpn"] = query.pop("alpn").split(",")
+                node["alpn"] = _alpn(query.pop("alpn"))
             if kind == "tuic":
                 node["uuid"], node["password"] = user.split(":", 1)
                 if "congestion_control" in query:
@@ -231,21 +254,26 @@ def _normalise(node, allow_domain):
     if not isinstance(node, dict):
         raise ValueError
     node = dict(node)
-    kind, server = node.pop("type"), node.pop("server")
+    kind, server = node.pop("type", None), node.pop("server", None)
+    if kind == "hy2":
+        kind = "hysteria2"
+    if kind not in ("ss", "trojan", "vless", "vmess", "hysteria2", "tuic", "socks5", "http"):
+        raise InvalidNode("protocol")
+    try:
+        port = _number(node.pop("port", None))
+    except ValueError:
+        raise InvalidNode("endpoint") from None
     try:
         addr = ipaddress.IPv4Address(server)
     except ValueError:
-        if not allow_domain:
-            raise
+        if not allow_domain or not isinstance(server, str) or not DNS_NAME.fullmatch(server):
+            raise InvalidNode("endpoint") from None
         server = _dns(server)
     else:
         if (str(addr) != server or not addr.is_global or addr.is_multicast or addr.is_reserved
                 or server.startswith("192.0.0.")):
-            raise ValueError
-    port = node.pop("port")
-    if type(port) is not int:
-        raise ValueError
-    out = dict(type=kind, server=server, port=_number(port))
+            raise InvalidNode("endpoint")
+    out = dict(type=kind, server=server, port=port)
     node.pop("name", None)
     node.pop("udp", None)
     if kind == "ss":
@@ -257,29 +285,29 @@ def _normalise(node, allow_domain):
         elif cipher not in CIPHERS:
             raise ValueError
         out.update(cipher=cipher, password=password)
-    elif kind in ("trojan", "vless", "vmess", "hysteria2", "tuic", "socks5", "http"):
-        if node.pop("skip-cert-verify", False) is not False:
+    else:
+        if _tls_bool(node.pop("skip-cert-verify", False)) is not False:
             raise InsecureTLS(INVALID)
-        tls = node.pop("tls", kind in ("trojan", "tuic", "hysteria2"))
+        tls = _tls_bool(node.pop("tls", kind in ("trojan", "tuic", "hysteria2")))
         if type(tls) is not bool or (kind in ("trojan", "vless", "tuic", "hysteria2") and not tls):
-            raise ValueError
+            raise InvalidNode("tls")
         if tls:
             if kind in ("vless", "vmess", "http", "socks5"):
                 out["tls"] = True
             sni = "servername" if kind in ("vmess", "vless") else "sni"
-            if kind == "socks5" and "name-cert-verify" in node:
-                if "sni" in node:
-                    raise ValueError
-                node[sni] = node.pop("name-cert-verify")
-            name = node.pop(sni, "") or (server if DNS_NAME.fullmatch(server) else "")
+            aliases = ("sni", "servername") + (("name-cert-verify",) if kind == "socks5" else ())
+            present = [key for key in aliases if key in node]
+            if len(present) > 1:
+                raise InvalidNode("tls")
+            name = node.pop(present[0]) if present else ""
+            if not isinstance(name, str) or (name and not DNS_NAME.fullmatch(name)):
+                raise InvalidNode("tls")
+            # Preserve the authenticated name even after a domain is pinned to an IP.
+            name = name or (server if DNS_NAME.fullmatch(server) else "")
             if name:
-                out[sni] = _dns(name)
+                out[sni] = name.lower()
             if "alpn" in node and kind not in ("http", "socks5"):
-                alpn = node.pop("alpn")
-                if (not isinstance(alpn, list) or not 1 <= len(alpn) <= 4 or
-                        any(v not in ("h2", "http/1.1", "h3") for v in alpn)):
-                    raise ValueError
-                out["alpn"] = alpn
+                out["alpn"] = _alpn(node.pop("alpn"))
             if "client-fingerprint" in node and kind in ("vless", "trojan", "vmess"):
                 fp = node.pop("client-fingerprint")
                 if fp not in FINGERPRINTS:
@@ -290,7 +318,10 @@ def _normalise(node, allow_domain):
         if kind in ("trojan", "tuic", "hysteria2"):
             out["password"] = _secret(node.pop("password"))
         if kind in ("vless", "trojan", "vmess"):
-            _transport_fields(node, out)
+            try:
+                _transport_fields(node, out)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise InvalidNode("transport") from None
         if kind == "vless":
             if node.pop("encryption", "") not in ("", "none"):
                 raise ValueError
@@ -327,10 +358,8 @@ def _normalise(node, allow_domain):
                     if node[key] not in options:
                         raise ValueError
                     out[key] = node.pop(key)
-    else:
-        raise ValueError
     if node:
-        raise ValueError
+        raise InvalidNode("extension")
     return out
 
 
@@ -348,7 +377,7 @@ def parse_item(value, *, allow_domain=False):
         if isinstance(value, dict):
             name = value.get("name", name)
         return _normalise(value, allow_domain), name
-    except InsecureTLS:
+    except (InsecureTLS, InvalidNode):
         raise
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError, RecursionError, binascii.Error):
         raise ValueError(INVALID) from None

@@ -13,6 +13,7 @@ import core
 from experimental.agentless import gateway, ingress, pulse
 from experimental.agentless import __main__ as ui
 from test_strict_core import strict_session, output_stream
+from test_core import fixture
 
 
 def question(host="example.com", qtype=1):
@@ -24,6 +25,7 @@ def question(host="example.com", qtype=1):
 class Resolver(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.s = strict_session()
+        self.answer = None
         self.s.dns_idle = {}
         self.gate = Mock()
         self.gate._session = self.s
@@ -62,11 +64,47 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
             if self.failure:
                 self.failure(tls)
             value = [dict(item, data=self.result)] if item["type"] == 1 else []
+            if self.answer is not None:
+                value = self.answer
             tls.body = AsyncMock(return_value=json.dumps(dict(
                 Status=0, TC=False, Question=[item], Answer=value)).encode())
         tls.request = send
         tls.until = AsyncMock(return_value=b"HTTP/1.1 200 OK\r\n\r\n")
         return tls
+
+    async def test_address_must_belong_to_queried_name_or_terminal_alias(self):
+        host = "example.com"
+        first = dict(name=host, type=5, data="edge.example.org")
+        other = dict(name="other.example.com", type=1, data="8.8.8.8")
+        target = dict(other, name=first["data"])
+        for records in ([other], [first, other], [first, dict(other, name=host)],
+                        [first, dict(first, data=other["name"]), target],
+                        [first, dict(first, name=first["data"], data=host)],
+                        [first, target, dict(first, name=other["name"])],
+                        [dict(first, data="127.0.0.1")]):
+            with self.subTest(records=records):
+                self.answer = records
+                with self.assertRaises(core.Denied):
+                    await core._dns(self.s, host, "A")
+                self.assertFalse(self.s.dns_idle)
+                self.assertFalse(self.s.writers)
+
+    async def test_out_of_order_cname_chain_and_empty_aaaa(self):
+        first = dict(name="EXAMPLE.com.", type=5, data="edge.example.org.")
+        second = dict(name="EDGE.example.org", type=5, data="cdn.example.org")
+        final = dict(name="CDN.example.org.", type=1, data="8.8.8.8")
+        self.answer = [final, second, first, dict(final, data="8.8.4.4"), first]
+        self.assertEqual(await core._dns(self.s, "example.com", "A"), ["8.8.8.8", "8.8.4.4"])
+        self.answer = [second, first]
+        self.assertEqual(await core._dns(self.s, "example.com", "AAAA"), [])
+        self.answer = [dict(first, data="edge.example.hk")]
+        with self.assertRaises(core.PolicyDenied):
+            await core._dns(self.s, "example.com", "AAAA")
+        for ip in ("9.9.9.9", "1.2.3.4", "1.2.3.5", "1.2.3.6"):
+            self.answer = [first, second, final, dict(final, data=ip)]
+            with self.subTest(ip=ip), self.assertRaises(core.PolicyDenied):
+                await core._dns(self.s, "example.com", "A")
+        self.assertFalse(self.s.dns_idle)
 
     async def occupy_pair(self):
         await core._resolve(self.s, "warm.example.com")
@@ -468,10 +506,12 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
 
 class RecoveryStatus(unittest.TestCase):
     def make_gate(self):
-        self.enterContext(patch.object(gateway, "strict_config", return_value={}))
+        from types import SimpleNamespace
+        target = SimpleNamespace(device="vmnet19", number=19, guest="192.168.30.20", service="192.168.30.1")
+        config = dict(fixture(), secondHop=dict(scheme="socks5", host="8.8.4.4", port=1080))
         self.engine = self.enterContext(patch.object(gateway, "SwitchEngine")).return_value
         self.engine.cable_pending = True
-        gate = gateway.Gateway(None, {}, None, "")
+        gate = gateway.Gateway(target, config, None, "")
         gate.active = True
         gate.host_until = gate.vm_until = gate.pulse_until = time.monotonic() + 5
         self.addCleanup(gate.close)

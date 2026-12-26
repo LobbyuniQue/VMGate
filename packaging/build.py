@@ -27,7 +27,8 @@ from host_version import VERSION
 
 INDEX = "data/country.vmg"
 DOCS = ("README.md", "CHANGELOG.md", "THIRD-PARTY.txt", "docs/gateway-design.md", "docs/transparent-lab.md",
-        "docs/agentless.md", "docs/mihomo.md", "docs/nodes.md")
+        "docs/agentless.md", "docs/mihomo.md", "docs/nodes.md", "docs/operations.md",
+        "docs/build.md", "docs/node-library.png")
 RUNTIME_HASH = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 APP_FILES = (
     "node_library.py", "subscriptions.py", "node_service.py", "ui/nodes.js", "ui/nodes.css",
