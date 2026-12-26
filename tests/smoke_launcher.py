@@ -27,10 +27,16 @@ internal static class Probe {
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(panel);
     }
     static void Routes(Agentless view) {
-        view.StartPosition = FormStartPosition.Manual;
-        view.Location = new System.Drawing.Point(-18000, -18000);
-        view.ShowInTaskbar = false;
-        view.Opacity = 0;
+        // Host the probe in a child window so it cannot activate the desktop.
+        using (var host = new Panel {Size=view.Size}) {
+            view.TopLevel = false;
+            view.ShowInTaskbar = false;
+            host.Controls.Add(view);
+            host.CreateControl();
+            CheckRoutes(view);
+        }
+    }
+    static void CheckRoutes(Agentless view) {
         view.Show();
         Application.DoEvents();
         var mode=Field<ComboBox>(view,"mode");

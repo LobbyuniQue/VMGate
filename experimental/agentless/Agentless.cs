@@ -57,178 +57,258 @@ internal sealed class Lifetime : IDisposable {
     }
 }
 
+// Manual sizing keeps runtime-built controls in the same DPI coordinate system.
+// Tests also use smaller work areas without changing Windows display settings.
+internal sealed class DesktopLayout {
+    static readonly bool contrast = SystemInformation.HighContrast;
+    internal static readonly Color Ink = contrast ? SystemColors.WindowText : Color.FromArgb(22,39,67),
+        Muted = contrast ? SystemColors.WindowText : Color.FromArgb(74,93,120),
+        Accent = contrast ? SystemColors.Highlight : Color.FromArgb(26,81,196),
+        Paper = SystemColors.Window,
+        Highlight = contrast ? SystemColors.HighlightText : Color.White,
+        Tint = contrast ? Paper : Color.FromArgb(237,243,255),
+        Line = contrast ? Ink : Color.FromArgb(211,221,236),
+        Danger = contrast ? SystemColors.Highlight : Color.FromArgb(172,44,48),
+        Warning = contrast ? Ink : Color.FromArgb(142,65,10),
+        Alert = contrast ? Paper : Color.FromArgb(255,244,235);
+    internal readonly float Scale;
+    internal readonly Size Area;
+
+    public static DesktopLayout Current() {
+        using(var g=Graphics.FromHwnd(IntPtr.Zero))
+            return new DesktopLayout(g.DpiX/96f, Screen.FromPoint(Cursor.Position).WorkingArea.Size);
+    }
+    internal DesktopLayout(float scale, Size area) { Scale=scale; Area=area; }
+    internal int Px(int units) { return (int)Math.Round(units*Scale); }
+    internal Font Face(int size,bool bold=false) {
+        return new Font("Microsoft YaHei UI",Px(size),bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
+    }
+    internal void Window(Form f,string caption,int width,int height,bool child=false) {
+        f.SuspendLayout();
+        f.AutoScaleMode=AutoScaleMode.None;
+        f.StartPosition=child?FormStartPosition.CenterParent:FormStartPosition.CenterScreen;
+        f.Text=caption;
+        f.Font=Face(15);
+        f.ForeColor=Ink;
+        f.BackColor=Paper;
+        f.FormBorderStyle=child?FormBorderStyle.FixedDialog:FormBorderStyle.FixedSingle;
+        f.MaximizeBox=false;
+        f.MinimizeBox=f.ShowInTaskbar=!child;
+        f.AutoScroll=true;
+        f.ClientSize=new Size(Math.Min(Px(width),Area.Width-Px(32)),Math.Min(Px(height),Area.Height-Px(44)));
+    }
+    internal T Place<T>(Control parent,T item,int x,int y,int width,int height) where T:Control {
+        item.SetBounds(Px(x),Px(y),Px(x+width)-Px(x),Px(y+height)-Px(y));
+        parent.Controls.Add(item);
+        return item;
+    }
+    internal Label Txt(Control parent,string value,int x,int y,int width,int height,int size,Color color,bool bold=false) {
+        return Place(parent,new Label {Text=value, UseMnemonic=false, ForeColor=color, AutoEllipsis=true,
+            TextAlign=ContentAlignment.MiddleLeft, BackColor=Color.Transparent, Font=Face(size,bold)},x,y,width,height);
+    }
+    internal void Brand(Form f,int y) {
+        f.Icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        var logo=Place(f,new Panel {AccessibleName="VMGate"},24,y,32,32);
+        logo.Paint+=delegate(object sender,PaintEventArgs e) {
+            e.Graphics.DrawIcon(f.Icon,logo.ClientRectangle);
+        };
+        Txt(f,"VMGate",66,y-2,100,36,21,DesktopLayout.Ink,true);
+    }
+    internal Button Btn(Control parent,string label,int x,int y,int width,int height,Action run) {
+        var b=new Button { Text=label, BackColor=Paper, ForeColor=Accent, Cursor=Cursors.Hand,
+            FlatStyle=FlatStyle.Flat, UseVisualStyleBackColor=false, UseMnemonic=false };
+        b.FlatAppearance.BorderColor=Line;
+        b.FlatAppearance.MouseOverBackColor=Tint;
+        b.Click+=delegate {run();};
+        return Place(parent,b,x,y,width,height);
+    }
+    internal static void Emphasis(Button b,Color color) {
+        b.FlatAppearance.BorderSize=0;
+        b.FlatAppearance.MouseOverBackColor=ControlPaint.Dark(color,.12F);
+        b.FlatAppearance.MouseDownBackColor=ControlPaint.Dark(color,.25F);
+        b.BackColor=color;
+        b.ForeColor=Highlight;
+    }
+    internal TextBox Readout(Control parent,TextBox box,string name,int x,int y,int width) {
+        box.AccessibleName=name;
+        box.ReadOnly=true;
+        box.BackColor=Paper;
+        box.ForeColor=Ink;
+        box.BorderStyle=BorderStyle.FixedSingle;
+        box.ShortcutsEnabled=true;
+        box.GotFocus+=delegate {box.SelectAll();};
+        return Place(parent,box,x,y,width,30);
+    }
+}
+
 public sealed partial class Agentless : Form {
     static readonly string Version = "v" + Application.ProductVersion;
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
-    static readonly Color Ink = Color.FromArgb(28,48,47), Green = Color.FromArgb(9,123,101),
-        Muted = Color.FromArgb(78,103,99), Dark = Color.FromArgb(20,54,49),
-        Mint = Color.FromArgb(155,236,205), Tint = Color.FromArgb(229,244,238),
-        Danger = Color.FromArgb(177,54,42);
-    readonly TextBox vmx = new TextBox(), profile = new TextBox(), port = new TextBox();
-    readonly ComboBox network = new ComboBox(), mode = new ComboBox();
-    readonly CheckBox autoConnect = new CheckBox { Text="验证后自动接线", Checked=true,
+    readonly DesktopLayout ui;
+    readonly TextBox vmx=new TextBox(), profile=new TextBox(), port=new TextBox {MaxLength=5};
+    readonly ComboBox network=new ComboBox(), mode=new ComboBox();
+    readonly CheckBox autoConnect=new CheckBox { Text="验证后自动接线", Checked=true,
         AccessibleName="验证后自动接线", AccessibleDescription="仅操作本机自动部署的网卡。已连接时会先断开再连接。取消勾选可手动接线。"};
-    readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 16384 };
-    readonly string root = AppDomain.CurrentDomain.BaseDirectory;
-    readonly float scale;
-    readonly Panel sheet = new Panel();
-    Panel vmBox, linkBox;
-    Button pickProfile, configure, inspect, start, deploy, restore, library;
+    readonly JavaScriptSerializer json=new JavaScriptSerializer {MaxJsonLength=16384};
+    readonly string root=AppDomain.CurrentDomain.BaseDirectory;
+    readonly Panel sheet=new Panel {AutoScroll=true};
+    readonly Panel advanced=new Panel {Visible=false,BackColor=DesktopLayout.Tint};
+    readonly Panel status=new Panel();
+    readonly TextBox details=new TextBox {AccessibleName="网关状态与下一步", ReadOnly=true, Multiline=true,
+        BorderStyle=BorderStyle.None, WordWrap=true};
+    readonly TextBox node=new TextBox {AccessibleName="单节点链接或 JSON", UseSystemPasswordChar=true, MaxLength=4096};
+    Button pickMachine, pickProfile, configure, inspect, start, deploy, restore, library, options, fix;
     string selectedNode, selectedName;
     bool browsingNodes;
-    Label manualHint, cableHint;
+    Label manualHint, cableHint, headline, metrics, note, mark;
     object fixedHop;
-    readonly TextBox node = new TextBox { AccessibleName="单节点链接或 JSON", UseSystemPasswordChar=true, MaxLength=4096 };
-    Label headline, details, metrics, note;
     Lifetime lifetime;
-    Process worker;
+    Process worker, stopping;
+    readonly System.Windows.Forms.Timer statusTimer=new System.Windows.Forms.Timer {Interval=250};
+    long lastReport;
     bool checking, editing;
-    string phase = "idle";
+    string phase="idle";
 
-    int Px(int units) { return (int)Math.Round(units * scale); }
-    T Place<T>(Control parent, T item, int x, int y, int width, int height) where T: Control {
-        item.SetBounds(Px(x), Px(y), Px(width), Px(height));
-        parent.Controls.Add(item);
-        return item;
-    }
-    Label Txt(Control parent, string value, int x, int y, int width, int height,
-              int size, Color color, bool bold = false) {
-        var label = new Label {Text=value, UseMnemonic=false, ForeColor=color, AutoEllipsis=true,
-            TextAlign=ContentAlignment.MiddleLeft, BackColor=Color.Transparent,
-            Font=new Font(Font.FontFamily, Px(size), bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel)};
-        return Place(parent, label, x, y, width, height);
-    }
-    Button Btn(Control parent, string label, int x, int y, int w, int h, Action run) {
-        var b = new Button { Text=label, BackColor=Tint, ForeColor=Green, Cursor=Cursors.Hand,
-                             FlatStyle=FlatStyle.Flat, UseVisualStyleBackColor=false };
-        b.FlatAppearance.BorderSize = 0;
-        b.Click += delegate {run();};
-        return Place(parent, b, x, y, w, h);
-    }
-    void FileRow(Control box, TextBox input, string hint, int x, int y, int w) {
-        input.ReadOnly = true;
-        input.BackColor = Color.White;
-        input.ForeColor = Muted;
-        input.Text = input==vmx ? "选择虚拟机的 .vmx 文件" : "选择已保存的 config.json";
-        input.AccessibleName = hint;
-        input.BorderStyle = BorderStyle.FixedSingle;
-        Place(box, input,x,y,w,30);
-    }
     public Agentless() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                                          "VMGate-Preview","choices.dat")) {}
-    internal Agentless(string recentFile) {
-        choicesPath = recentFile;
-        using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
-        Text = "VMGate   ·   免 Guest   " + Version;
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Font = new Font("Microsoft YaHei UI", Px(15), FontStyle.Regular, GraphicsUnit.Pixel);
-        ForeColor = Ink;
-        BackColor = Color.FromArgb(244,247,246);
-        AutoScaleMode = AutoScaleMode.None;
-        AutoScroll = true;
-        StartPosition = FormStartPosition.CenterScreen;
-        Size area = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
-        int viewHeight = Math.Min(Px(622),area.Height - Px(72));
-        ClientSize = new Size(Math.Min(Px(732)+(viewHeight<Px(622)?SystemInformation.VerticalScrollBarWidth:0),
-                                      area.Width - Px(28)),viewHeight);
-        MinimumSize = new Size(Math.Min(Width,Px(600)),Math.Min(Height,Px(400)));
-        MaximizeBox = false;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        Place(this,sheet,0,0,732,622);
-        var title = Place(sheet, new Panel {BackColor=Dark}, 0,0,732,99);
-        Txt(title,"VMGate",26,12,126,37,26,Color.White,true);
-        Txt(title,Version + "   /   免 Guest",153,17,300,30,14,Mint);
-        Txt(title,"仅转发网页。关闭窗口即断开，其他网卡不受保护。",27,53,555,29,16,Color.White);
-        recent=Btn(title,"常用配置",588,50,116,34,ShowChoices);
-        recent.BackColor=Color.FromArgb(39,81,72);
-        recent.ForeColor=Color.White;
-        var badge=Txt(title,"地区封锁  ·  断线保护",480,18,224,28,14,Mint,true);
-        badge.TextAlign = ContentAlignment.MiddleRight;
-        vmBox = Place(sheet, new Panel {BackColor=Color.White},20,115,692,137);
-        Txt(vmBox,"1   部署虚拟机网卡",18,11,326,32,18,Ink,true);
-        restore=Btn(vmBox,"恢复网卡",442,10,104,34,delegate {EditNetwork(true);});
-        deploy=Btn(vmBox,"自动部署",555,10,117,34,delegate {EditNetwork(false);});
-        deploy.BackColor=Green;
-        deploy.ForeColor=Color.White;
-        Txt(vmBox,"首次部署前请关机并退出 VMware。已部署过可直接选文件，保持网卡断开并启动来宾。",18,46,666,25,14,Muted);
-        FileRow(vmBox,vmx,"虚拟机配置文件",18,88,360);
-        Btn(vmBox,"选择 .vmx",388,82,108,37,delegate {Browse(true);});
-        Txt(vmBox,"网络",504,84,48,30,14,Muted);
-        network.AccessibleName = "部署优先选择或手动核对的独立 VMnet";
-        network.DropDownStyle = ComboBoxStyle.DropDownList;
-        network.Items.Add("自动");
-        for(int i=3;i<=19;i++) if(i!=8) network.Items.Add("VMnet"+i);
-        network.SelectedIndex = 0;
-        Place(vmBox,network,555,87,117,30);
-        linkBox = Place(sheet,new Panel {BackColor=Color.White},20,264,692,129);
-        Txt(linkBox,"2   设置出网链路",18,10,480,32,18,Ink,true);
+    internal Agentless(string recentFile) : this(recentFile, DesktopLayout.Current()) {}
+    internal Agentless(string recentFile, DesktopLayout layout) {
+        ui=layout;
+        choicesPath=recentFile;
+        bool compact=ui.Area.Height<ui.Px(608);
+        int header=compact?56:72, footer=compact?110:124;
+        int step=compact?78:96, routes=compact?96:116, tools=compact?66:78;
+        int content=step+routes+tools, width=824;
+        int height=Math.Min(header+content+footer,(int)(ui.Area.Height/ui.Scale)-44);
+        ui.Window(this,"VMGate  ·  免 Guest  "+Version,width,height);
+        ui.Brand(this,(header-32)/2);
+        ui.Txt(this,"免 Guest",166,0,104,header,17,DesktopLayout.Ink,true);
+        ui.Txt(this,"仅转发网页，其他网卡不受保护。关闭主窗口即断开。",272,0,402,header,14,DesktopLayout.Muted);
+        recent=ui.Btn(this,"常用配置",688,(header-36)/2,112,36,ShowChoices);
+        ui.Place(this,new Panel {BackColor=DesktopLayout.Line},0,header-1,width,1);
+        ui.Place(this,sheet,0,header,width,height-header-footer);
+        // Keep status, the next action and the emergency lock outside scrolling content.
+        ui.Place(this,status,0,height-footer,width,footer);
+        ui.Place(status,new Panel {BackColor=DesktopLayout.Line},0,0,width,1);
+
+        var guest=ui.Place(sheet,new Panel(),24,0,776,step);
+        int titleY=compact?2:8;
+        ui.Txt(guest,"1   部署专网",0,titleY,136,32,18,DesktopLayout.Ink,true);
+        ui.Txt(guest,"首次部署前请关机并退出 VMware。已部署的来宾请保持网卡断开再启动。",142,titleY,634,32,14,DesktopLayout.Muted);
+        int row=compact?34:46;
+        ui.Readout(guest,vmx,"虚拟机配置文件的完整路径",0,row+4,524);
+        vmx.Text="选择虚拟机的 .vmx 文件";
+        pickMachine=ui.Btn(guest,"选择 .vmx",536,row,112,36,delegate {Browse(true);});
+        deploy=ui.Btn(guest,"自动部署",660,row,116,36,delegate {EditNetwork(false);});
+        ui.Place(guest,new Panel {BackColor=DesktopLayout.Line},0,step-1,776,1);
+
+        var link=ui.Place(sheet,new Panel(),24,step,776,routes);
+        ui.Txt(link,"2   配置链路",0,titleY,136,32,18,DesktopLayout.Ink,true);
+        bool full=VMGateLauncher.HasKernel(root);
+        ui.Txt(link,full?"使用订阅时，选择“独立 Mihomo 双跳”并打开节点库。":
+            "仅支持外部代理。独立 Mihomo 和订阅需要完整的 Windows 版。",142,titleY,634,32,14,DesktopLayout.Muted);
         mode.AccessibleName="代理来源";
         mode.DropDownStyle=ComboBoxStyle.DropDownList;
         mode.Items.AddRange(new object[]{"读取已有档案","本机 + 固定二跳","固定 HTTPS 单跳"});
-        if (File.Exists(Path.Combine(root,"app","components","mihomo.exe"))) mode.Items.Add("独立 Mihomo 双跳");
-        Place(linkBox,mode,18,52,174,31);
-        FileRow(linkBox,profile,"代理档案路径",204,52,355);
-        pickProfile=Btn(linkBox,"选配置",569,46,102,37,delegate {Browse(false);});
-        port.AccessibleName = "127.0.0.1 代理端口";
-        port.MaxLength=5;
-        Place(linkBox,port,204,52,98,30);
-        Place(linkBox,node,204,52,207,30);
-        library=Btn(linkBox,"节点库",421,46,102,37,delegate {
-            if(worker!=null || mode.SelectedIndex!=3) return;
-            checking=browsingNodes=true;
-            RunWorker(new {action="nodes", nodeId=selectedNode, node=node.Text.Trim(), @fixed=fixedHop});
-        });
-        node.TextChanged += delegate {
+        if(full) mode.Items.Add("独立 Mihomo 双跳");
+        ui.Place(link,mode,0,row+4,192,30);
+        ui.Readout(link,profile,"代理档案的完整路径",204,row+4,444);
+        profile.Text="选择已保存的 config.json";
+        pickProfile=ui.Btn(link,"选配置",660,row,116,36,delegate {Browse(false);});
+        port.AccessibleName="127.0.0.1 代理端口";
+        ui.Place(link,port,204,row+4,108,30);
+        ui.Place(link,node,204,row+4,312,30);
+        library=ui.Btn(link,"节点库",528,row,108,36,OpenLibrary);
+        node.TextChanged+=delegate {
             selectedNode=selectedName=null;
             if(mode.SelectedIndex==3) note.Text=ManagedNote();
             ResetHint();
         };
-        manualHint=Txt(linkBox,"",314,47,215,34,14,Muted);
-        configure=Btn(linkBox,"填写第二跳",536,46,135,37,Configure);
-        note=Txt(linkBox,"",18,90,660,25,14,Muted);
-        var status = Place(sheet,new Panel {BackColor=Tint},20,406,692,100);
-        headline=Txt(status,"未开启",18,9,242,35,19,Dark,true);
-        details=Txt(status,"",18,46,655,45,14,Ink);
-        metrics=Txt(status,"",238,11,309,30,14,Green,true);
-        metrics.TextAlign=ContentAlignment.MiddleRight;
-        observe=Btn(status,"实时连接",563,9,108,36,ShowFlows);
-        observe.BackColor=Color.White;
-        observe.Enabled=false;
-        autoConnect.ForeColor=Green;
+        manualHint=ui.Txt(link,"",324,row,318,36,14,DesktopLayout.Muted);
+        configure=ui.Btn(link,"填写第二跳",648,row,128,36,Configure);
+        note=ui.Txt(link,"",0,row+36,776,26,14,DesktopLayout.Muted);
+
+        int line=step+routes;
+        ui.Place(sheet,new Panel {BackColor=DesktopLayout.Line},24,line,776,1);
+        var verify=ui.Place(sheet,new Panel(),24,line+1,776,tools-1);
+        int top=compact?4:8;
+        ui.Txt(verify,"3   接线验证",0,top,140,34,18,DesktopLayout.Ink,true);
         autoConnect.Cursor=Cursors.Hand;
-        Place(sheet,autoConnect,22,512,164,32);
-        cableHint=Txt(sheet,"",190,513,525,30,14,Muted);
-        autoConnect.CheckedChanged += delegate {CableHint();ResetHint();};
-        CableHint();
-        inspect=Btn(sheet,"只检查隔离",20,551,215,48,delegate {Launch(true);});
-        start=Btn(sheet,"验证并开启",249,551,463,48,delegate {
-            if (worker == null) Launch(false);
+        ui.Place(verify,autoConnect,146,top,192,34);
+        inspect=ui.Btn(verify,"只检查隔离",490,top,122,34,delegate {Launch(true);});
+        options=ui.Btn(verify,"高级选项  ▾",624,top,152,34,ToggleAdvanced);
+        options.AccessibleDescription="选择指定 VMnet 或恢复原网卡";
+        cableHint=ui.Txt(verify,"",0,top+34,776,26,14,DesktopLayout.Muted);
+        ui.Place(sheet,advanced,24,content,776,64);
+        ui.Txt(advanced,"专用网络",12,12,82,36,14,DesktopLayout.Ink,true);
+        network.AccessibleName="部署优先选择或手动核对的独立 VMnet";
+        network.DropDownStyle=ComboBoxStyle.DropDownList;
+        network.Items.Add("自动");
+        for(int i=3;i<=19;i++) if(i!=8) network.Items.Add("VMnet"+i);
+        network.SelectedIndex=0;
+        ui.Place(advanced,network,100,16,136,30);
+        ui.Txt(advanced,"恢复前请关机并退出 VMware。原网络可能允许直连。",252,12,390,36,14,DesktopLayout.Muted);
+        restore=ui.Btn(advanced,"恢复网卡",648,12,116,36,delegate {EditNetwork(true);});
+        advanced.Enter+=delegate {sheet.ScrollControlIntoView(advanced);};
+
+        int sy=compact?8:14;
+        mark=ui.Txt(status,"",24,sy+4,28,28,17,DesktopLayout.Accent,true);
+        mark.TextAlign=ContentAlignment.MiddleCenter;
+        headline=ui.Txt(status,"",60,sy,250,36,19,DesktopLayout.Ink,true);
+        metrics=ui.Txt(status,"",306,sy,296,36,14,DesktopLayout.Muted);
+        metrics.TextAlign=ContentAlignment.MiddleRight;
+        details.Font=ui.Face(14);
+        ui.Place(status,details,24,sy+44,580,54);
+        observe=ui.Btn(status,"实时连接",628,sy,172,34,ShowFlows);
+        fix=ui.Btn(status,"检查链路",628,sy,172,34,FocusProblem);
+        start=ui.Btn(status,"验证并开启",628,sy+42,172,44,delegate {
+            if(worker==null) Launch(false);
             else Halt(true);
         });
-        start.BackColor=Green;
-        start.ForeColor=Color.White;
-        mode.SelectedIndexChanged += delegate {ChangeRoute();};
-        network.SelectedIndexChanged += delegate {ResetHint();};
-        port.TextChanged += delegate {ResetHint();};
+        start.Font=ui.Face(16,true);
+        DesktopLayout.Emphasis(start,DesktopLayout.Accent);
+        autoConnect.CheckedChanged+=delegate {ResetHint();};
+        mode.SelectedIndexChanged+=delegate {ChangeRoute();};
+        network.SelectedIndexChanged+=delegate {NetworkCaption();ResetHint();};
+        port.TextChanged+=delegate {ResetHint();};
         mode.SelectedIndex=0;
         LoadChoices();
-        FormClosing += delegate(object sender, FormClosingEventArgs e) {
+        statusTimer.Tick+=delegate {CheckStatus();};
+        FormClosing+=delegate(object sender,FormClosingEventArgs e) {
             if(editing && worker!=null && e.CloseReason==CloseReason.UserClosing) {
                 e.Cancel=true;return;
             }
             Halt(false);
         };
+        Disposed+=delegate {
+            statusTimer.Dispose();
+            if(stopping!=null) stopping.Dispose();
+        };
+        ResumeLayout();
+    }
+    void OpenLibrary() {
+        if(worker!=null || stopping!=null || mode.SelectedIndex!=3) return;
+        checking=browsingNodes=true;
+        RunWorker(new {action="nodes", nodeId=selectedNode, node=node.Text.Trim(), @fixed=fixedHop});
+    }
+    void ToggleAdvanced() {
+        advanced.Visible=!advanced.Visible;
+        NetworkCaption();
+        sheet.AutoScrollPosition=advanced.Visible?new Point(0,advanced.Bottom):Point.Empty;
+    }
+    void NetworkCaption() {
+        options.Text=advanced.Visible?"收起选项  ▴":network.SelectedIndex==0?"高级选项  ▾":"高级 · "+network.Text+"  ▾";
     }
     void CableHint() {
         cableHint.Text=autoConnect.Checked ?
-            "请在 VMware 显示目标来宾。已接线会重新连接，不改开机设置。" :
+            "在 VMware 显示目标来宾。验证通过后将重新接线，不改开机设置。" :
             "看到“请连接网卡”后，在 VMware 手动连接独立网卡。不要切到 NAT。";
     }
     void ResetHint() {
-        if (worker == null) ShowState("idle",vmx.Tag==null ?
-            "先选 .vmx，首次使用请点“自动部署”。来宾 IPv4 和 DNS 需自动获取。" :
-            "选择链路后点击“验证并开启”。发现多张网卡时将停止转发，其他网卡仍可能联网。","");
+        if (worker == null && stopping==null) ShowState("idle",vmx.Tag==null ?
+            "选择 .vmx 文件，首次使用请点“自动部署”。来宾需自动获取 IPv4 和 DNS。" :
+            "核对链路后点击“验证并开启”。检测到多张网卡时会停止本专网转发。","");
     }
     string ManagedNote() {
         string second=fixedHop==null?"待填写固定第二跳":"固定第二跳已填写";
@@ -255,71 +335,66 @@ public sealed partial class Agentless : Form {
         ResetHint();
     }
     void Configure() {
+        using(var form=ProxyWindow())
+            if(form.ShowDialog(this)==DialogResult.OK) ResetHint();
+    }
+    Form ProxyWindow() {
         bool dual=mode.SelectedIndex==1 || mode.SelectedIndex==3;
-        using(var form=new Form()) {
-            form.Font=Font;
-            form.Text=dual?"设置固定第二跳":"设置 HTTPS 单跳";
-            form.AutoScaleMode=AutoScaleMode.None;
-            form.BackColor=Color.White;
-            form.ShowInTaskbar=false;
-            form.FormBorderStyle=FormBorderStyle.FixedDialog;
-            form.StartPosition=FormStartPosition.CenterParent;
-            form.AutoScroll=true;
-            form.MaximizeBox=form.MinimizeBox=false;
-            form.ClientSize=new Size(Px(480),Math.Min(Px(376),Screen.FromControl(this).WorkingArea.Height-Px(68)));
-            Txt(form,"固定境外代理",22,13,426,35,19,Ink,true);
-            Txt(form,"凭据仅供当前会话使用，关闭网关窗口后不会保存。",22,51,435,28,14,Muted);
-            var scheme=Place(form,new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,
-                AccessibleName="代理协议"},20,94,152,30);
-            if(dual) scheme.Items.AddRange(new object[]{"SOCKS5","HTTPS","HTTP Basic","HTTP"});
-            else scheme.Items.Add("HTTPS");
-            scheme.SelectedIndex=0;
-            scheme.Enabled=dual;
-            Txt(form,"代理端口",205,94,100,28,14,Ink);
-            var remote=Place(form,new TextBox {Text=dual?"1080":"443",MaxLength=5,
-                AccessibleName="固定代理端口"},306,94,150,28);
-            Txt(form,"公网 IP",21,141,108,28,14,Ink);
-            var ip=Place(form,new TextBox {MaxLength=64,AccessibleName="固定公网 IP"},137,141,319,30);
-            var userLabel=Txt(form,"用户名（可选）",21,187,115,28,14,Ink);
-            var user=Place(form,new TextBox {MaxLength=255,AccessibleName="用户名"},137,187,319,30);
-            var passLabel=Txt(form,"密码（可选）",21,233,115,28,14,Ink);
-            var password=Place(form,new TextBox {MaxLength=255,UseSystemPasswordChar=true,
-                AccessibleName="代理密码"},137,233,319,30);
-            var error=Txt(form,"",20,271,437,28,14,Danger);
-            scheme.SelectedIndexChanged+=delegate {
-                string suffix=scheme.Text=="HTTP Basic" ? "（必填）" : "（可选）";
-                userLabel.Text="用户名"+suffix;
-                passLabel.Text="密码"+suffix;
-                error.Text="";
-            };
-            form.AcceptButton=Btn(form,"使用此代理",20,309,437,43,delegate {
-                System.Net.IPAddress address;
-                int n;
-                if(!System.Net.IPAddress.TryParse(ip.Text.Trim(),out address) ||
-                    !String.Equals(address.ToString(),ip.Text.Trim(),StringComparison.OrdinalIgnoreCase) ||
-                    System.Net.IPAddress.IsLoopback(address) || ip.Text.Contains("%")) {
-                    error.Text="请填写规范的固定公网 IP 地址。";ip.Focus();return;
-                }
-                if(!int.TryParse(remote.Text,out n) || n<1 || n>65535) {
-                    error.Text="代理端口范围为 1 至 65535。";remote.Focus();return;
-                }
-                if(scheme.Text=="HTTP Basic" && (user.Text.Length==0 || password.Text.Length==0)) {
-                    error.Text="HTTP Basic 需要用户名和密码。";
-                    if(user.Text.Length==0)user.Focus(); else password.Focus();
-                    return;
-                }
-                if((user.Text.Length==0)!=(password.Text.Length==0) || user.Text.Contains(":")) {
-                    error.Text="请同时填写用户名和密码，用户名不能带冒号。";user.Focus();return;
-                }
-                string protocol = scheme.Text=="HTTP Basic" ? "http-basic" : scheme.Text.ToLowerInvariant();
-                fixedHop = new {scheme=protocol,host=address.ToString(),port=n,username=user.Text,password=password.Text};
-                manualHint.Text="已设置  ·  "+scheme.Text;
-                configure.Text=dual?"重填第二跳":"重填单跳";
-                if(mode.SelectedIndex==3)note.Text=ManagedNote();
-                form.DialogResult=DialogResult.OK;
-            });
-            if(form.ShowDialog(this)==DialogResult.OK)ResetHint();
-        }
+        var form=Supplement(dual?"设置固定第二跳":"设置 HTTPS 单跳",488,376);
+        ui.Txt(form,"固定境外代理",22,13,426,35,19,DesktopLayout.Ink,true);
+        ui.Txt(form,"凭据仅供当前会话使用，关闭网关窗口后不会保存。",22,51,435,28,14,DesktopLayout.Muted);
+        var scheme=ui.Place(form,new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,
+            AccessibleName="代理协议"},20,94,152,30);
+        if(dual) scheme.Items.AddRange(new object[]{"SOCKS5","HTTPS","HTTP Basic","HTTP"});
+        else scheme.Items.Add("HTTPS");
+        scheme.SelectedIndex=0;
+        scheme.Enabled=dual;
+        ui.Txt(form,"代理端口",205,94,100,28,14,DesktopLayout.Ink);
+        var remote=ui.Place(form,new TextBox {Text=dual?"1080":"443",MaxLength=5,
+            AccessibleName="固定代理端口"},306,94,150,28);
+        ui.Txt(form,"公网 IP",21,141,108,28,14,DesktopLayout.Ink);
+        var ip=ui.Place(form,new TextBox {MaxLength=64,AccessibleName="固定公网 IP"},137,141,319,30);
+        var userLabel=ui.Txt(form,"用户名（可选）",21,187,115,28,14,DesktopLayout.Ink);
+        var user=ui.Place(form,new TextBox {MaxLength=255,AccessibleName="用户名"},137,187,319,30);
+        var passLabel=ui.Txt(form,"密码（可选）",21,233,115,28,14,DesktopLayout.Ink);
+        var password=ui.Place(form,new TextBox {MaxLength=255,UseSystemPasswordChar=true,
+            AccessibleName="代理密码"},137,233,319,30);
+        var error=ui.Txt(form,"",20,271,437,28,14,DesktopLayout.Danger);
+        scheme.SelectedIndexChanged+=delegate {
+            string suffix=scheme.Text=="HTTP Basic" ? "（必填）" : "（可选）";
+            userLabel.Text="用户名"+suffix;
+            passLabel.Text="密码"+suffix;
+            error.Text="";
+        };
+        form.AcceptButton=ui.Btn(form,"使用此代理",20,309,437,43,delegate {
+            System.Net.IPAddress address;
+            int n;
+            if(!System.Net.IPAddress.TryParse(ip.Text.Trim(),out address) ||
+                !String.Equals(address.ToString(),ip.Text.Trim(),StringComparison.OrdinalIgnoreCase) ||
+                System.Net.IPAddress.IsLoopback(address) || ip.Text.Contains("%")) {
+                error.Text="请填写规范的固定公网 IP 地址。";ip.Focus();return;
+            }
+            if(!int.TryParse(remote.Text,out n) || n<1 || n>65535) {
+                error.Text="代理端口范围为 1 至 65535。";remote.Focus();return;
+            }
+            if(scheme.Text=="HTTP Basic" && (user.Text.Length==0 || password.Text.Length==0)) {
+                error.Text="HTTP Basic 需要用户名和密码。";
+                if(user.Text.Length==0)user.Focus(); else password.Focus();
+                return;
+            }
+            if((user.Text.Length==0)!=(password.Text.Length==0) || user.Text.Contains(":")) {
+                error.Text="请同时填写用户名和密码，用户名不能带冒号。";user.Focus();return;
+            }
+            string protocol = scheme.Text=="HTTP Basic" ? "http-basic" : scheme.Text.ToLowerInvariant();
+            fixedHop = new {scheme=protocol,host=address.ToString(),port=n,username=user.Text,password=password.Text};
+            manualHint.Text="已设置  ·  "+scheme.Text;
+            configure.Text=dual?"重填第二跳":"重填单跳";
+            if(mode.SelectedIndex==3)note.Text=ManagedNote();
+            form.DialogResult=DialogResult.OK;
+        });
+        DesktopLayout.Emphasis((Button)form.AcceptButton,DesktopLayout.Accent);
+        form.ResumeLayout();
+        return form;
     }
     void Browse(bool guest) {
         using (var d = new OpenFileDialog()) {
@@ -335,71 +410,172 @@ public sealed partial class Agentless : Form {
         var input = guest ? vmx : profile;
         if(guest) network.SelectedIndex=0;
         input.Tag=path;
-        input.ForeColor=Ink;
-        input.Text=guest ? Path.GetFileName(path) :
-            Path.GetFileName(Path.GetDirectoryName(path)) + "  /  " + Path.GetFileName(path);
+        input.Text=path;
         input.SelectionStart=input.TextLength;
         input.ScrollToCaret();
         ResetHint();
     }
-    void ShowState(string state, string detail, string stats) {
+    Control problem;
+
+    void ShowState(string state,string detail,string stats) {
         phase=state;
-        if(worker==null && start!=null) start.Text=state=="locked"?"重新验证并开启":"验证并开启";
-        observe.Enabled=state=="online";
-        switch(state) {
-            case "checking": headline.Text = "正在检查隔离"; break;
-            case "editing": headline.Text = "正在处理网卡"; break;
-            case "deployed": headline.Text = "部署成功 · 未连接"; break;
-            case "restored": headline.Text = "已恢复 · 未连接"; break;
-            case "checked": headline.Text = "隔离通过 · 未开启"; break;
-            case "starting": headline.Text = "正在验证链路"; break;
-            case "connecting": headline.Text = "正在自动接线"; break;
-            case "leasing": headline.Text = "等待来宾获取地址"; break;
-            case "waiting": headline.Text = "等待地址 · 请连接网卡"; break;
-            case "online": headline.Text = "网关已开启"; break;
-            case "locked": headline.Text = "网关已关闭"; break;
-            case "error": headline.Text = "未开启 · 需要检查"; break;
-            default: headline.Text = "未开启"; break;
+        bool active=state=="online", alert=state=="error" || state=="unknown" || state=="locked";
+        if(worker==null && stopping==null)
+            start.Text=alert?"重新验证并开启":"验证并开启";
+        if(!active && flowForm!=null) {
+            CloseFlows();
+            if(worker!=null) WriteControl("-");
+            if(phase!=state) return;
         }
-        headline.ForeColor = state=="error" || state=="locked" ? Danger : Dark;
-        if(state=="online") cableHint.Text="仅转发本轮网页连接。检测到多张网卡会关闭网关。";
-        else if(state=="locked") cableHint.Text="保持关闭，手动重新验证通过后才会恢复转发。";
+        problem=null;
+        fix.Visible=false;
+        observe.Visible=true;
+        observe.Enabled=active;
+        switch(state) {
+            case "checking": headline.Text="正在检查隔离";break;
+            case "library": headline.Text="正在打开节点库";break;
+            case "editing": headline.Text="正在处理网卡";break;
+            case "deployed": headline.Text="已部署 · 未连接";break;
+            case "restored": headline.Text="已恢复 · 未连接";break;
+            case "checked": headline.Text="隔离通过 · 未开启";break;
+            case "starting": headline.Text="正在验证链路";break;
+            case "connecting": headline.Text="正在自动接线";break;
+            case "leasing": headline.Text="等待来宾获取地址";break;
+            case "waiting": headline.Text="等待地址 · 请连接网卡";break;
+            case "online": headline.Text="网关已开启";break;
+            case "confirming": headline.Text="正在确认锁网";break;
+            case "locked": headline.Text="网关已锁定";break;
+            case "unknown": headline.Text="状态未知";break;
+            case "error": headline.Text="未开启 · 需要检查";break;
+            case "idle": headline.Text="未开启";break;
+            default: throw new InvalidDataException();
+        }
+        status.BackColor=details.BackColor=alert?DesktopLayout.Alert:DesktopLayout.Tint;
+        bool complete=active || state=="deployed" || state=="restored" || state=="checked";
+        mark.Text=state=="unknown"?"?":alert?"!":complete?"✓":worker!=null || stopping!=null?"…":"i";
+        mark.BackColor=alert?DesktopLayout.Danger:DesktopLayout.Accent;
+        mark.ForeColor=DesktopLayout.Highlight;
+        headline.ForeColor=alert?DesktopLayout.Warning:active?DesktopLayout.Accent:DesktopLayout.Ink;
+        if(active) cableHint.Text="地区封锁与断线保护已启用。检测到其他网卡时将停止本专网转发。";
+        else if(state=="locked") cableHint.Text="保持锁网。只有手动重新验证通过并获得新租约，才会恢复转发。";
         else CableHint();
-        details.Text=detail;
-        metrics.Text=stats;
+        if(details.Text!=detail) {
+            details.Text=detail;
+            var size=TextRenderer.MeasureText(detail,details.Font,new Size(details.Width,0),
+                TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix|TextFormatFlags.TextBoxControl);
+            details.ScrollBars=size.Height>details.Height?ScrollBars.Vertical:ScrollBars.None;
+            details.SelectionStart=0;
+        }
+        metrics.Text=stats.Length>0?stats:state=="unknown"?"转发状态未确认":"地区封锁  ·  断线保护";
+        statusTimer.Enabled=active || stopping!=null;
+    }
+    void Problem(Control target,string label,bool focus=true) {
+        if(target==null || !target.Enabled) return;
+        problem=target;
+        observe.Visible=false;
+        fix.Text=label;
+        fix.Visible=true;
+        if(focus) target.Focus();
+    }
+    void FocusProblem() {
+        if(problem==null || worker!=null || stopping!=null) return;
+        if(problem==network && !advanced.Visible) ToggleAdvanced();
+        var b=problem as Button;
+        if(b!=null) b.PerformClick();
+        else {
+            problem.Focus();
+            var box=problem as TextBox;
+            if(box!=null) box.SelectAll();
+        }
+    }
+    void LocateProblem(Dictionary<string,object> msg) {
+        string field=msg.ContainsKey("field")?msg["field"] as string:"";
+        string stage=msg.ContainsKey("failedStage")?msg["failedStage"] as string:
+            msg.ContainsKey("cause")?((string)msg["cause"]).Split('.')[0]:"";
+        if(mode.Items.Count==3 && details.Text.Contains("Mihomo")) Problem(mode,"选择外部代理");
+        else if(field=="profile") Problem(pickProfile,"重新选择档案");
+        else if(field=="fixed") Problem(configure,"核对固定代理");
+        else if(field=="node" && selectedNode!=null) Problem(library,"打开节点库");
+        else if(field=="node") Problem(node,"检查第一跳");
+        else if(field=="port") Problem(port,"检查本机端口");
+        else if(stage=="switch" || stage=="vm" ||
+                (String.IsNullOrEmpty(stage) && (details.Text.Contains("VMnet") || details.Text.Contains("DHCP"))))
+            Problem(network,"核对专网",false);
+        else if(stage=="firstHop" || stage=="secondHop" || stage=="exit" || stage=="kernel" ||
+                stage=="dns" || details.Text.Contains("第一跳") || details.Text.Contains("第二跳") ||
+                details.Text.Contains("Mihomo") || details.Text.Contains("出口")) {
+            if(mode.SelectedIndex==0) Problem(pickProfile,"重新选择档案");
+            else if(stage=="secondHop" || (String.IsNullOrEmpty(stage) && details.Text.Contains("第二跳")) || mode.SelectedIndex==2)
+                Problem(configure,"核对固定代理");
+            else if(mode.SelectedIndex==1) Problem(port,"检查本机端口");
+            else if(selectedNode!=null || node.TextLength==0) Problem(library,"打开节点库");
+            else Problem(node,"检查第一跳");
+        } else if(details.Text.Contains("网卡") || details.Text.Contains("虚拟机"))
+            Problem(pickMachine,"重新选择来宾");
+        else Problem(mode,"检查链路");
     }
     void Buttons(bool running) {
-        recent.Enabled = !running && !choicesUnavailable;
-        vmBox.Enabled = linkBox.Enabled = inspect.Enabled = autoConnect.Enabled = !running;
-        recent.BackColor=running ? Tint : Color.FromArgb(39,81,72);
-        deploy.BackColor=running ? Tint : Green;
-        start.Enabled = !(running && editing);
-        start.Text = running ? (browsingNodes?"关闭节点库":editing?"正在处理网卡…":checking?"取消检查":"立即断开"):"验证并开启";
-        start.BackColor = running && !editing ? Danger : Green;
+        recent.Enabled=!running && !choicesUnavailable;
+        pickMachine.Enabled=deploy.Enabled=restore.Enabled=network.Enabled=mode.Enabled=
+        pickProfile.Enabled=port.Enabled=node.Enabled=library.Enabled=configure.Enabled=inspect.Enabled=
+        autoConnect.Enabled=options.Enabled=!running;
+        start.Enabled=stopping==null && !(running && editing);
+        start.Text=stopping!=null?"正在确认…":running?
+            (browsingNodes?"关闭节点库":editing?"正在处理网卡…":checking?"取消检查":"立即锁网"):"验证并开启";
+        DesktopLayout.Emphasis(start,running && !editing && !checking?DesktopLayout.Danger:DesktopLayout.Accent);
+    }
+    // This is a display deadline only. A stalled pipe cannot keep an old online
+    // result on screen. Only fresh reports from the same child may restore it.
+    bool ReportExpired() {
+        if(elapsed.ElapsedMilliseconds-lastReport<5000) return false;
+        ShowState("unknown","未收到新的网关状态。可以立即锁网，或等待本次网关重新报告。","");
+        return true;
+    }
+    void CheckStatus() {
+        if(stopping!=null) {
+            bool exited=false;
+            try {exited=stopping.HasExited;}
+            catch(InvalidOperationException) {}
+            catch(System.ComponentModel.Win32Exception) {}
+            if(exited) {
+                stopping.Dispose();
+                stopping=null;
+                Buttons(false);
+                ShowState("locked","本次网关进程已退出。虚拟网卡可能仍显示连接，其他网卡不受本窗口控制。","");
+            } else if(phase=="confirming" && elapsed.ElapsedMilliseconds-lastReport>=2000)
+                ShowState("unknown","尚未确认本次进程退出。请保持来宾网卡断开，等待确认。","");
+        } else if(phase=="online") ReportExpired();
     }
     void Halt(bool notify) {
-        // Revoke the whole process tree, even if a DNS or handshake is blocked.
-        var old = worker;
+        // Closing the Job Object revokes the entire tree immediately, including
+        // blocked handshakes. Never report a manual lock before observing exit.
+        var old=worker;
         worker=null;
         if(lifetime!=null) {
             lifetime.Dispose();
             lifetime=null;
         }
-        if(old!=null) old.Dispose();
         CloseFlows();
         editing=false;
         bool wasBrowsing=browsingNodes;
         browsingNodes=false;
-        Buttons(false);
-        if(notify) ShowState(checking?"idle":"locked",wasBrowsing?"节点库已关闭，当前选择保持不变。":
-            checking?"本次检查已取消。":"已停止转发。虚拟网卡可能仍显示连接，重新开启前会再次验证。","");
+        if(notify && !checking && old!=null) {
+            stopping=old;
+            lastReport=elapsed.ElapsedMilliseconds;
+            Buttons(true);
+            ShowState("confirming","已请求终止本次网关，正在等待进程退出。","");
+            return;
+        }
+        if(old!=null) old.Dispose();
+        Buttons(stopping!=null);
+        if(notify) ShowState("idle",wasBrowsing?"节点库已关闭，当前选择保持不变。":"本次检查已取消。","");
         checking=false;
     }
     int? PreferredNetwork() {
         return network.SelectedIndex==0 ? (int?)null : int.Parse(network.Text.Substring(5));
     }
     void EditNetwork(bool undo) {
-        if(worker!=null) return;
+        if(worker!=null || stopping!=null) return;
         if(vmx.Tag==null) Browse(true);
         if(vmx.Tag==null) return;
         string title=undo?"恢复原网卡":"自动部署网卡";
@@ -413,22 +589,22 @@ public sealed partial class Agentless : Form {
         RunWorker(new {action=undo?"restore":"deploy", vmx=(string)vmx.Tag,vmnet=PreferredNetwork()});
     }
     void Launch(bool checkOnly) {
-        if(worker!=null) return;
+        if(worker!=null || stopping!=null) return;
         if(vmx.Tag==null) {
-            ShowState("error","请先选择虚拟机的 .vmx 配置文件。","");return;
+            ShowState("error","请先选择虚拟机的 .vmx 配置文件。","");Problem(pickMachine,"选择 .vmx");return;
         }
         int p=0;
         if(!checkOnly && mode.SelectedIndex==1 && (!int.TryParse(port.Text,out p) || p<1 || p>65535)) {
-            ShowState("error","请填写 1 至 65535 的有效本机代理端口。","");port.Focus();return;
+            ShowState("error","请填写 1 至 65535 的有效本机代理端口。","");Problem(port,"检查本机端口");return;
         }
         if(!checkOnly && mode.SelectedIndex==3 && selectedNode==null && node.Text.Trim().Length==0) {
-            ShowState("error","请从节点库选择第一跳，或粘贴单节点链接。","");library.Focus();return;
+            ShowState("error","请从节点库选择第一跳，或粘贴单节点链接。","");Problem(library,"打开节点库");return;
         }
         if(!checkOnly && mode.SelectedIndex==0 && profile.Tag==null) {
-            ShowState("error","请选择代理档案的 config.json。","");pickProfile.Focus();return;
+            ShowState("error","请选择代理档案的 config.json。","");Problem(pickProfile,"选择档案");return;
         }
         if(!checkOnly && mode.SelectedIndex!=0 && fixedHop==null) {
-            ShowState("error","请填写固定境外代理。","");configure.Focus();return;
+            ShowState("error","请填写固定境外代理。","");Problem(configure,"核对固定代理");return;
         }
         checking=checkOnly;
         var request=new {action=checkOnly?"check":"open", vmx=(string)vmx.Tag,
@@ -441,6 +617,7 @@ public sealed partial class Agentless : Form {
     }
     void RunWorker(object request) {
         elapsed.Restart();
+        disconnecting.Clear();
         startTime=timingLine=liveStats=dnsStats="";
         var process = new Process();
         process.StartInfo=new ProcessStartInfo(Path.Combine(root,"runtime","python.exe"),
@@ -453,7 +630,7 @@ public sealed partial class Agentless : Form {
             lifetime=new Lifetime();
             worker=process;
             Buttons(true);
-            ShowState(editing?"editing":"checking","正在启动本次独立检查。","");
+            ShowState(editing?"editing":browsingNodes?"library":"checking","正在启动本次独立检查。","");
             created=process.Start();
             if(!created) throw new InvalidOperationException();
             lifetime.Add(process);
@@ -478,7 +655,11 @@ public sealed partial class Agentless : Form {
             string line;
             while((line=output.ReadLine())!=null) {
                 string message=line;
-                BeginInvoke((Action)delegate { if(child==worker) Receive(message); });
+                long received=elapsed.ElapsedMilliseconds;
+                BeginInvoke((Action)delegate {
+                    if(child!=worker) return;
+                    ReceiveAt(message,received);
+                });
             }
         } catch (IOException) {
         } catch (InvalidOperationException) {
@@ -486,17 +667,21 @@ public sealed partial class Agentless : Form {
             try {
                 BeginInvoke((Action)delegate {
                     if(child!=worker) return;
-                    bool wasEditing=editing;
+                    bool wasEditing=editing, wasLibrary=browsingNodes;
                     Halt(false);
                     if(wasEditing && phase!="error" && phase!="deployed" && phase!="restored")
                         ShowState("error","网卡操作中断。请保持关机，重新执行相同操作或恢复网卡。","");
+                    else if(wasLibrary) ShowState("error","节点库服务已中断。请重新打开节点库，原链路未更改。","");
                     else if(!wasEditing && phase!="error" && phase!="locked" && phase!="checked")
-                        ShowState("locked","控制进程已退出，网关已关闭。请重新检查。","");
+                        ShowState("unknown","控制通道已中断，无法确认转发状态。请检查来宾网卡并重新验证。","");
                 });
             } catch(InvalidOperationException) {}
         }
     }
     void Receive(string line) {
+        ReceiveAt(line,elapsed.ElapsedMilliseconds);
+    }
+    void ReceiveAt(string line,long received) {
         try {
             var message=json.Deserialize<Dictionary<string,object>>(line);
             string state=(string)message["phase"];
@@ -523,7 +708,12 @@ public sealed partial class Agentless : Form {
                 if(phase=="online" && flowForm!=null) RenderFlows(message);
                 return;
             }
-            if(state=="online" && startTime.Length==0) RecordStartup(message);
+            if(state=="online") {
+                if(worker==null || checking || editing) throw new InvalidDataException();
+                lastReport=received;
+                if(ReportExpired()) return;
+                if(startTime.Length==0) RecordStartup(message);
+            }
             if(state=="locked" || state=="error") Halt(false);
             if(state=="deployed" || state=="checked" || state=="waiting" || state=="connecting" || state=="leasing")
                 network.SelectedItem="VMnet"+Convert.ToString(message["vmnet"]);
@@ -532,22 +722,19 @@ public sealed partial class Agentless : Form {
                 startTime,message["probes"],message["active"]) : "";
             if(state=="online") UpdateStats(message);
             ShowState(state,(string)message["detail"],info);
-            if(state=="error" && message.ContainsKey("field")) {
-                switch((string)message["field"]) {
-                    case "fixed": configure.Focus(); break;
-                    case "profile": pickProfile.Focus(); break;
-                    case "port": port.Focus(); break;
-                    case "node": node.Focus(); break;
-                }
-            }
+            if(state=="error" || state=="locked") LocateProblem(message);
         } catch(Exception) {
             Halt(false);
-            ShowState("locked","无法获取有效状态，已停止网关转发。请重新检查。","");
+            ShowState("unknown","无法读取网关状态。已请求停止转发，请检查来宾网卡并重新验证。","");
         }
     }
     [STAThread] public static void Main() {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        using (var window = new Agentless()) Application.Run(window);
+        try { using(var window=new Agentless()) Application.Run(window); }
+        catch(InvalidDataException e) {
+            MessageBox.Show(e.Message,"VMGate",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            Environment.ExitCode=1;
+        }
     }
 }
