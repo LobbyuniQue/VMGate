@@ -881,11 +881,14 @@ async def _dns(session, host, qtype, *, can_reopen=None, fresh=False, idle_only=
            f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
     tls = None if fresh else _dns_take(session)
     writer = None
-    borrower = asyncio.current_task() if tls is not None and session.dns_reopen else None
-    if borrower is not None:
-        session.dns_borrowers.add(borrower)
+    borrower = None
     try:
-        if tls is not None:
+        for retry in (False, True):
+            if tls is None:
+                break
+            if session.dns_reopen is not None:
+                borrower = asyncio.current_task()
+                session.dns_borrowers.add(borrower)
             writer = tls.writer
             session.dns_reused += 1
             try:
@@ -894,21 +897,32 @@ async def _dns(session, host, qtype, *, can_reopen=None, fresh=False, idle_only=
                 else:
                     async with asyncio.timeout(DNS_REUSE_TIMEOUT):
                         head = await _dns_head(tls, req)
+                break
             except (ConnectionError, _ResponseEnded, ssl.SSLEOFError, TimeoutError):
-                # Only a stale idle stream, only before any response header bytes.
-                # A fresh attempt must go through the same chain, within the caller's
-                # existing budget. Authentication and policy failures never retry.
-                if tls.buf or session.closed or not session.dns_reopen:
+                # One replacement before any header bytes, using the same
+                # resolver and original query budget. Never replay a refusal.
+                if retry or tls.buf or session.closed or not session.dns_reopen:
                     raise
                 if can_reopen is not None and not can_reopen():
                     raise
-                if not session.dns_reopen():
-                    raise
-                if borrower is not None:
-                    session.dns_borrowers.discard(borrower)
-                    borrower = None
+                session.dns_borrowers.discard(borrower)
+                borrower = None
                 session.drop(writer)
                 writer = tls = None
+                # A transported cold dial can cost several seconds. Give the
+                # other reader a bounded chance to return its verified stream.
+                # Never wait on ourselves or hold a stale socket while waiting.
+                borrow = not idle_only and _transport_dns(session)
+                if borrow and not session.dns_idle and session.dns_borrowers:
+                    await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                if (session.closed or not session.dns_reopen
+                        or can_reopen is not None and not can_reopen()
+                        or not session.dns_reopen()):
+                    raise
+                if borrow:
+                    _check_chain(session)
+                    tls = _dns_take(session)
         if tls is None:
             # A burst slot can borrow a verified stream but may never dial.
             # Return it to the regular queue if the idle stream went away.

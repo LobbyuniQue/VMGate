@@ -572,6 +572,52 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.s.dns_idle)
         self.assertFalse(self.s.writers)
 
+    async def test_transported_stale_query_borrows_a_returning_stream_once(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        good, stale = self.s.dns_idle
+        self.s.dns_idle[stale][0].until.side_effect = ConnectionResetError
+        # The other family is still reading when the first stream breaks.
+        async def late_head(*args):
+            await asyncio.sleep(.015)
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+        self.s.dns_idle[good][0].until.side_effect = late_head
+        self.result = "8.8.4.4"
+        self.assertEqual(await core._resolve(self.s, "next.example.org"), [self.result])
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual({item["type"] for w, item in self.used
+                          if w is good and item["name"] == "next.example.org"}, {1, 28})
+        self.assertEqual(self.group.dns_metrics["reopens"], 1)
+        self.assertNotIn(stale, self.s.writers)
+        self.assertFalse(self.s.dns_borrowers)
+
+    async def test_transported_stale_query_cannot_retry_two_broken_streams(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        for tls, _ in self.s.dns_idle.values():
+            tls.until.side_effect = ConnectionResetError
+        with self.assertRaises(ConnectionResetError):
+            await core._dns(self.s, "example.org", "A")
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(self.group.dns_metrics["reopens"], 1)
+        self.assertFalse(self.s.writers or self.s.dns_borrowers)
+
+    async def test_transported_replacement_respects_revocation_while_waiting(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        good, stale = self.s.dns_idle
+        self.s.dns_idle[stale][0].until.side_effect = ConnectionResetError
+        async def revoke(*args):
+            await asyncio.sleep(.015)
+            self.gate.peer_gate.return_value = False
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+        self.s.dns_idle[good][0].until.side_effect = revoke
+        with self.assertRaises((ConnectionResetError, core.Denied)):
+            await core._resolve(self.s, "example.org")
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.used), 4)
+        self.assertFalse(self.s.dns_borrowers or self.s.pending_dns or self.group.leases)
+
     async def test_reuse_never_retries_denial_partial_response_tls_or_revocation(self):
         for case in ("policy", "cert", "partial", "locked", "expired"):
             with self.subTest(case=case):
