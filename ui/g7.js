@@ -8,6 +8,11 @@ const kits={'switch-kit':'VMGate-G7-Switch.zip','g7-kit':'VMGate-Guest-G7.zip'};
 const starting=()=>pending==='start' || pending==='switch-mode';
 const stopping=()=>pending==='stop' || pending==='quit';
 const needsProxy=()=>!!state?.proxy && state.proxy.upstream?.port==null;
+const missingKernel=()=>state?.proxy?.upstream?.scheme==='mihomo' && !state.kernel?.available;
+const receiptValid=()=>state?.verification.guest.ok && state.remaining>0;
+const validSnapshot=s=>s?.mode==='web-dns-v1' && typeof s.status?.online==='boolean' &&
+  typeof s.status.running==='boolean' && s.verification?.host && s.verification.guest &&
+  s.verification.upstream && Array.isArray(s.events);
 let draft = null;
 const labels = {harden:'正在配置并核查宿主隔离',audit:'正在检查 VMnet1',start:'正在复核隔离、来宾和真实出口',probe:'正在探测真实出口',guest:'正在核对回执',stop:'正在锁网',quit:'正在退出','undo-host':'正在撤销 G7 规则'};
 function upstreamIssue(s) {
@@ -117,7 +122,7 @@ function modeControls() {
   el('helperLock').hidden=known && !running && !m.busy && !starting();
   el('helperLock').disabled=!token || closed || pending==='stop';
   put('helperStatus',!known?'状态未知':m.helperActive?'已连接':!m.paired?'去配置':running?'未连接':'开启时核验');
-  put('helperHint',!known?'请先连接宿主控制台。':m.paused?'来宾已暂停。切换模式前请先恢复出网或点「立即断网」。':
+  put('helperHint',!known?'请先连接宿主控制台。':m.paused?'来宾已暂停。切换模式前请先恢复出网或点「立即锁网」。':
     m.helperActive?'助手已连接，可以在线切换模式。':
     m.paired?'已生成配对信息。请在来宾启动助手，开启网关时会核验连接。':
     '透明网关可独立使用。系统代理需要先在来宾运行助手。');
@@ -125,12 +130,12 @@ function modeControls() {
 function connectionView() {
   if(!state)return;
   const {status:s,modeSwitch:m,health:h}=state;
-  const known=connected && !closed;
+  const known=connected && !closed && !syncing;
   const applying=pending==='pause-traffic';
   const changing=starting() || stopping() || applying || m?.busy;
   const selected=targetMode || m?.selected;
   const confirmed=!m || (m.active===m.selected && (m.active==='transparent' || (m.active==='proxy' && m.paired && m.helperActive)));
-  const ready=known && s.online && s.running && !changing && confirmed;
+  const ready=known && s.online && s.running && !changing && confirmed && receiptValid() && !missingKernel();
   const paused=ready && m?.paused;
   const live=ready && !paused;
   const waiting=known && !ready && (changing || s.online || s.running);
@@ -141,7 +146,8 @@ function connectionView() {
   el('resumeTraffic').disabled=!paused || syncing || !!pending || !m?.canPause || !state.verification.guest.ok || state.remaining<=0;
   el('modePicker').hidden=el('helperOpen').hidden=!m;
   el('modeStatus').hidden=!known || !m;
-  el('status').dataset.state=live?'online':paused?'paused':waiting?'waiting':'locked';
+  el('status').dataset.state=!known && !closed?'unknown':live?'online':paused?'paused':waiting?'waiting':'locked';
+  el('shield').hidden=!known;
   put('status',closed?'网关已锁定':!known?'网关状态未知':stopping()?'正在断网':
     applying?(targetPause?'正在暂停':'正在恢复'):pending==='switch-mode'?'正在切换':
     paused?'来宾已暂停':live?'网关在线':waiting?'正在核验':'网关已锁定');
@@ -161,8 +167,34 @@ function connectionView() {
     !known && !closed?'请核实宿主机服务状态，必要时断开虚拟网线。':
     stopping()?'正在关闭来宾连接。':applying?(targetPause?'正在清空来宾连接和授权。':'正在核验当前会话。'):
     waiting?'正在确认来宾接入状态，请稍候。':
-    !v.host.ok?'先完成第 1 步，检查宿主隔离。':!v.guest.ok?'请在第 2 步导入有效的 G7 回执。':
+    !v.host.ok?'先完成第 1 步，检查宿主隔离。':!receiptValid()?'请在第 2 步导入有效的 G7 回执。':
+    missingKernel()?'缺少独立内核。请换用 Windows x64 完整包，或手动选择外部代理。原配置已保留。':
     needsProxy()?'请在第 3 步设置上游代理。':'开启前将再次核验隔离、来宾身份和出口。');
+}
+function guideNext(busy,online) {
+  const available=connected && !closed && !syncing;
+  const v=state?.verification;
+  const checks=['host','guest','upstream'];
+  const passed=key=>key==='guest'?receiptValid():key==='upstream'?v[key].ok && !missingKernel():v[key].ok;
+  const next=available && !online ? checks.find(key=>!passed(key)) : null;
+  for(const step of document.querySelectorAll('[data-check]')){
+    if(step.dataset.check===next)step.setAttribute('aria-current','step');
+    else step.removeAttribute('aria-current');
+  }
+  put('taskCount',available?checks.filter(passed).length+' / 3':'— / 3');
+  put('taskTitle',available && online?'网关检查':'搭建网关');
+  const target=next==='host'?'host':next==='guest'?'guest':available && !online && (needsProxy() || missingKernel())?'proxy':null;
+  const button=el('nextStep');
+  button.hidden=!target;
+  button.disabled=busy;
+  if(!target)return;
+  put('nextStep',{host:'检查宿主隔离',guest:'核对回执',proxy:'设置上游代理'}[target]);
+  button.onclick=()=>{
+    if(target==='proxy')return openProxy();
+    const control=target==='host' ? document.querySelector('[data-action=harden]') : el('upload');
+    control.focus({preventScroll:true});
+    control.closest('article').scrollIntoView({block:'center'});
+  };
 }
 function controls() {
   const v = state?.verification, online = state?.status.online || state?.status.running;
@@ -172,14 +204,14 @@ function controls() {
     const verify=key==='start' || key==='probe';
     if(verify)b.hidden=needsProxy();
     b.disabled = busy || (online && key !== 'quit') || (key==='g7-kit' && !v?.host.ok) ||
-      (verify && (needsProxy() || !(v?.host.ok && v?.guest.ok)));
+      (verify && (needsProxy() || missingKernel() || !v?.host.ok || !receiptValid()));
   }
   el('upload').disabled = busy || online || !v?.host.ok;
   el('stop').disabled = !token || closed || pending==='stop';
-  el('quickStart').hidden=busy || online || needsProxy() || !(v?.host.ok && v?.guest.ok);
+  el('quickStart').hidden=busy || online || needsProxy() || missingKernel() || !v?.host.ok || !receiptValid();
   const issue=connected && !closed ? upstreamIssue(state) : null;
   const setup=el('setupProxy');
-  setup.hidden=!needsProxy() && !issue;
+  setup.hidden=!connected || (!needsProxy() && !missingKernel() && !issue);
   setup.classList.toggle('secondary',!!issue);
   if(issue?.stage==='ingress'){
     setup.removeAttribute('aria-haspopup');
@@ -193,6 +225,7 @@ function controls() {
   if(fix)fix.disabled=fix.id==='showReceiptSteps' ? !canGuideReceipt() : !issue || busy;
   modeControls();
   connectionView();
+  guideNext(busy,online);
   for(const b of document.querySelectorAll('.proxy-open'))
     b.disabled = !connected || !state?.proxy || closed || syncing || (b.id==='setupProxy' && busy);
   if (draft) proxyControls();
@@ -211,15 +244,18 @@ function render(s,reconnect=false) {
             (v.guest.ok && el('showReceiptSteps')))notice('');
   }
   put('vm',s.vm); put('guest',s.guest); put('gateway',s.gateway);
-  el('hops').firstElementChild.textContent = needsProxy()?'待设置':s.proxy?.upstream?.scheme==='mihomo'
+  el('hops').querySelector('strong').textContent = needsProxy()?'待设置':missingKernel()?'缺少独立内核':s.proxy?.upstream?.scheme==='mihomo'
     ? (s.kernel?.running ? 'Mihomo 双跳 · 运行中' : 'Mihomo 双跳') : s.second ? '双跳代理' : '单跳代理';
   put('link','●　控制台已连接');
+  el('link').dataset.connected='true';
   const issue=upstreamIssue(s);
   const ingress=issue?.stage==='ingress';
   for (const key of ['host','guest','upstream']) {
-    const past=(key==='upstream' && !live && !v.guest.ok) || (key==='host' && ingress);
-    put(key+'Badge',v[key].ok?(past?'上次通过':'已通过'):'待验证');
-    el(key+'Badge').className = v[key].ok?'pass':'';
+    const past=(key==='upstream' && !live && !receiptValid()) || (key==='host' && ingress);
+    const blocked=key==='upstream' && (missingKernel() || issue);
+    const pass=v[key].ok && (key!=='guest' || receiptValid());
+    put(key+'Badge',blocked?'需处理':pass?(past?'上次通过':'已通过'):'待验证');
+    el(key+'Badge').className = blocked?'bad':pass && !past?'pass':'';
   }
   const hostIssue=v.host.checks?.find(item=>item.ok===false);
   put('hostHint',!v.host.ok && hostIssue?.reason==='programMismatch'?
@@ -230,16 +266,19 @@ function render(s,reconnect=false) {
   put('guestHint',v.guest.ok?'G7 已配对，回执'+left+'。到期自动锁网。':
     s.modeSwitch?.paired?'锁网后等 G7Switch 还原系统代理。在来宾点 Check / export，再导入新回执。':
     '首次部署请离线安装，无需助手。已有 G7 点击 Check / export，再导入新回执。');
-  put('upstreamHint',needsProxy()?'先设置单跳或双跳代理。两种接入方式共用这条链路。':
+  put('upstreamHint',missingKernel()?'此链路需要独立 Mihomo。请换用 Windows x64 完整包，或手动选择外部代理。':
+    needsProxy()?'先设置单跳或双跳代理。两种接入方式共用这条链路。':
     issue?.text || (v.upstream.ok||v.upstream.failedStage?v.upstream.message:'按已保存的链路检查出口，验证失败时保持断网。'));
-  if(JSON.stringify(old?.verification.host.checks)!==JSON.stringify(v.host.checks))
+  if(reconnect || JSON.stringify(old?.verification.host.checks)!==JSON.stringify(v.host.checks))
   el('checks').replaceChildren(...(v.host.checks||[]).map(item=>{
     const li=document.createElement('li');
     li.textContent=(item.ok?'✓ ':'× ')+item.label+(item.ok?'':' · '+item.detail);
     if(!item.ok)li.className='bad';
     return li;
   }));
-  if(JSON.stringify(old?.events)!==JSON.stringify(s.events))
+  put('eventCount',Math.min(s.events.length,10)+' 条');
+  el('emptyEvents').hidden=!!s.events.length;
+  if(reconnect || JSON.stringify(old?.events)!==JSON.stringify(s.events))
   el('events').replaceChildren(...s.events.slice(0,10).map(item=>{
     const li=document.createElement('li'), t=document.createElement('time');
     t.textContent=item.time.slice(11,19);
@@ -253,7 +292,15 @@ function disconnected(){
   syncing=false;
   connected=false;
   put('link','●　控制台未连接');
+  el('link').dataset.connected='false';
   put('status','网关状态未知');
+  el('status').dataset.state='unknown';
+  el('hops').querySelector('strong').textContent='待确认';
+  el('events').replaceChildren();
+  put('eventCount','—');
+  el('checks').replaceChildren();
+  el('emptyEvents').hidden=el('shield').hidden=true;
+  el('kitNotice').hidden=true;
   notice('');
   for(const k of ['host','guest','upstream']){
     put(k+'Badge','待确认');el(k+'Badge').className='';put(k+'Hint','等待服务重新连接。');
@@ -267,7 +314,7 @@ async function refresh() {
     const response=await fetch('/api/state',{cache:'no-store',signal:AbortSignal.timeout(4500)});
     const s=await response.json();
     if (closed) return;
-    if(!response.ok || s.mode!=='web-dns-v1')throw Error();
+    if(!response.ok || !validSnapshot(s) || !s.token)throw Error();
     if(before===serial){
       const reconnect=!connected;
       token=s.token;connected=true;syncing=false;render(s,reconnect);
@@ -319,12 +366,19 @@ async function action(key, extra={}) {
     }
     const result=await r.json();
     if(n!==serial)return;
-    if(result.state){connected=true;render(result.state);}
-    if(!result.state && ['stop','start','switch-mode','pause-traffic'].includes(key))disconnected();
+    if(result.state){
+      if(!validSnapshot(result.state))throw Error();
+      const reconnect=!connected;
+      connected=true;render(result.state,reconnect);
+    }else if(['stop','start','switch-mode','pause-traffic'].includes(key))throw Error();
+    if(key==='stop' && result.ok && (result.state.status.online || result.state.status.running)){
+      notice('锁网结果未确认，入口仍在运行。请立即重试锁网。',true);
+      return {ok:false,message:'入口仍在运行，请立即重试锁网。'};
+    }
     const check=result.state?.verification?.upstream;
     const verify=['start','probe'].includes(key);
     const stage=verify && check?.message===result.message ? check?.failedStage : null;
-    const receipt=verify && result.state && !result.state.verification.guest.ok;
+    const receipt=(verify || key==='guest') && result.state && !result.state.verification.guest.ok;
     if(!result.ok || key!=='pause-traffic')notice(result.message,!result.ok,stage,receipt);
     if(result.ok&&key==='quit'){closed=true;connected=false;put('status','网关已锁定');put('link','服务已退出');put('exit','未出网');}
     return result;
@@ -523,6 +577,7 @@ function renderDraft() {
   el('double').setAttribute('aria-pressed', String(two));
   const label = hop => hop.scheme.selectedOptions[0].textContent;
   put('proxyPath', '宿主网关 → '+label(first)+(two?' → '+label(second):'')+' → 互联网');
+  proxyControls();
 }
 
 function setMode(two) {
@@ -544,8 +599,10 @@ function proxyControls() {
   const live = state.status.online || state.status.running;
   const saving=pending==='save';
   const busy = pending || syncing || state.status.busy || state.modeSwitch?.busy;
-  const blocked = !connected || closed || changed || live || busy;
-  const fresh = state.verification.guest.ok;
+  const unavailable = !state.kernel?.available && draft.first.scheme.value==='mihomo';
+  el('missingKernel').hidden=!missingKernel();
+  const blocked = !connected || closed || changed || live || busy || unavailable;
+  const fresh = receiptValid();
   el('proxyLock').hidden=!live && !starting() && !state.modeSwitch?.busy && !saving && connected;
   el('proxyLock').disabled=!token || closed || pending==='stop';
   el('saveOnly').disabled=blocked;
@@ -556,7 +613,8 @@ function proxyControls() {
   put('proxyState',!connected || closed ? '控制台未连接，暂时无法保存。' :
     saving ? (draft.testing ? '正在检查隔离和出口，测试通过后保存…' : '正在保存，请稍候…') :
     changed ? '配置已在其他页面更改。请关闭并重新打开。' :
-    live ? (state.modeSwitch?.paused?'来宾已暂停。保存前请先点「立即断网」。':'在线可编辑。请先断网，再保存。') :
+    unavailable ? '请换用完整包，或手动选择外部代理协议。' :
+    live ? (state.modeSwitch?.paused?'来宾已暂停。保存前请先点「立即锁网」。':'在线可编辑。请先锁网，再保存。') :
     busy ? '正在检查，请稍候…' :
     !fresh ? '可先保存。测试前请导入有效回执。' : '网关已锁定，测试不会开启出网。');
 }

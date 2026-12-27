@@ -32,6 +32,7 @@ function render(s){
   token=s.token || token;
   form.hidden=!d;
   el('link').textContent='●　控制台已连接';
+  el('link').dataset.connected='true';
   controls(s.busy);
   notice(s.message);
   if(s.busy)timer=setTimeout(refresh,900);
@@ -39,6 +40,7 @@ function render(s){
 function retry(){
   controls(true);
   el('link').textContent='●　控制台未连接';
+  el('link').dataset.connected='false';
   notice('尚未确认当前状态，正在重新连接。请保持虚拟网线断开。',true);
   timer=setTimeout(refresh,2500);
 }
@@ -81,6 +83,7 @@ async function send(key,extra={}){
     }
     if(result.state || result.mode)render(result.state || result);
     else await refresh();
+    if(detect && r.ok && result.ok && !form.hidden && !ip.disabled)ip.focus();
     if(!closed && (!r.ok || !result.ok)){
       if(detect){form.hidden=true;controls(state.busy || !!timer);}
       notice(result.message || '未能完成，请检查虚拟机及 VMnet1 后重试。',true);

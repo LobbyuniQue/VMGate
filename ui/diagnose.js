@@ -38,6 +38,7 @@ const diagnosticsPanel = (() => {
     const waiting = pending === 'probe';
     $('fault-retry').lastElementChild.textContent = waiting ? '正在复测…' : '复测已保存链路';
     $('fault-test-help').textContent = !connected ? '服务连接恢复后可以复测。'
+      : missingKernel() ? '此链路缺少独立内核。请改用完整包，或在出网链路中选择外部代理。'
       : dirty ? '请先保存或撤销草稿，再复测已保存的配置。'
       : 'HTTPS 测试目标为 example.com，沿用已保存的代理链。各阶段耗时可能重叠。' +
         (isOnline() ? '复测失败将锁定网关。' : '复测不会开启网关。');
@@ -138,9 +139,9 @@ const diagnosticsPanel = (() => {
     }
     if (!visible) return;
     $('fault-lock').disabled = !connected || !canStop() || !token || ['quit','stop'].includes(pending);
-    $('fault-retry').disabled = !writable || busy || dirty || !token;
+    $('fault-retry').disabled = !writable || busy || dirty || !token || missingKernel();
     $('fault-scope').textContent = !connected ? '本地服务失联，当前状态待确认。' :
-      (isOnline() ? '网关在线' : canStop() ? '等待确认锁定' : '网关已锁定') + ' · 来宾请求和宿主机复测分别显示。';
+      (gatewayPending() ? '入口状态待确认' : isOnline() ? '网关在线' : '网关已锁定') + ' · 来宾请求和宿主机复测分别显示。';
     probe();
     recent();
   }

@@ -385,3 +385,167 @@ test('RC4 online state prevents network actions and leaves immediate lock availa
   assert(await p.evaluate(()=>window.locked));
   assert.equal(calls.length,1);
 });
+
+const {matrix,checkLayout}=require('./ui_layout.cjs');
+
+test('Shared library at four sizes, keyboard inspection, selective entry signals and no automatic changes',async t=>{
+  const signals=[
+    ['dialTimeout','入口拨号超时'],['tcpPending','尚未确认 TCP 建立'],['tcpConnected','宿主已观测到 TCP 建连'],
+    ['quicTimeout','QUIC 建链超时'],['notObserved','未观测到入口事件'],['adapterReady','已观测到出站就绪'],
+    ['PRIVATE_RAW','']
+  ];
+  const rows=[
+    sample(1,{name:'东京 · 示例 A',favorite:true,last:{ok:true,ms:124,exit:'SG',total:380,at:stamp}}),
+    sample(2,{name:'法兰克福 · 示例 B',country:'DE',type:'vless',last:{ok:true,ms:165,exit:'SG',total:495,at:stamp}}),
+    sample(3,{name:'新加坡 · 示例 C',country:'SG',type:'hysteria2',last:{ok:false,reason:'第一跳超时',failedStage:'firstHop',failureCode:'timeout',entrySignal:'quicTimeout',at:stamp}}),
+    sample(4,{name:'巴黎 · 示例 D',country:'FR',type:'ss'}),
+    sample(5,{name:'洛杉矶 · 示例 E',country:'US',type:'tuic'}),
+    sample(6,{name:'域名节点 · 示例 F',country:'',address:'',domain:true}),
+  ];
+  const sources=[{name:'模拟来源',id:'sample',members:rows.map(n=>n.id),remote:true,updated:stamp}];
+  const {p,calls,state}=await panel(t,{native:true,nodes:rows,options:{sources,fixedRisk:false,saved:true}});
+  const panels=['#n-dialog','.n-head','.n-nav','.n-content','.n-actions','.n-filters','.n-row','.n-foot'];
+  await matrix(p,'nodes',panels,['#n-add','#n-close','#n-search','#n-test','#n-resolve','[aria-label="选用 东京 · 示例 A"]','#n-via']);
+  state.nodes=signals.map(([entrySignal],i)=>sample(i+1,{
+    name:i===0?'Long-Node-'.repeat(12):'演示 '+i,
+    last:{ok:false,reason:'第一跳超时',failedStage:'firstHop',failureCode:'timeout',transport:'tcp',at:stamp,
+      entrySignal,timingsMs:{entryTcp:37,PRIVATE_RAW:88888}}}));
+  await p.click('#n-refresh');
+  await idle(p);
+  await p.setViewportSize({width:320,height:640});
+  await checkLayout(p,panels,['#n-test','#n-toggle-filters']);
+  for(const [i,[signal,label]] of signals.entries()){
+    await p.locator('button.n-ms').nth(i).focus();
+    await p.keyboard.press('Enter');
+    assert((await p.innerText('#n-confirm')).includes(label));
+    await p.click('.n-measurements summary');
+    assert.match(await p.innerText('#n-confirm'),/入口 TCP 建连观测上限[\s\S]*37 ms/);
+    assert.doesNotMatch(await p.innerText('#n-confirm'),/PRIVATE_RAW|88888/);
+    await checkLayout(p,['#n-dialog','#n-content','#n-confirm','.n-meter'],['.n-measurements summary']);
+    const [download]=await Promise.all([p.waitForEvent('download'),press(p,'导出脱敏报告')]);
+    const data=fs.readFileSync(await download.path(),'utf8');
+    assert.doesNotMatch(data,/192\.0\.2\.|PRIVATE_RAW|88888|Long-Node|演示/);
+    const report=JSON.parse(data);
+    assert.equal(report.entrySignal,label?signal:undefined);
+    assert.deepEqual(report.timingsMs,{entryTcp:37});
+    await press(p,'返回节点');
+    assert(await p.locator('button.n-ms').nth(i).evaluate(node=>document.activeElement===node));
+  }
+  await p.click('#n-close');
+  assert.match(await p.innerText('#n-return'),/关闭网页不会锁网/);
+  assert(!calls.some(c=>c.op==='select'));
+});
+
+test('Library migration requires an offline preview, explicit consent and fresh checks after import',async t=>{
+  let outcome='success';
+  const migration={added:1,duplicates:2,sources:1,conflicts:1,clearedPins:1,skipped:3};
+  const {p,calls,state}=await panel(t,{native:true,options:{migrateAvailable:true},reply:(body,s)=>{
+    if(body.op==='migrate-preview') {
+      assert.deepEqual(Object.keys(body).sort(),['op','revision','token']);
+      return {proposal:'preview-only',migration:outcome==='repeat'?{...migration,added:0,sources:0,clearedPins:0}:migration};
+    }
+    if(body.op==='confirm') {
+      assert.equal(body.proposal,'preview-only');
+      if(outcome==='failure') return {ok:false,message:'写入失败，请重新核对。'};
+      s.nodes=[sample(1,{country:'',address:'',domain:true})];
+      s.sources=[{id:'migrated',name:'已导入的来源',members:[s.nodes[0].id],remote:false,updated:stamp}];
+      return s;
+    }
+  }});
+  await p.setViewportSize({width:320,height:640});
+  await press(p,'从预览版导入');await idle(p);
+  assert.match(await p.innerText('#n-confirm'),/重复条目[\s\S]*不迁移测速成绩[\s\S]*冲突来源[\s\S]*重新解析/);
+  assert.equal(await p.evaluate(()=>document.activeElement.tagName),'H3');
+  assert.equal(await p.locator('#n-confirm dd').count(),6);
+  await checkLayout(p,['#n-confirm','.n-meter'],['#n-confirm .n-primary']);
+  await press(p,'取消');
+  await p.click('#n-refresh');await idle(p);
+  assert.deepEqual(calls.map(r=>r.op),['list','migrate-preview','discard','list']);
+  assert.equal(state.nodes.length,0);
+  await p.click('#n-tab-sources');
+  await p.locator('#n-migrate').evaluate(b=>{b.click();b.click();});
+  await idle(p);
+  await p.locator('#n-confirm .n-primary').evaluate(b=>{b.click();b.click();});
+  await idle(p);
+  assert.equal(calls.filter(c=>c.op==='migrate-preview').length,2);
+  assert.equal(calls.filter(c=>c.op==='confirm').length,1);
+  assert.match(await p.innerText('#n-status'),/重新核对地址/);
+  assert(await p.isVisible('#n-resolve'));
+  assert.equal(await p.locator('button.n-ms').count(),0);
+  const before=structuredClone(state);
+  outcome='repeat';
+  await p.click('#n-tab-sources');
+  await press(p,'从预览版导入');await idle(p);
+  assert.match(await p.innerText('#n-confirm'),/没有可新增/);
+  assert.equal(await p.locator('#n-confirm .n-primary').count(),0);
+  await press(p,'返回');
+  outcome='failure';
+  await press(p,'从预览版导入');await idle(p);
+  await press(p,'确认导入');await idle(p);
+  assert.match(await p.innerText('#n-status'),/写入失败/);
+  assert.deepEqual(state,before);
+  assert(!calls.some(c=>c.op==='select'));
+  assert(await p.isHidden('#n-confirm'));
+  state.online=true;
+  await p.click('#n-refresh');await idle(p);
+  await p.click('#n-tab-sources');
+  assert(await p.isHidden('#n-migrate'));
+  state.online=false;
+  state.migrateAvailable=false;
+  await p.click('#n-refresh');await idle(p);
+  assert(await p.isHidden('#n-migrate'));
+});
+
+test('Synthetic library workflow from empty import through resolve, cancellation and reselect',async t=>{
+  let unblock;
+  const pending=sample(1,{name:'示例入口',address:'',country:'',domain:true});
+  const {p,calls}=await panel(t,{options:{saved:true,fixedRisk:false},reply:async(body,s)=>{
+    switch(body.op){
+      case 'prepare': return {proposal:'batch',preview:{source:'one',name:'本地导入',skipped:{},accepted:1,added:1,pending:1,removed:0,examples:[pending]}};
+      case 'confirm':
+        if(body.proposal==='batch'){
+          s.nodes=[pending];s.sources=[{id:'one',name:'导入来源',remote:false,members:[pending.id],updated:stamp}];
+        }else{
+          assert.equal(body.proposal,'candidate');
+          assert.deepEqual(body.choices,[{id:pending.id,address:'192.0.2.80'}]);
+          Object.assign(pending,{address:'192.0.2.80',country:'JP'});
+        }
+        return s;
+      case 'resolve-preview': return {proposal:'candidate',groups:[{ids:[pending.id],candidates:[{address:'192.0.2.80',country:'JP'}]}]};
+      case 'progress': return {total:1,done:0,success:0,failed:0,active:[pending.id]};
+      case 'test-batch':
+        if(!unblock) {
+          await new Promise(resolve=>{unblock=resolve;});
+          return {...s,nodes:[{...pending,last:{ok:true,ms:9999,at:stamp}}],progress:{total:1,success:1}};
+        }
+        pending.last={ok:true,at:stamp,ms:88,exit:'SG'};
+        return {...s,progress:{total:1,success:1}};
+      case 'cancel':unblock();return {ok:true};
+      case 'select':return {selected:pending};
+    }
+  }});
+  assert(await p.isVisible('#n-start'));
+  await press(p,'订阅链接');
+  assert.equal(await p.inputValue('#n-via'),'saved');
+  await p.fill('#n-url','https://example.invalid/nodes');
+  await p.locator('#n-prepare').evaluate(b=>{b.click();b.click();});
+  await idle(p);
+  await press(p,'确认导入');await idle(p);
+  await p.click('#n-resolve');await idle(p);
+  await press(p,'确认地址 1 条');await idle(p);
+  await p.locator('#n-test').evaluate(b=>{b.click();b.click();});
+  await p.locator('.n-testing').waitFor();
+  assert(await p.isVisible('#n-progress') && await p.isDisabled('#n-refresh'));
+  await p.click('#n-cancel');await idle(p);
+  assert.match(await p.innerText('#n-status'),/已停止/);
+  assert.equal(await p.locator('button.n-ms').count(),0);
+  await p.click('#n-test');await idle(p);
+  assert.match(await p.innerText('#n-rows'),/88 ms/);
+  await p.locator('[aria-label="选用 示例入口"]').evaluate(b=>{b.click();b.click();});
+  await p.waitForFunction(()=>window.selected);
+  assert.equal(await p.evaluate(()=>window.selected),pending.id);
+  assert.deepEqual(await p.evaluate(()=>window.draft),fixed);
+  assert.deepEqual(calls.map(r=>r.op).filter(op=>op!=='progress'),
+    ['list','prepare','confirm','resolve-preview','confirm','test-batch','cancel','list','test-batch','select']);
+  for(const body of calls.filter(r=>r.op==='test-batch')) assert.deepEqual(body.fixed,fixed);
+});

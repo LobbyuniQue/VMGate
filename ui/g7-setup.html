@@ -3,15 +3,17 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>接入虚拟机 · VMGate G7</title><link rel="stylesheet" href="/g7.css">
+<link rel="stylesheet" href="/nodes.css">
 <script src="/g7-setup.js" defer></script>
 </head>
 <body class="setup">
-<header><div><b><span class="mark">∨/</span> VMGate</b><span>G7 双模式 · v1.5-rc.7</span><span id="link">连接控制台中</span></div></header>
-<main>
+<a class="skip-link" href="#main">跳到主内容</a>
+<header><div><b><span class="vm-mark" aria-hidden="true"><i></i><i></i><i></i></span>VMGate</b><span class="build">G7 双模式 · v1.5-rc.7</span><span id="link" role="status">连接控制台中</span></div></header>
+<main id="main" tabindex="-1">
   <section class="route">
-    <small>VMWARE　/　VMnet1　/　G7</small>
+    <small>G7 双模式　/　首次接入</small>
     <h1>接入 Windows 虚拟机</h1>
-    <p>这里只创建 G7 专用配置，不会开启网关。进入控制台后再设置上游代理。</p>
+    <p>本页只创建 G7 配置。进入控制台后，再配置链路并验证开启。</p>
     <svg viewBox="0 0 164 68" aria-hidden="true">
       <rect x="2" y="12" width="54" height="38" rx="6"/><path d="M19 59h20M29 50v9"/>
       <path d="M66 32h34" stroke-dasharray="2 6"/>
@@ -20,15 +22,16 @@
     </svg>
   </section>
   <article>
-    <div class="row">
-      <div><small>01</small><h2>准备目标虚拟机</h2></div>
-      <button id="detect" disabled>识别虚拟机</button>
-    </div>
-    <p>仅启动要接入的虚拟机。保留一张网卡，选择「仅主机 · VMnet1」，<b>断开虚拟网线</b>。</p>
-    <p>请勿与日用机同时接入 VMnet1。从 G6 升级时，请保留来宾原有的防火墙恢复信息。</p>
+    <div class="step-title"><small>01</small><h2>准备目标虚拟机</h2></div>
+    <ul class="prerequisites">
+      <li>仅启动要接入的虚拟机。请勿与日用机同时接入 VMnet1。</li>
+      <li>保留一张网卡，选择「仅主机 · VMnet1」，<b>断开虚拟网线</b>。</li>
+      <li>从 G6 升级时，请保留来宾原有的防火墙恢复信息。</li>
+    </ul>
+    <button id="detect" disabled>识别虚拟机</button>
     <div id="notice" role="status" hidden></div>
     <form id="enroll" autocomplete="off" hidden>
-      <small>02</small><h2>核对来宾和网络</h2>
+      <div class="step-title"><small>02</small><h2>核对来宾和网络</h2></div>
       <div class="setup-fields">
         <div>目标虚拟机<strong id="vm"></strong></div>
         <div>宿主 VMnet1 地址 / 前缀<strong id="gateway"></strong></div>

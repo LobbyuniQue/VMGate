@@ -189,7 +189,7 @@ test('a surviving listener keeps the emergency lock available', async t => {
   const p = await open();
   await p.click('nav a[href="#overview"]');
   assert.match(await p.innerText('#state-badge'),/待确认/);
-  assert.match(await p.innerText('#power'),/立即锁定/);
+  assert.equal((await p.innerText('#power')).trim(),'立即锁网');
   await p.click('#power');
   await idle(p);
   assert.equal(requests.at(-1).action,'stop');
@@ -1782,4 +1782,210 @@ test('RC2 HTTP proxy login opens credentials and validates before review', async
   assert.equal(previews[0].draft.secondHop.scheme,'http-basic');
   assert.doesNotMatch(await p.innerText('#dialog-body'),/fake-user|fake-secret/);
   assert.deepEqual(requests,[]);
+});
+
+const {matrix,checkLayout}=require('./ui_layout.cjs');
+
+async function goTo(page,name) {
+  await page.click('nav [href="#'+name+'"]');
+  await page.waitForSelector('#'+name+':visible');
+}
+async function followWithKeyboard(page,selector,target) {
+  await page.focus(selector);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(css=>document.activeElement.matches(css),target);
+  const visible=await page.evaluate(()=>{
+    const node=document.activeElement;
+    const r=node.getBoundingClientRect();
+    return getComputedStyle(node).outlineStyle!=='none' &&
+      r.top>=document.querySelector('.topbar').getBoundingClientRect().bottom &&
+      r.bottom<=innerHeight+1;
+  });
+  assert(visible,'Focused control must be visible and outlined: '+target);
+}
+
+test('G6 overview and diagnosis at four sizes, one-click lock, keyboard-first hop, receipt and region guidance',async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  state.identity.name='网络测试 · Windows 11';
+  state.identity.live=true;
+  state.health.linkActive=state.health.heartbeatActive=true;
+  state.config.secondHop={scheme:'socks5',host:'192.0.2.3',port:1080};
+  state.verification.upstream.result.exitCountry='SG';
+  state.events=[
+    {action:'deny',level:'warning',message:'目标域名属于已封锁地区 · blocked.example.cn',stage:'policy',time:'2026-12-12T09:12:45+08:00'},
+    {action:'error',level:'error',message:'上游代理未响应 · files.example.org',stage:'secondHop',time:'2026-12-12T09:12:21+08:00'}
+  ];
+  const p=await open('2026-12-12T09:12:48+08:00');
+  await goTo(p,'overview');
+  const shell=['.shell','.sidebar','nav','.topbar','main'];
+  const overview=[...shell,'#overview','.gateway-sheet','.gateway-facts','#overview-checks','.protection-panel'];
+  const diagnose=[...shell,'#diagnose','.fault-trace','.fault-grid','.fault-case','.fault-log','#fault-list'];
+  const actions=['#power','#quick-audit','#quick-harden','#quick-kit','#quick-attest','#quick-route','#quick-probe','#region-toggle','#relay-detail summary'];
+  await matrix(p,'g6-overview',overview,actions);
+  assert.match(await p.innerText('#overview-title'),/Windows 11/);
+  assert.equal(await p.innerText('#overview-protection'),'实时监测');
+  assert.equal(await p.innerText('#overview-policy'),'已开启');
+  await p.focus('#power');
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(()=>!pending && !fetching && !isOnline());
+  assert.equal(state.status.running,false);
+  assert.deepEqual(requests.map(item=>item.action),['stop']);
+
+  state.verification.upstream={ok:false,failedStage:'firstHop',failureCode:'timeout',message:'第一跳连接超时，未能建立代理连接。',timingsMs:{firstHop:3500,total:3520}};
+  await p.evaluate(()=>refresh());
+  await goTo(p,'diagnose');
+  const repairs=['#fault-lock','#fault-retry','#fault-probe .repair-link','#fault-selection .repair-link'];
+  await matrix(p,'g6-diagnosis',diagnose,repairs);
+  await p.setViewportSize({width:320,height:640});
+  await followWithKeyboard(p,'#fault-probe .repair-link','#up-host');
+  await goTo(p,'diagnose');
+  await followWithKeyboard(p,'#fault-selection .repair-link','#relay-detail summary');
+  assert(await p.isVisible('#database-status'));
+  assert.equal(await p.getAttribute('#region-toggle','aria-checked'),'true');
+  state.identity.name='VMGate-Windows-11-'.repeat(10);
+  state.events[0].message='目标域名已拒绝 · '+'repeated.'.repeat(22)+'example.cn';
+  state.verification.guest={ok:false,message:'来宾回执无效，请重新导入。'};
+  state.verification.upstream.message='第一跳超时 · '+'very-long-proxy-name'.repeat(12);
+  await p.evaluate(()=>refresh());
+  for(const width of [320,650,651,820,821,1050]) {
+    await p.setViewportSize({width,height:640});
+    await checkLayout(p,[...overview,'.route-diagram','.flow'],['#power','#quick-attest','#quick-probe']);
+  }
+  await p.setViewportSize({width:320,height:640});
+  await followWithKeyboard(p,'[data-step=guest] [data-help]','#attest');
+  await goTo(p,'diagnose');
+  await checkLayout(p,diagnose,repairs);
+  assert.deepEqual(requests.map(item=>item.action),['stop']);
+});
+
+test('G6 follows the three setup actions to a manual start, checks protection, rules and the live connection, then locks once',async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  state.status.online=state.status.running=false;
+  state.verification={host:{ok:false},guest:{ok:false},upstream:{ok:false}};
+  const p=await open();
+  const calls=[];
+  for (const [action,step] of [['audit','host'],['guest','guest'],['probe','upstream']]) {
+    await p.route('**/api/'+action,route=>{
+      calls.push(action);
+      state.verification[step]={ok:true};
+      return route.fulfill({json:{ok:true,state}});
+    });
+  }
+  await p.route('**/api/kit',route=>{
+    calls.push('kit');
+    return route.fulfill({contentType:'application/zip',body:'G6 mock deployment'});
+  });
+  await p.setViewportSize({width:390,height:800});
+  await goTo(p,'overview');
+  assert(await p.isDisabled('#power'));
+  await p.click('#quick-audit');await idle(p);
+  const [download]=await Promise.all([p.waitForEvent('download'),p.click('#quick-kit')]);
+  assert.equal(download.suggestedFilename(),'VMGate-Guest.zip');
+  await idle(p);
+  const [picker]=await Promise.all([p.waitForEvent('filechooser'),p.click('#quick-attest')]);
+  await picker.setFiles({name:'VMGate-Receipt.json',mimeType:'application/json',buffer:Buffer.from('{"schema":1}')});
+  await p.waitForFunction(()=>!pending && !fetching && state.verification.guest.ok);
+  assert(await p.isDisabled('#power'));
+  await p.click('#quick-probe');await idle(p);
+  assert.deepEqual(calls,['audit','kit','guest','probe']);
+  assert.equal(await p.locator('#overview [data-phase=done]').count(),3);
+  assert(!state.status.online);
+  await p.click('#power');await idle(p);
+  assert(state.status.online);
+  assert.equal(await p.innerText('#overview-policy'),'已开启');
+  await goTo(p,'domain-rules');
+  await p.waitForSelector('#custom-rows tr');
+  assert.match(await p.innerText('#custom-rows'),/docs\.example\.com/);
+  await goTo(p,'monitor');
+  await p.waitForSelector('.watch-row');
+  assert.match(await p.innerText('#watch-rows'),/blocked\.example\.cn/);
+  await p.click('#watch-lock');await idle(p);
+  assert(!state.status.online);
+  assert.deepEqual(requests.map(item=>item.action),['start','stop']);
+});
+
+test('G6 Lite keeps an existing managed route locked while a user edits an external draft and cancels',async t=>{
+  const {open,state,requests}=await mock(t);
+  labFixture(state);
+  state.kernel={available:false};
+  state.config.upstream={scheme:'mihomo',host:'192.0.2.1',nodeType:'trojan',port:443,username:''};
+  state.config.secondHop={scheme:'socks5',host:'192.0.2.3',port:1080};
+  const source=structuredClone(state.config);
+  const p=await open();
+  await p.setViewportSize({width:320,height:640});
+  await goTo(p,'overview');
+  for (const id of ['power','quick-probe']) assert(await p.isDisabled('#'+id),id);
+  assert.match(await p.innerText('#setup-issue'),/完整包.*外部代理/);
+  await followWithKeyboard(p,'#setup-issue','#up-source');
+  assert.equal(await p.inputValue('#up-source'),'mihomo');
+  assert(await p.isVisible('#kernel-warning'));
+  assert(await p.isDisabled('#open-library'));
+  await p.selectOption('#up-source','external');
+  await p.fill('#up-port','8080');
+  assert.equal(await p.inputValue('#hop-host'),'192.0.2.3');
+  assert.equal(await p.inputValue('#hop-port'),'1080');
+  assert(await p.isEnabled('#up-host') && await p.isEnabled('#save'));
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.inputValue('#up-source'),'external');
+  await checkLayout(p,['main','#route','.route-grid','.hop-card'],['#up-source','#up-port','#undo']);
+  await p.click('#undo');
+  assert.equal(await p.inputValue('#up-source'),'mihomo');
+  await goTo(p,'diagnose');
+  assert(await p.isDisabled('#fault-retry'));
+  assert.match(await p.innerText('#fault-test-help'),/完整包/);
+  assert.deepEqual(state.config,source);
+  assert.deepEqual(requests,[]);
+});
+
+test('G6 malformed acknowledgments never claim a successful lock or start, recovery reads fresh status',async t=>{
+  const {open,state,traffic,requests}=await mock(t);
+  monitorFixture(state,traffic);
+  const p=await open();
+  await p.setViewportSize({width:320,height:640});
+  await goTo(p,'overview');
+  let stops=0;
+  await p.route('**/api/stop',route=>{
+    stops++;
+    return route.fulfill({json:{ok:true,message:'网关已锁定。'}});
+  });
+  await p.route('**/api/state',r=>r.abort());
+  await p.click('#power');await idle(p);
+  assert.equal(stops,1);
+  const unknown=async()=>{
+    assert.equal(await p.innerText('#state-badge'),'状态未知');
+    assert.equal(await p.innerText('#overview-protection'),'待确认');
+    assert(await p.isDisabled('#power'));
+    assert.doesNotMatch(await p.innerText('main'),/网关在线|已锁定|已开启|已匹配|已通过|已连接本地服务/);
+    await checkLayout(p,['.shell','.topbar','main','#overview','.gateway-facts'],['#power']);
+  };
+  await unknown();
+  await p.unroute('**/api/state');
+  state.status.online=false;
+  await p.evaluate(()=>refresh());
+  assert.match(await p.innerText('#state-badge'),/待确认/);
+  await goTo(p,'monitor');
+  assert.doesNotMatch(await p.innerText('#monitor'),/网关已锁定/);
+  await goTo(p,'diagnose');
+  assert.match(await p.innerText('#fault-scope'),/待确认/);
+  await goTo(p,'overview');
+  await p.unroute('**/api/stop');
+  await p.click('#power');await idle(p);
+  assert.equal(await p.innerText('#state-badge'),'网关已锁定');
+  assert.deepEqual(requests.map(item=>item.action),['stop']);
+  await p.route('**/api/start',r=>r.fulfill({json:{ok:true,state,message:'网关已开启。'}}));
+  await p.click('#power');await idle(p);
+  assert.equal(await p.innerText('#state-badge'),'网关已锁定');
+  assert.match(await p.innerText('#notice'),/未确认网关开启/);
+  await p.unroute('**/api/start');
+  await p.route('**/api/start',r=>r.fulfill({json:{ok:true,message:'网关已开启。'}}));
+  await p.route('**/api/state',r=>r.fulfill({json:{...state,status:{}}}));
+  await p.click('#power');await idle(p);
+  await unknown();
+  await p.unroute('**/api/state');
+  state.status.online=state.status.running=true;
+  await p.evaluate(()=>refresh());
+  assert.equal(await p.innerText('#state-badge'),'网关在线');
+  assert.equal((await p.innerText('#power')).trim(),'立即锁网');
 });

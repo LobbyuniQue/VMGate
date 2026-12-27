@@ -369,3 +369,144 @@ test('G7 pairing wizard resyncs without dropping edits or quitting the paired co
   await page.locator('#quickStart').waitFor();
   assert.equal(await page.locator('#quit').count(),0);
 });
+
+const {matrix,checkLayout}=require('./ui_layout.cjs');
+
+function g7Live(){
+  const s=locked();
+  s.vm='网络测试 · Windows 11';
+  s.lastLock=null;
+  s.verification.host.checks=[{label:'专用入口',ok:true}];
+  s.verification.upstream={ok:true,message:'双跳出口验证通过。'};
+  s.remaining=742;
+  Object.assign(s.status,{online:true,running:true,active:3,pulses:18,pulseAfterDueMs:318,
+    pulseMs:642,dnsReused:6,exitCountry:'SG'});
+  Object.assign(s.modeSwitch,{active:'transparent',helperActive:true,canPause:true});
+  s.health={linkIntervalMs:50,heartbeat:2,heartbeatValidFor:5};
+  s.events=['透明网关已开启。','双跳出口核验通过。','已导入 G7 来宾回执。','已核对 VMnet1 宿主隔离。']
+    .map((message,i)=>({time:'2026-12-24T10:0'+(8-i)+':10',message,level:'info',action:'system'}));
+  return s;
+}
+
+test('G7 setup and console at four sizes, pairing, verified mode changes and expired receipt',async t=>{
+  let s={mode:'g7-setup',revision:'setup',busy:false,token:'test'};
+  const posts=[];
+  const p=await panel(t,()=>s,(action,body)=>{
+    posts.push(action);
+    if(action==='/api/detect-g7'){
+      s.detected={name:'网络测试 · Windows 11',gateway:'192.168.99.1',prefix:24,suggestedIp:'192.168.99.2'};
+    }else if(action==='/api/enroll-g7'){
+      assert.equal(body.guestIp,'192.168.99.2');
+      s=g7Live();
+      s.status.online=s.status.running=false;
+      s.modeSwitch.active=null;
+      s.verification.guest={ok:false};
+      s.remaining=0;
+      s.events=[];
+    }else if(action==='/api/guest'){
+      assert.equal(body.receipt.schema,7);
+      s.verification.guest={ok:true};
+      s.remaining=742;
+    }else if(action==='/api/start'){
+      assert(s.verification.guest.ok && s.remaining>0);
+      s=g7Live();
+    }else if(action==='/api/switch-mode'){
+      assert(s.modeSwitch.paired);
+      s.modeSwitch.active=s.modeSwitch.selected=body.mode;
+    }else assert.fail('unexpected operation '+action);
+    return {json:{ok:true,message:'模拟操作完成。',state:s}};
+  },()=>s.mode==='g7-setup');
+  await p.locator('#detect:enabled').waitFor();
+  await p.focus('#detect');
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(()=>document.activeElement.id==='guestIp');
+  await matrix(p,'g7-setup',['header','main','.route','article','#enroll','.setup-fields'],['#detect','#guestIp','#confirmGuest','#quit']);
+  await p.fill('#guestIp','192.168.99.1');
+  await p.click('#confirmGuest');
+  assert.equal(await p.locator('#guestIp').evaluate(input=>input.validity.valid),false);
+  assert.deepEqual(posts,['/api/detect-g7']);
+  await p.fill('#guestIp','192.168.99.2');
+  await p.click('#confirmGuest');
+  await p.locator('#nextStep').waitFor();
+  await p.click('#nextStep');
+  assert.equal(await p.evaluate(()=>document.activeElement.id),'upload');
+  assert(await p.isDisabled('[data-action=start]'));
+  const fileChooser=p.waitForEvent('filechooser');
+  await p.keyboard.press('Enter');
+  await (await fileChooser).setFiles({name:'VMGate-Receipt.json',mimeType:'application/json',buffer:Buffer.from('{"schema":7}')});
+  await p.click('#quickStart');
+  await p.locator('#status[data-state=online]').waitFor();
+  await p.reload();
+  await p.locator('#status[data-state=online]').waitFor();
+  const panels=['header','main','.route','.path','.workspace','.checklist','.activity','article'];
+  await matrix(p,'g7-console',panels,['#stop','#modeProxy','#hops','#pauseTraffic','#helperOpen','[data-action=quit]']);
+  for(const [id,label] of [['#modeProxy','系统代理'],['#modeTransparent','透明网关']]){
+    await p.focus(id);
+    await p.keyboard.press('Enter');
+    await p.waitForFunction(label=>document.querySelector('#modeStatus').textContent==='使用中 · '+label,label);
+    assert.equal(await p.getAttribute(id,'aria-pressed'),'true');
+    assert(s.modeSwitch.paired);
+  }
+  s.status.online=s.status.running=false;
+  s.modeSwitch.active=null;
+  s.verification.guest.ok=false;
+  s.remaining=0;
+  s.lastLock={message:'回执到期',action:'lock',level:'warning',lockReason:'receiptExpired'};
+  s.vm='Long-Guest-'.repeat(18);
+  await p.setViewportSize({width:320,height:640});
+  await p.evaluate(()=>refresh());
+  assert(await p.isDisabled('[data-action=start]') && await p.isHidden('#quickStart'));
+  await p.focus('#showReceiptSteps');
+  await p.keyboard.press('Enter');
+  assert(await p.locator('#receiptHelp summary').evaluate(e=>document.activeElement===e && getComputedStyle(e).outlineStyle!=='none'));
+  await checkLayout(p,panels,['#stop','#upload']);
+  assert.deepEqual(posts,['/api/detect-g7','/api/enroll-g7','/api/guest','/api/start','/api/switch-mode','/api/switch-mode']);
+});
+
+test('G7 one-click lock, unconfirmed response, offline state and authoritative recovery',async t=>{
+  let s=g7Live();
+  s.kernel={available:true,running:true};
+  s.proxy.upstream={scheme:'mihomo',nodeType:'trojan',host:'192.0.2.1',port:443};
+  const posts=[];
+  const page=await panel(t,()=>s,action=>{
+    posts.push(action);
+    s=null;
+    return {json:{ok:true,message:'网关已锁定'}};
+  });
+  await page.locator('#status[data-state=online]').waitFor();
+  await page.click('#stop');
+  await page.locator('#status[data-state=unknown]').waitFor();
+  assert.match(await page.innerText('#status'),/未知/);
+  assert.doesNotMatch(await page.innerText('main'),/网关在线|已锁定|运行中|已通过|已断网/);
+  s=locked();
+  s.lastLock=null;
+  await page.evaluate(()=>refresh());
+  await page.locator('#status[data-state=locked]').waitFor();
+  assert.match(await page.innerText('#status'),/已锁定/);
+  s.status={};
+  await page.evaluate(()=>refresh());
+  assert.match(await page.innerText('#status'),/未知/);
+  assert.deepEqual(posts,['/api/stop']);
+});
+
+test('G7 Lite guards saved kernel route while external settings remain a local draft',async t=>{
+  const s=locked();
+  s.kernel={available:false};
+  s.proxy.upstream={scheme:'mihomo',nodeType:'trojan',host:'192.0.2.1',port:443};
+  s.verification.upstream={ok:true};
+  s.lastLock=null;
+  const original=structuredClone(s.proxy);
+  const p=await panel(t,()=>s,()=>assert.fail('no automatic migration or writes'));
+  await p.locator('#nextStep').waitFor();
+  assert.match(await p.innerText('#guard'),/完整包.*外部代理/);
+  assert(await p.isDisabled('[data-action=start]') && await p.isDisabled('[data-action=probe]'));
+  await p.click('#nextStep');
+  assert(await p.isVisible('#missingKernel') && await p.isDisabled('#saveTest') && await p.isDisabled('#saveOnly'));
+  await p.selectOption('#first-scheme','http');
+  await p.fill('#first-port','8888');
+  assert(await p.isEnabled('#saveOnly'));
+  await p.keyboard.press('Escape');
+  await p.click('#hops');
+  assert.equal(await p.inputValue('#first-scheme'),'mihomo');
+  assert.deepEqual(s.proxy,original);
+});
