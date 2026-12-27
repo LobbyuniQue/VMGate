@@ -12,47 +12,93 @@ using System.Windows.Forms;
 [assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.7")]
 
 class VMGateLauncher {
-    static Button Choice(string title, string detail, int top, DialogResult result) {
-        var button = new Button {
-            Text = title + "\n" + detail, AccessibleName = title, AccessibleDescription = detail,
-            TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(15, 0, 0, 0),
-            Left = 24, Top = top, Width = 456, Height = 74, FlatStyle = FlatStyle.Flat,
-            ForeColor = Color.FromArgb(12, 75, 64), BackColor = Color.White,
-            DialogResult = result, Cursor = Cursors.Hand, UseMnemonic = false
-        };
-        button.FlatAppearance.BorderColor = Color.FromArgb(179, 209, 200);
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(224, 246, 237);
-        return button;
+    // A single native button per route keeps click, Enter, Space and screen-reader
+    // behavior identical across the entire row, including both lines of text.
+    sealed class ModeChoice : Button {
+        readonly DesktopLayout ui;
+        readonly string mode, title, detail;
+        internal ModeChoice(DesktopLayout layout,string code,string name,string description,DialogResult result) {
+            ui=layout;
+            mode=code; title=name; detail=description;
+            AccessibleName=code+"  "+name;
+            AccessibleDescription=detail;
+            Text=AccessibleName+"\n"+detail;
+            UseMnemonic=false;
+            Cursor=Cursors.Hand;
+            FlatStyle=FlatStyle.Flat;
+            DialogResult=result;
+        }
+        protected override void OnPaint(PaintEventArgs e) {
+            bool hovering=ClientRectangle.Contains(PointToClient(Cursor.Position));
+            Color fill=hovering || Focused ? DesktopLayout.Tint : DesktopLayout.Paper;
+            e.Graphics.Clear(fill);
+            ControlPaint.DrawBorder(e.Graphics,ClientRectangle,Focused?DesktopLayout.Accent:DesktopLayout.Line,
+                ButtonBorderStyle.Solid);
+            int x=ui.Px(120);
+            var align=TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine;
+            using(var key=ui.Face(18,true))
+            using(var heading=ui.Face(16,true))
+            using(var info=ui.Face(14)) {
+                TextRenderer.DrawText(e.Graphics,mode,key,new Rectangle(0,0,x,Height),
+                    DesktopLayout.Accent,align|TextFormatFlags.HorizontalCenter);
+                TextRenderer.DrawText(e.Graphics,title,heading,new Rectangle(x,ui.Px(10),Width-x-ui.Px(40),ui.Px(26)),
+                    DesktopLayout.Ink,align);
+                TextRenderer.DrawText(e.Graphics,detail,info,new Rectangle(x,ui.Px(36),Width-x-ui.Px(40),ui.Px(24)),
+                    DesktopLayout.Muted,align);
+            }
+            int tip=Width-ui.Px(22), y=Height/2, d=ui.Px(5);
+            using(var pen=new Pen(DesktopLayout.Accent,ui.Px(2))) {
+                e.Graphics.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                e.Graphics.DrawLines(pen,new Point[]{new Point(tip-d,y-d),new Point(tip,y),new Point(tip-d,y+d)});
+            }
+            if(Focused) ControlPaint.DrawFocusRectangle(e.Graphics,
+                Rectangle.Inflate(ClientRectangle,-ui.Px(4),-ui.Px(4)),DesktopLayout.Ink,fill);
+        }
     }
 
-    internal static Form Selector() {
-        var form = new Form { Text = "VMGate  ·  v" + Application.ProductVersion, ClientSize = new Size(504, 420),
-            BackColor = Color.FromArgb(244, 248, 247), ForeColor = Color.FromArgb(21, 49, 46),
-            StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false, Font = new Font("Microsoft YaHei UI", 10F),
-            AutoScaleMode = AutoScaleMode.None };
-        form.SuspendLayout();
-        form.Controls.Add(new Label { Text = "打开哪个控制台？", AutoSize = true,
-            Font = new Font(form.Font.FontFamily, 16F, FontStyle.Bold), Left = 20, Top = 19 });
-        form.Controls.Add(new Label { Text = "已有来宾请选原模式。新虚拟机可选免 Guest。", AutoSize = true,
-            Left = 22, Top = 59 });
-        form.Controls.Add(Choice("G6    经典代理", "独立预览档案，管理白名单和来宾系统代理。", 97, DialogResult.OK));
-        form.Controls.Add(Choice("G7    双模式", "VMware VMnet1，可切换透明网关与系统代理。", 181, DialogResult.Yes));
-        form.Controls.Add(Choice("免 Guest    独立网页网关", "VMware 单网卡免安装。只转发网页，其他网卡不受保护。", 265, DialogResult.Retry));
-        form.Controls.Add(new Label { Text = "切换前先锁定并退出原网关。选择入口不会迁移配置。\nG6 和 G7 需要管理员权限核验宿主防火墙。",
-            AutoSize = true, Left = 22, Top = 354, ForeColor = Color.FromArgb(65, 90, 87) });
-        form.KeyPreview = true;
-        form.KeyDown += delegate(object sender, KeyEventArgs e) {
-            if (e.KeyCode == Keys.Escape) form.DialogResult = DialogResult.Cancel;
+    internal static Form Selector() { return Selector(DesktopLayout.Current()); }
+    internal static Form Selector(DesktopLayout ui) {
+        var form=new Form();
+        ui.Window(form,"VMGate  ·  v"+Application.ProductVersion,632,404);
+        ui.Brand(form,20);
+        ui.Txt(form,"选择控制台",166,18,260,36,18,DesktopLayout.Ink,true);
+        ui.Txt(form,"v"+Application.ProductVersion,434,20,174,32,14,DesktopLayout.Muted)
+            .TextAlign=ContentAlignment.MiddleRight;
+        ui.Txt(form,"已有部署请沿用原模式。切换前先锁网并退出原网关。",24,60,584,26,15,DesktopLayout.Muted);
+        ui.Place(form,new ModeChoice(ui,"G6","经典代理","管理来宾系统代理、应用和域名白名单。",DialogResult.OK),24,98,584,70);
+        ui.Place(form,new ModeChoice(ui,"G7","双模式","在 VMware VMnet1 上切换透明网关与系统代理。",DialogResult.Yes),24,178,584,70);
+        ui.Place(form,new ModeChoice(ui,"免 Guest","单网卡网页网关","来宾无需安装。仅转发网页，其他网卡不受保护。",DialogResult.Retry),24,258,584,70);
+        ui.Txt(form,"选择入口不会迁移配置。G6 与 G7 需要管理员权限核验防火墙。",24,344,584,34,14,DesktopLayout.Muted);
+        form.KeyPreview=true;
+        form.KeyDown+=delegate(object sender,KeyEventArgs e) {
+            if(e.KeyCode==Keys.Escape) {form.DialogResult=DialogResult.Cancel;e.Handled=true;}
         };
-        // The selector is created at runtime. Scale after adding the controls
-        // so the window and its buttons use the same design dimensions.
-        using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) {
-            float scale = graphics.DpiX / 96F;
-            form.Scale(new SizeF(scale, scale));
-        }
         form.ResumeLayout();
         return form;
+    }
+
+    // Both installation flavors have the same executable. Reject mixed trees
+    // before UAC or worker launch. Unmarked development builds retain discovery.
+    internal static bool HasKernel(string root) {
+        var app=Path.Combine(root,"app");
+        string lite=Path.Combine(app,"VMGate-Lite.txt"), full=Path.Combine(app,"VMGate-Full.txt");
+        string kernel=Path.Combine(app,"components","mihomo.exe");
+        bool isLite=File.Exists(lite), isFull=File.Exists(full);
+        if(!isLite && !isFull) return File.Exists(kernel);
+        const string invalid="安装文件不完整或混用了 Lite 与完整版。请修复安装，或把所需版本重新解压到空目录。";
+        string marker=isLite?lite:full, expected=isLite?"VMGate Lite\n":"VMGate Full\n";
+        if((isFull && isLite) || new FileInfo(marker).Length!=expected.Length || File.ReadAllText(marker)!=expected)
+            throw new InvalidDataException(invalid);
+        if(isLite) {
+            if(Directory.Exists(Path.Combine(app,"components")) || Directory.Exists(Path.Combine(app,"yaml")) ||
+               File.Exists(Path.Combine(app,"node_panel.py")) || File.Exists(Path.Combine(app,"ui","nodes.html")))
+                throw new InvalidDataException(invalid);
+        } else {
+            foreach(string name in new[]{"components/mihomo.exe","components/LICENSE-mihomo.txt",
+                     "yaml/__init__.py","yaml/LICENSE","node_panel.py","ui/nodes.html"})
+                if(!File.Exists(Path.Combine(app,name))) throw new InvalidDataException(invalid);
+        }
+        return isFull;
     }
 
     // Keep the exact executables used in firewall application filters. The G7
@@ -93,6 +139,7 @@ class VMGateLauncher {
     static int Main(string[] args) {
         if (!ValidArguments(args)) return 87;
         try {
+            HasKernel(AppDomain.CurrentDomain.BaseDirectory);
             bool g7 = args.Length > 0 && args[0] == "--g7";
             bool agentless = args.Length > 0 && args[0] == "--agentless";
             if (args.Length == 0) {

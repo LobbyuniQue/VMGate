@@ -70,6 +70,7 @@
 !/tests/smoke_rules.cjs
 !/tests/*.test.cjs
 !/tests/G7SwitchTests.cs
+!/tests/NativeWindowsTests.cs
 **/__pycache__/
 **/*.pyc
 **/*.json
