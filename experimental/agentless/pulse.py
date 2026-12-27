@@ -4,6 +4,7 @@ import time
 
 import core
 import link_guard
+import strict_upstream
 
 
 # Leave time to complete both authenticated hops under the original deadlines.
@@ -13,6 +14,104 @@ FIRST_MARGIN = .20
 MIN_FIRST_MARGIN = .04
 SECOND_MARGIN = 2.0
 PREPARE_PAUSE = .25
+
+
+class Prepared:
+    """A single, one-use SOCKS authentication for the next control check.
+
+    Only for the explicitly transported TLS node. The first-hop clock runs
+    independently of the exit check. No CONNECT, TLS or exit vote is staged.
+    """
+    def __init__(self, live, guard):
+        self.live, self.guard = live, guard
+        self.pending = self.timer = None
+        self.first = None
+
+    def close(self):
+        if self.timer:
+            self.timer.cancel()
+        if self.pending and not self.pending.done():
+            self.pending.cancel()
+
+    def _fail(self, stage, code):
+        if self.live.closed:
+            return
+        if self.live.link_failure:
+            self.live.link_failure(self.live, stage, code)
+        else:
+            self.live.cancel()
+
+    def _ack(self):
+        stamp = time.monotonic()
+        if self.live.closed:
+            raise core.KernelLost()
+        if self.first is not None and stamp >= self.first + link_guard.HOP_SILENCE:
+            raise TimeoutError
+        if self.timer:
+            self.timer.cancel()
+        self.first = stamp
+        self.timer = asyncio.get_running_loop().call_later(
+            link_guard.HOP_SILENCE, self._fail, "firstHop", "timeout")
+
+    def start(self):
+        if self.live.closed or self.pending is not None or not callable(self.guard):
+            raise core.Denied("心跳准备状态已失效")
+        self.pending = asyncio.create_task(self._authenticate())
+        self.pending.add_done_callback(self._finished)
+
+    def _finished(self, task):
+        # Even a preparation failure during the previous exit check is terminal.
+        if task.cancelled():
+            self._fail("secondHop", "timeout")
+        elif error := task.exception():
+            code = ("auth" if isinstance(error, core.ProxyAuthDenied) else
+                    "timeout" if isinstance(error, TimeoutError) else "network")
+            self._fail(getattr(error, "gateway_stage", "secondHop"), code)
+
+    async def _authenticate(self):
+        # The preparatory leg has no listener or traffic and cannot renew a
+        # probe. Hand ownership to this exact live session before returning.
+        leg = core.Session(self.live.config)
+        leg.countries, leg.guard_token = self.live.countries, self.guard
+        try:
+            async with asyncio.timeout(link_guard.HOP_SILENCE):
+                reader, writer = await core._open_chain(leg, None, on_first=self._ack)
+            leg.writers.remove(writer)
+            self.live.keep(writer)
+            return reader, writer, self.first
+        finally:
+            leg.cancel()
+
+    async def verify(self, probe, stats):
+        if (self.live.closed or self.pending is None or self.live.config is not probe.config
+                or self.live.countries is not probe.countries or probe.pulse_due is None):
+            raise core.HeartbeatError("unverified", "firstHop")
+        stats["started"] += 1
+        address = core._public_ip(core.RESOLVER_IP, probe.countries)
+        async with core._hop_window(probe, "secondHop"):
+            reader, writer, first = await self.pending
+            self.pending = None
+            self.live.writers.remove(writer)
+            probe.keep(writer)
+            previous = probe.pulse_hops.get("firstHop")
+            if first is None or (previous is not None and not previous < first < previous + link_guard.HOP_SILENCE):
+                raise core.HeartbeatError("timeout", "firstHop")
+            probe.pulse_hops["firstHop"] = first
+            while (delay := probe.pulse_due - time.monotonic()) > 0:
+                await asyncio.sleep(delay)
+            core._check_chain(probe)
+            if not await asyncio.to_thread(probe.config.local_core.owns_port):
+                raise core.KernelLost()
+            now = time.monotonic()
+            if self.live.closed or now >= first + link_guard.HOP_SILENCE:
+                raise core.HeartbeatError("timeout", "firstHop")
+            prior = probe.pulse_hops.get("secondHop")
+            if (now >= probe.pulse_due + link_guard.HEARTBEAT_TIMEOUT
+                    or prior is not None and now >= prior + link_guard.HOP_SILENCE):
+                raise core.HeartbeatError("timeout", "secondHop")
+            self.start()
+            await strict_upstream.socks5_finish(reader, writer, address, 443)
+        return await core._exit_response(probe, core.InnerTLS(reader, writer, core.TRACE_NAME))
 
 
 def schedule(verified, previous_start):

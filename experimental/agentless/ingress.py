@@ -444,6 +444,9 @@ class SwitchEngine(web.WebEngine):
         # preflight. There is no shared pool or cached result across starts.
         session.dns_idle = {}
         session.traffic = SwitchTraffic()
+        if (getattr(session.config.local_core, "has_entry_transport", False) is True
+                and session.config.second and session.config.second.scheme == "socks5" and self._session is session):
+            session.pulse_prepare = pulse.Prepared(session, self.link_failure)
         result = await super()._verify(session)
         # Binding the adapter and returning to the owner can take time. These
         # are not additional proofs of the exit.
@@ -451,6 +454,9 @@ class SwitchEngine(web.WebEngine):
         return result
 
     def _heartbeat_exit(self, session):
+        live = self._session
+        if live is not None and live.pulse_prepare is not None:
+            return live.pulse_prepare.verify(session, self.pulse_stats)
         return pulse.verify(session, self.pulse_stats)
 
     def _can_forward(self, session, peer):

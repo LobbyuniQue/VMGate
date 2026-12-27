@@ -362,6 +362,10 @@ class FirstHop:
     def alive(self):
         return not self.closed.is_set() and self.proc is not None and self.proc.poll() is None
 
+    @property
+    def has_entry_transport(self):
+        return self._entry_transport is not None
+
     def owns_port(self):
         try:
             return (self.alive() and _owners(self.port) == ((socket.inet_aton(HOST), self.proc.pid),)
