@@ -1129,13 +1129,15 @@ def _probe_reason(exc):
 
 
 async def _probe_target(session, target, addr):
-    # An opted-in switch can warm its first control stream during the last
-    # preflight. A method response doesn't grant a lease or open the guest.
-    options = {"on_greeting": session.pulse_prepare.start} if session.pulse_prepare else {}
-    reader, writer = await _tunnel(session, addr, 443, **options)
+    reader, writer = await _tunnel(session, addr, 443)
     try:
         tls = InnerTLS(reader, writer, target)
         await tls.request(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        # Start the first control stream only after the authenticated target
+        # request. Its hop clock must not include the preceding CONNECT and TLS.
+        # The response and a separate exit check are still required for access.
+        if session.pulse_prepare is not None:
+            session.pulse_prepare.start()
         status, _ = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
         match = re.fullmatch(rb"HTTP/1\.[01] ([23][0-9]{2})(?: .*)?", status)
         if not match:

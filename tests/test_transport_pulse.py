@@ -109,6 +109,45 @@ class PreparedPulse(unittest.IsolatedAsyncioTestCase):
     async def beat(self, due=None):
         return await self.engine._heartbeat(self.live.guard_token, due or time.monotonic())
 
+    async def preflight(self, request):
+        async def tunnel(session, addr, port, *, on_greeting=None):
+            if on_greeting is not None:
+                on_greeting()
+            return object(), session.keep(output_stream())
+
+        async def headers(*args):
+            self.assertIsNotNone(self.slot.pending)
+            await self.slot.pending
+            self.assertFalse(self.sent or self.trace.called)
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+
+        with patch.object(core, "_tunnel", tunnel), patch.object(core, "InnerTLS") as tls:
+            tls.return_value.request = request
+            tls.return_value.until = headers
+            return await core._probe_target(self.live, "example.com", "8.8.8.8")
+
+    async def test_target_tls_cannot_consume_the_first_control_stream_clock(self):
+        async def delayed_request(data):
+            self.assertTrue(data.startswith(b"HEAD "))
+            await asyncio.sleep(.09)
+            self.assertFalse(self.live.closed)
+            self.assertIsNone(self.slot.first)
+
+        with patch.object(pulse.link_guard, "HOP_SILENCE", .05):
+            self.assertEqual(await self.preflight(delayed_request), 200)
+            self.assertIsNotNone(self.slot.first)
+            self.assertEqual(self.auth.await_count, 1)
+            self.assertFalse(self.live.pulse_hops or self.sent)
+
+    async def test_failed_preflight_tls_never_begins_pulse_preparation(self):
+        async def reject(data):
+            raise core.Denied("tls")
+
+        with self.assertRaises(core.Denied):
+            await self.preflight(reject)
+        self.assertIsNone(self.slot.pending)
+        self.assertFalse(self.sent or self.live.writers)
+
     async def test_one_new_stream_per_check_never_sends_connect_early(self):
         self.slot.start()
         await self.slot.pending
