@@ -150,6 +150,7 @@ dialog.n-panel {--n-ink:var(--vm-ink);--n-mid:var(--vm-muted);--n-accent:var(--v
 .n-empty b{color:var(--n-ink);font-size:19px}
 .n-empty p{line-height:1.75}
 .n-form{max-width:620px;display:grid;gap:15px;margin:6px auto 10px;overflow-wrap:anywhere}
+#n-import{row-gap:12px}
 .n-form label{display:grid;gap:7px;font-weight:600;font-size:14px}
 .n-form input,.n-form textarea{font-weight:400;width:100%}
 .n-source-fields{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr))}

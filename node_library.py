@@ -47,7 +47,7 @@ def protocol(node):
     return node["type"]
 
 
-def measurement_scope(data, fixed, *, create=False):
+def measurement_scope(data, fixed, *, create=False, transport_session=None):
     """Bind results to the effective relay, including retained credentials.
 
     Both the random key and the opaque tag stay in the encrypted library. A
@@ -60,6 +60,10 @@ def measurement_scope(data, fixed, *, create=False):
     if "measurementKey" not in data:
         return None
     values = [fixed.get(k, "") for k in ("scheme", "host", "port", "username", "password")]
+    # Preserve all existing default-route tags. An explicitly supplied local
+    # transport is ephemeral and its ranking must expire with that session.
+    if transport_session is not None:
+        values.append(transport_session)
     return hashlib.blake2s(json.dumps(values).encode(), key=bytes.fromhex(data["measurementKey"]),
                            digest_size=16).hexdigest()
 

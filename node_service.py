@@ -93,6 +93,14 @@ def _candidates(answers, countries):
     return candidates
 
 
+def _resolution_denial(exc):
+    if isinstance(exc, core.BlockedRegion):
+        region = {"CN": "中国大陆（CN）", "HK": "香港（HK）", "MO": "澳门（MO）"}.get(exc.country)
+        if region:
+            return f"入口解析到{region}，已按地区规则拒绝整组。"
+    return "包含非公网、受限或地区未知的地址，已拒绝整组。"
+
+
 def _counts(total=0):
     return dict(total=total, done=0, success=0, failed=0, active=[])
 
@@ -135,7 +143,9 @@ def probe_reason(exc, diagnostics=None):
 
 
 class NodeService:
-    def __init__(self, root=None, db_path=None):
+    def __init__(self, root=None, db_path=None, *, entry_transport=None):
+        self._entry_transport = entry_transport
+        self._transport_session = secrets.token_hex(16) if entry_transport is not None else None
         self.library = node_library.Library(root)
         self.db_path = db_path or geodb.path_for(Path(__file__).resolve().parent)
         self._cache = self._pending = self._active = self._progress = None
@@ -195,6 +205,9 @@ class NodeService:
                 counts["done"] += len(ids)
                 counts["success" if success else "failed"] += len(ids)
 
+    def _measurement_scope(self, data, relay, *, create=False):
+        return node_library.measurement_scope(data, relay, create=create, transport_session=self._transport_session)
+
     def _view(self, data, cfg, p, stamp, online):
         info = dict(token=stamp, online=online, fixedReady=False, fixedRisk=False,
                     migrateAvailable=not online and self.library.preview_source() is not None,
@@ -217,7 +230,7 @@ class NodeService:
                     kind = node_library.protocol(up["node"]) if mihomo.enabled(saved) else up["scheme"]
                     info["savedPeer"] = dict(id="saved", name="已保存的第一跳", type=kind,
                                              address=up["host"], port=up["port"])
-        return dict(self.library.view(data, node_library.measurement_scope(data, relay)), **info)
+        return dict(self.library.view(data, self._measurement_scope(data, relay)), **info)
 
     def _route(self, cfg, data, ident, fixed, countries):
         try:
@@ -258,8 +271,8 @@ class NodeService:
                     answers = tuple(await core._resolve(session, host))
                 group["candidates"] = _candidates(answers, session.countries)
                 accepted[host] = (tuple(ids), answers)
-            except core.PolicyDenied:
-                group["reason"] = "包含非公网、受限或地区未知的地址，已拒绝整组。"
+            except core.PolicyDenied as exc:
+                group["reason"] = _resolution_denial(exc)
             except PublicError:
                 group["reason"] = "没有可用的境外 IPv4。"
             except (ValueError, OSError, asyncio.IncompleteReadError):
@@ -272,7 +285,8 @@ class NodeService:
     async def _exchange(self, token, route, countries, op, value):
         task = asyncio.current_task()
         loop = asyncio.get_running_loop()
-        kernel = (mihomo.FirstHop(on_certificate_error=lambda: loop.call_soon_threadsafe(task.cancel))
+        kernel = (mihomo.FirstHop(on_certificate_error=lambda: loop.call_soon_threadsafe(task.cancel),
+                                  entry_transport=self._entry_transport)
                   if mihomo.enabled(route) else None)
         with self._mutex:
             self._check(token)
@@ -332,13 +346,13 @@ class NodeService:
             raise PublicError(CANCELLED) from None
         except subscriptions.DownloadError as exc:
             raise PublicError(str(exc)) from None
-        except core.PolicyDenied:
+        except core.PolicyDenied as exc:
             if op == "test":
                 return dict(ok=False, reason="入口未通过链路策略检查", failedStage="firstHop",
                             failureCode="policy", timingsMs={})
             if op in ("prepare", "update"):
                 raise PublicError("订阅域名或解析结果未通过地区检查，已停止下载。") from None
-            raise PublicError("解析结果包含受限地址，未修改节点。") from None
+            raise PublicError(_resolution_denial(exc) + "未修改节点。") from None
         except core.ProbeError as exc:
             diagnostics = core.probe_diagnostics(session, exc)
             reason = probe_reason(exc, diagnostics)
@@ -371,7 +385,7 @@ class NodeService:
 
     def _measure(self, token, route, countries):
         self._check(token)
-        hint = _route_hint(route)
+        hint = _route_hint(route) if self._entry_transport is None else "unknown"
         result = asyncio.run(self._exchange(token, route, countries, "test", None))
         self._check(token)
         return dict(result, routeHint=hint)
@@ -450,7 +464,7 @@ class NodeService:
 
         relay = _fixed(cfg, fixed, countries)
         _check_trust(p, relay)
-        tag = node_library.measurement_scope(data, relay, create=True)
+        tag = self._measurement_scope(data, relay, create=True)
         by_ip = {}
         for row in rows:
             by_ip.setdefault(row.get("pin") or row["node"]["server"], []).append(row["id"])
@@ -581,7 +595,7 @@ class NodeService:
                            else asyncio.run(self._exchange(token, route, countries, op, value)))
                 self._check(token)
                 if op == "test":
-                    tag = node_library.measurement_scope(data, route["secondHop"], create=True)
+                    tag = self._measurement_scope(data, route["secondHop"], create=True)
                     node_library.remember(item, dict(content, at=int(time.time())), tag)
                 elif op == "resolve":
                     self.library.pin(data, ident, content, countries)

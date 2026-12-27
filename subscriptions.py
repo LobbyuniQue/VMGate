@@ -67,6 +67,7 @@ def _yaml(text):
 
 
 def _items(text):
+    """Return untrusted records and whether the body is a plain list of URIs."""
     lines = [line.strip() for line in text.splitlines()
              if line.strip() and not line.lstrip().startswith(("#", ";"))]
     if text.startswith(("{", "[")):
@@ -75,7 +76,7 @@ def _items(text):
         except (ValueError, RecursionError):
             raise PublicError("JSON 格式无效或有重复字段。") from None
     elif lines and re.match(r"(?i)^[a-z][a-z0-9+.-]{0,18}://", lines[0]):
-        return lines
+        return lines, True
     else:
         value = _yaml(text)
     if isinstance(value, dict):
@@ -84,7 +85,7 @@ def _items(text):
         value = value.get("proxies", value.get("outbounds", [value] if "type" in value else None))
     if not isinstance(value, list):
         raise PublicError(INVALID)
-    return value
+    return value, False
 
 
 def _singbox(raw):
@@ -111,10 +112,16 @@ def _singbox(raw):
             raise ValueError
         node.update(obfs=obfs["type"], **{"obfs-password": obfs["password"]})
     tls = raw.pop("tls", {})
-    if isinstance(tls, dict) and tls.pop("insecure", False) is not False:
-        raise node_import.InsecureTLS
     if not isinstance(tls, dict) or tls.pop("disable_sni", False) is not False:
         raise ValueError
+    insecure = tls.pop("insecure", False)
+    if insecure is not False:
+        if (insecure is not True or target not in ("trojan", "hysteria2")
+                or tls.get("enabled") is not True or not tls.get("server_name")):
+            raise node_import.InsecureTLS
+        # Same untrusted flag as Clash. Only parse(force_verify=True) may
+        # convert it, after all transport and TLS options have been checked.
+        node["skip-cert-verify"] = True
     if tls or target in ("trojan", "vless", "tuic", "hysteria2"):
         node["tls"] = tls.pop("enabled", target in ("tuic", "hysteria2"))
         if "server_name" in tls:
@@ -220,14 +227,15 @@ def _content(text):
     if not isinstance(text, str) or len(text.encode()) > MAX_BYTES:
         raise PublicError("单次导入最多 512 KiB。")
     text = text.removeprefix("\ufeff").strip()
-    if text and re.fullmatch(r"[A-Za-z0-9+/_=\s-]+", text):
+    encoded = re.fullmatch(r"[A-Za-z0-9+/_=\s-]+", text) is not None
+    if encoded:
         try:
             text = node_import._decode("".join(text.split())).removeprefix("\ufeff").strip()
         except ValueError:
             raise PublicError(INVALID) from None
     if not text or "\x00" in text:
         raise PublicError(INVALID)
-    return text
+    return text, encoded
 
 
 def _notice(name):
@@ -235,8 +243,11 @@ def _notice(name):
 
 
 def parse(text, countries, *, format="auto", force_verify=False, invalid_reasons=None):
+    uri_bundle = False
     if format == "auto":
-        items = _items(_content(text))
+        decoded, encoded = _content(text)
+        items, uri_list = _items(decoded)
+        uri_bundle = force_verify is True and encoded and uri_list
     else:
         if not isinstance(text, str) or len(text.encode()) > MAX_BYTES:
             raise PublicError("单次导入最多 512 KiB。")
@@ -250,8 +261,11 @@ def parse(text, countries, *, format="auto", force_verify=False, invalid_reasons
             if isinstance(item, dict) and _notice(item.get("name", item.get("tag"))):
                 skipped["notice"] += 1
                 continue
-            entry = _normalise_fields(item)
-            # Only Clash TCP/TLS and QUIC profiles with a known certificate name.
+            if uri_bundle and isinstance(item, str) and re.match(r"(?i)^(?:trojan|hy2|hysteria2)://", item):
+                entry = node_import.subscription_uri(item)
+            else:
+                entry = _normalise_fields(item)
+            # Only supported subscription entries with a known certificate name.
             # A source cannot turn this on. The canonical node never contains a
             # skip toggle, and the same strict parser is used at pin/save/start.
             upgraded = (force_verify is True and isinstance(entry, dict)
@@ -288,7 +302,7 @@ def parse(text, countries, *, format="auto", force_verify=False, invalid_reasons
     if invalid_reasons is not None:
         invalid_reasons.update(failures)
     if not accepted:
-        hint = " 可勾选「改用强制验签」重试兼容的 Clash 配置。" if skipped["insecure"] and not force_verify else ""
+        hint = " 可勾选「改用强制验签」重试兼容的 Trojan 或 Hysteria2 订阅。" if skipped["insecure"] and not force_verify else ""
         if failures:
             labels = {"endpoint": "地址或端口", "protocol": "协议", "transport": "传输",
                       "tls": "证书或 ALPN", "extension": "额外参数", "other": "节点格式或认证"}
@@ -327,7 +341,7 @@ def _decode_body(data, encoding, media):
             raise DownloadError("订阅压缩数据不完整、包含多段或超过 512 KiB。") from None
     try:
         text = data.decode("utf-8-sig")
-        normalized = _content(text)
+        normalized, _ = _content(text)
     except (UnicodeError, PublicError):
         raise DownloadError("订阅正文无法识别。请检查链接与有效期，或使用本地配置。") from None
     # A few providers mark YAML or base64 as HTML. Accept data, never

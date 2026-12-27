@@ -79,14 +79,53 @@ def check_route(cfg, countries):
     return node, relay
 
 
-def _payload(node, relay, port, user, password, diagnostics=False):
-    # A single literal outbound, no provider, group, API, or automatic fallback.
+class EntryTransport:
+    """Opt-in from the embedding host only. Never parsed from a profile or URL.
+
+    One exact TLS node over a previously authenticated local CONNECT listener.
+    This is not an alternative gateway route or a selectable proxy group.
+    """
+    __slots__ = ("_node", "_owner", "_port", "_user", "_password")
+
+    def __init__(self, upstream, owner, node):
+        import core
+        self._node = node_import.parse(node)
+        if (self._node["type"] != "trojan" or not self._node.get("sni") or "network" in self._node
+                or upstream.get("scheme") != "http" or upstream.get("host") != HOST
+                or not upstream.get("password") or not core._credentials(upstream)
+                or type(owner) is not int or owner <= 0):
+            raise ValueError("前置传输需要指定的 TLS 节点与可核验的本机认证入口。")
+        self._owner, self._port = owner, core._port(upstream.get("port"))
+        self._user, self._password = upstream["username"], upstream["password"]
+        if not self.available():
+            raise ValueError("前置传输的监听身份无效。")
+
+    def available(self):
+        try:
+            return _owners(self._port) == ((socket.inet_aton(HOST), self._owner),)
+        except (OSError, link_guard.Unavailable, ValueError):
+            return False
+
+    def adapter(self, node, port):
+        if node != self._node or port == self._port or not self.available():
+            raise ValueError("前置传输的节点或本机监听已变化，拒绝启动。")
+        return dict(name="VMGATE-TRANSPORT", type="http", server=HOST, port=self._port,
+                    username=self._user, password=self._password, udp=False)
+
+
+def _payload(node, relay, port, user, password, diagnostics=False, *, entry_transport=None):
+    # A single permitted route, no provider, group, API, or automatic fallback.
     # Even a client with the per-run password can only CONNECT to this one relay.
     peer = ipaddress.ip_address(relay.address)
     if node["type"] == "socks5" and "sni" in node:
         # The pinned SOCKS adapter exposes name-cert-verify, not HTTP's sni.
         node = dict(node)
         node["name-cert-verify"] = node.pop("sni")
+    proxies = [dict(node, name="VMGATE", udp=False)]
+    if entry_transport is not None:
+        adapter = entry_transport.adapter(node, port)
+        proxies[0]["dialer-proxy"] = adapter["name"]
+        proxies.append(adapter)
     match = f"AND,((NETWORK,TCP),(DST-PORT,{relay.port}),(IP-CIDR,{peer}/{peer.max_prefixlen},no-resolve)),VMGATE"
     return json.dumps({
         "port": port, "allow-lan": False, "bind-address": HOST, "mode": "rule",
@@ -94,7 +133,7 @@ def _payload(node, relay, port, user, password, diagnostics=False):
         "tun": {"enable": False}, "dns": {"enable": False}, "sniffer": {"enable": False},
         "find-process-mode": "off", "ipv6": peer.version == 6, "geo-auto-update": False,
         "profile": {"store-selected": False, "store-fake-ip": False},
-        "proxies": [dict(node, name="VMGATE", udp=False)], "rules": [match, "MATCH,REJECT"]
+        "proxies": proxies, "rules": [match, "MATCH,REJECT"]
     }, separators=(",", ":")).encode()
 
 
@@ -235,7 +274,8 @@ def _owners(port):
 
 class FirstHop:
     """One disposable process per activation or offline probe. Never restarted."""
-    def __init__(self, *, on_certificate_error=None):
+    def __init__(self, *, on_certificate_error=None, entry_transport=None):
+        self._entry_transport = entry_transport
         self._on_certificate_error = on_certificate_error
         self.transport = None
         self.certificate_issue = None
@@ -348,9 +388,14 @@ class FirstHop:
     def alive(self):
         return not self.closed.is_set() and self.proc is not None and self.proc.poll() is None
 
+    @property
+    def has_entry_transport(self):
+        return self._entry_transport is not None
+
     def owns_port(self):
         try:
             return (self.alive() and _owners(self.port) == ((socket.inet_aton(HOST), self.proc.pid),)
+                    and (self._entry_transport is None or self._entry_transport.available())
                     and self.alive())
         except (OSError, link_guard.Unavailable, ValueError):
             return False
@@ -368,9 +413,10 @@ class FirstHop:
                 raise OSError
             user, secret = secrets.token_hex(12), secrets.token_hex(24)
             diagnostics = self._on_certificate_error is not None
-            if diagnostics and self.transport != "quic":
+            if diagnostics and self.transport != "quic" and self._entry_transport is None:
                 self._entry_peer = (ipaddress.ip_address(node["server"]), node["port"])
-            data = _payload(node, relay, self.port, user, secret, diagnostics)
+            data = _payload(node, relay, self.port, user, secret, diagnostics,
+                            entry_transport=self._entry_transport)
             with self._lock:
                 if self.closed.is_set() or self.proc:
                     raise OSError
@@ -405,7 +451,11 @@ class FirstHop:
         raise ValueError(FAILED)
 
     def _watch(self, lost):
-        self.proc.wait()
+        if self._entry_transport is None:
+            self.proc.wait()
+        else:
+            while self.alive() and self._entry_transport.available():
+                self.closed.wait(.25)
         if not self.closed.is_set():
             lost()
 
