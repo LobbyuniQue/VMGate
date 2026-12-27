@@ -85,10 +85,19 @@ test('RC4 initial guidance, incomplete relay, URL barrier and keyboard control',
   assert.match(await p.innerText('#n-start'),/公网 IPv4/);
   await p.click('#n-add');
   await p.click('#n-mode-url');
+  await p.click('#n-advanced summary');
+  assert(await p.isVisible('#n-verify-help'));
+  assert.match(await p.innerText('#n-verify-help'),/Clash、Base64 和 sing-box/);
+  assert(!await p.isChecked('#n-verify'));
+  await p.check('#n-verify');
+  assert(await p.isChecked('#n-verify'));
+  await p.uncheck('#n-verify');
   await p.fill('#n-url','https://provider.invalid/token=PRIVATE_URL');
   assert(await p.isDisabled('#n-prepare'));
   assert.match(await p.innerText('#n-guide'),/第二跳/);
   await sizes(p,'no-route');
+  assert(await p.locator('#n-prepare').evaluate(el=>el.getBoundingClientRect().bottom <=
+    document.getElementById('n-content').getBoundingClientRect().bottom));
   await press(p,'本地导入');
   assert.equal(await p.inputValue('#n-url'),'');
   assert(await p.isEnabled('#n-prepare'));
@@ -204,7 +213,7 @@ test('RC4 checked candidate review, rejected addresses, scoped relay consent and
     reply:(body,state)=>{
       if(body.op==='resolve-preview') return {proposal:'candidate',groups:[
         {ids:[nodes[1].id,nodes[2].id],candidates:[{address:'192.0.2.80',country:'JP'},{address:'192.0.2.81',country:'US'}]},
-        {ids:[nodes[3].id],candidates:[],reason:'未通过地区检查'}]};
+        {ids:[nodes[3].id],candidates:[],reason:'入口解析到香港（HK），已按地区规则拒绝整组。'}]};
       if(body.op==='confirm') {
         nodes[1]=sample(2,{domain:true,address:body.choices[0].address,country:'US'});
         return state;
@@ -214,7 +223,7 @@ test('RC4 checked candidate review, rejected addresses, scoped relay consent and
   await p.click('#n-resolve');
   assert.match(await p.innerText('.n-trust'),/本机代理.*上游/);
   await trust(p);await idle(p);
-  assert.match(await p.innerText('#n-confirm'),/未通过地区检查/);
+  assert.match(await p.innerText('#n-confirm'),/香港（HK）.*拒绝整组/);
   assert.equal(await p.locator('#n-confirm select').count(),2);
   await p.locator('#n-confirm select').first().selectOption('192.0.2.81');
   await p.locator('#n-confirm select').nth(1).selectOption('');
@@ -365,12 +374,14 @@ test('RC5 entry observations are scoped to the local TCP stack and export only p
     await p.locator('button.n-ms').nth(i).click();
     const info=await p.innerText('#n-confirm');
     assert.equal(info.includes('宿主已观测到 TCP 建连'),i===0);
+    assert.equal(info.includes('远端入口仍未确认'),i===0);
+    assert.equal(info.includes('直连、经代理还是被拦截'),i===0);
     assert.doesNotMatch(info,/PRIVATE_|34567/);
     const [download]=await Promise.all([p.waitForEvent('download'),press(p,'导出脱敏报告')]);
     const report=JSON.parse(fs.readFileSync(await download.path(),'utf8'));
     assert.equal(report.entrySignal,i===0?'tcpConnected':undefined);
     assert.deepEqual(report.timingsMs,{entryTcp:32});
-    if(i===0)await shot(p,'rc5-entry-observed');
+    if(i===0)await sizes(p,'rc5-entry-observed');
     await press(p,'返回节点');
   }
 });

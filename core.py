@@ -88,6 +88,14 @@ class PolicyDenied(Denied):
     """A target or address explicitly excluded by the gateway policy."""
 
 
+class BlockedRegion(PolicyDenied):
+    """Expose a policy code without exposing any DNS answer or hostname."""
+
+    def __init__(self, country):
+        self.country = country
+        super().__init__("目标 IP 属于已封锁地区 " + country)
+
+
 class ECHRequired(Denied):
     """An exact-host exception could help. Other denials are never actionable."""
 
@@ -300,7 +308,7 @@ def _public_ip(value, countries):
     if countries is not None:
         cc = countries.lookup(addr)
         if isinstance(cc, str) and cc in BLOCKED_COUNTRIES:
-            raise PolicyDenied("目标 IP 属于已封锁地区 " + cc)
+            raise BlockedRegion(cc)
         codes = getattr(countries, "country_codes", None)
         if (not isinstance(cc, str) or cc in UNKNOWN_COUNTRIES or not re.fullmatch("[A-Z]{2}", cc)
                 or isinstance(codes, (set, frozenset)) and cc not in codes):

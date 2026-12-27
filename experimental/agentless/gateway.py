@@ -56,10 +56,12 @@ def verify_adapter(binary, expected):
 
 class Gateway:
     """One instance, one epoch. An error cannot revive this instance."""
-    def __init__(self, binding, config, binary, digest, on_event=None):
+    def __init__(self, binding, config, binary, digest, on_event=None, *, entry_transport=None):
         self.target = binding
         self.config = strict_config(binding, config)
-        self.kernel = mihomo.FirstHop() if mihomo.enabled(self.config) else None
+        if entry_transport is not None and not mihomo.enabled(self.config):
+            raise IsolationError("前置传输仅可用于独立内核。")
+        self.kernel = mihomo.FirstHop(entry_transport=entry_transport) if mihomo.enabled(self.config) else None
         self.binary, self.digest = binary, digest
         self.lock = threading.Lock()
         self.inventory_lock = threading.Lock()
