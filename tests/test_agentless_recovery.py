@@ -194,6 +194,41 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(item["name"] == "example.com" and item["type"] == 1
                              for _, item in self.used), 4)
 
+    async def test_region_denial_preserves_the_other_inflight_transport_only_when_clean(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        for tls, _ in self.s.dns_idle.values():
+            async def send(data, request=tls.request):
+                if b"type=AAAA " in data:
+                    await asyncio.sleep(.04)
+                await request(data)
+            tls.request = send
+        self.result = "1.2.3.4"
+        response = await self.group.answer(question(), self.peer)
+        self.assertEqual((response[3] & 15, response[7]), (5, 0))
+        self.assertFalse(self.group.leases)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.result = "8.8.8.8"
+        self.assertEqual(await core._resolve(self.s, "another.example.com"), [self.result])
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_late_dns_reset_after_refusal_never_opens_a_replacement(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        for tls, _ in self.s.dns_idle.values():
+            async def reset(data, request=tls.request):
+                if b"type=AAAA " in data:
+                    await asyncio.sleep(.04)
+                    raise ConnectionResetError
+                await request(data)
+            tls.request = reset
+        self.result = "1.2.3.4"
+        response = await self.group.answer(question(), self.peer)
+        self.assertEqual((response[3] & 15, response[7]), (5, 0))
+        self.assertFalse(self.group.dns_metrics["reopens"] or self.group.leases)
+        self.assertEqual(len(self.s.dns_idle), 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+
     async def test_blocked_answer_cannot_mask_a_malformed_record_or_contaminated_stream(self):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
         row = dict(name="example.com", type=1, data="1.2.3.4")

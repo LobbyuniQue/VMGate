@@ -871,7 +871,7 @@ def _transport_dns(session):
             and getattr(session.config.local_core, "has_entry_transport", False) is True)
 
 
-async def _dns(session, host, qtype):
+async def _dns(session, host, qtype, *, can_reopen=None):
     resolver = _public_ip(RESOLVER_IP, session.countries)
     persistent = session.dns_idle is not None
     if persistent:
@@ -898,7 +898,11 @@ async def _dns(session, host, qtype):
                 # Only a stale idle stream, only before any response header bytes.
                 # A fresh attempt must go through the same chain, within the caller's
                 # existing budget. Authentication and policy failures never retry.
-                if tls.buf or session.closed or not session.dns_reopen or not session.dns_reopen():
+                if tls.buf or session.closed or not session.dns_reopen:
+                    raise
+                if can_reopen is not None and not can_reopen():
+                    raise
+                if not session.dns_reopen():
                     raise
                 session.drop(writer)
                 writer = tls = None
@@ -956,16 +960,26 @@ async def _query_both(session, target):
         if session.closed:
             raise Denied("网关已锁定")
 
+    refused = False
+
     async def lookup(typ):
         if slot is None:
             return await _dns(session, target, typ)
         async with slot(queued):
-            return await _dns(session, target, typ)
+            return await _dns(session, target, typ, can_reopen=lambda: not refused)
 
-    # Both families must succeed. If either fails, close the other tunnel too.
+    # Both families must succeed for admission. Cancel outstanding requests on failure.
     tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]
     try:
         v4, v6 = await asyncio.gather(*tasks)
+    except BlockedRegion:
+        refused = True
+        # The target is already refused. Give only a sibling already using
+        # an authenticated DoH connection a short chance to finish its frame.
+        # No new dial, detached task, stored result or extension to the caller.
+        if queued and (active := session.dns_borrowers.intersection(tasks)):
+            await asyncio.wait(active, timeout=DNS_PAIR_WAIT)
+        raise
     finally:
         for task in tasks:
             task.cancel()
