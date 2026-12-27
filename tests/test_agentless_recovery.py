@@ -1,5 +1,6 @@
 """RC6. Drive the real A/AAAA, pooling, lease and shutdown paths without a live proxy."""
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 import ssl
@@ -136,6 +137,31 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
         self.assertEqual(self.s.dns_reused, 4)
         self.assertFalse(self.s.pending_dns)
+
+    async def test_transported_pair_avoids_a_cold_dial_on_a_longer_round_trip(self):
+        # On the transported route both borrowed DoH streams returned in
+        # ~400 ms. Starting over at 350 ms added a full relay handshake.
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        handle = asyncio.get_running_loop().call_later(.43, release.set)
+        self.addCleanup(handle.cancel)
+        result = await self.group.answer(question("example.org"), self.peer)
+        self.assertEqual(await busy, ["8.8.8.8"])
+        self.assertEqual(result[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
+
+    async def test_extra_wait_never_extends_the_dns_deadline(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        deadline = asyncio.get_running_loop().time() + .045
+        result = await self.group.answer(question("example.org"), self.peer, deadline=deadline)
+        self.assertEqual(result[3] & 15, 2)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertFalse(busy.done())
+        self.assertNotIn("example.org", self.group.leases)
+        release.set()
+        await busy
 
     async def test_burst_wait_is_bounded_and_does_not_cancel_current_users(self):
         busy, release = await self.occupy_pair()
