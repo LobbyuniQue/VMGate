@@ -290,6 +290,11 @@ class PipeIngress(web.Ingress):
                         task.add_done_callback(self.session.tasks.discard)
 
     def _prepare_web(self, limit):
+        # On a transported link keep the first SOCKS handshake, then let
+        # actual requests drive negotiation. Refilling two spare sockets at
+        # CONNECT time competes with the first page and its exit check.
+        if self.session.pulse_prepare is not None and (self.web_started or self.negotiating):
+            return
         if (len(self.web_slots) >= limit or time.monotonic() >= self.web_until or self.web_started >= WEB_START_LIMIT
                 or not self.valid((self.session.config.guest, 443))):
             return
@@ -550,7 +555,7 @@ class SwitchEngine(web.WebEngine):
     def _web_request(self, session, port):
         group = session.server
         if (session.pulse_prepare is not None and not group.web_slots and not group.negotiating
-                and 0 < group.web_until <= time.monotonic() and port in (80, 443)):
+                and group.web_until > 0 and port in (80, 443)):
             return group.requested_tunnel(port)
         return super()._web_request(session, port)
 
