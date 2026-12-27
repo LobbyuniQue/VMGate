@@ -34,6 +34,7 @@ DNS_LIMIT = 64 * 1024
 DNS_IDLE_SECONDS = 10
 DNS_REUSE_TIMEOUT = 1.4
 DNS_PAIR_WAIT = .35
+TRANSPORT_DNS_PAIR_WAIT = .65
 SETUP_TIMEOUT = 18
 SPEED_FIRST_TUNNEL_TIMEOUT = 8
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
@@ -631,7 +632,8 @@ async def _open_chain(session, target, on_greeting=None, *, on_first=None):
                 if second.scheme == "socks5":
                     try:
                         if target is None:
-                            await strict_upstream.socks5_authenticate(reader, writer, second.auth)
+                            await strict_upstream.socks5_authenticate(reader, writer, second.auth,
+                                                                      on_greeting=on_greeting)
                             return reader, writer
                         options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
                         if diagnostics:
@@ -924,7 +926,11 @@ async def _query_both(session, target):
     # A short burst may catch both warm streams in use. Wait only for current
     # borrowers, within the caller's original deadline. Never share their answers.
     if session.dns_borrowers and len(session.dns_idle or ()) < 2:
-        await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT)
+        # A transported first hop adds a round trip. Prefer a busy, already
+        # authenticated DoH stream over another dial, inside the same budget.
+        transported = getattr(session.config.local_core, "has_entry_transport", False) is True
+        wait = TRANSPORT_DNS_PAIR_WAIT if transported else DNS_PAIR_WAIT
+        await asyncio.wait(tuple(session.dns_borrowers), timeout=wait)
         if session.closed:
             raise Denied("网关已锁定")
     # Both families must succeed. If either fails, close the other tunnel too.
