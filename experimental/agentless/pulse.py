@@ -9,6 +9,7 @@ import strict_upstream
 
 # Leave time to complete both authenticated hops under the original deadlines.
 GREETING_WAIT = 1.5
+FIRST_CHECK_DELAY = 1.0
 MIN_WAIT = 1.0
 FIRST_MARGIN = .20
 MIN_FIRST_MARGIN = .04
@@ -25,7 +26,7 @@ def prepared_due(verified, previous_due):
     The actual hop deadlines still use ack times, not this schedule.
     """
     if previous_due is None:
-        return verified + 1
+        return verified + FIRST_CHECK_DELAY
     return min(verified + link_guard.HEARTBEAT,
                previous_due + link_guard.HOP_SILENCE - GREETING_WAIT)
 
@@ -40,6 +41,14 @@ class Prepared:
         self.live, self.guard = live, guard
         self.pending = self.timer = None
         self.first = None
+        self.last_greeting = 0.0
+
+    def reserve_after(self):
+        # One healthy slow path should not generate an extra dial on every
+        # pulse. This changes only the hedge, never a lease or a due time.
+        if self.last_greeting <= GREETING_WAIT:
+            return GREETING_WAIT
+        return min(GREETING_WAIT + .30, self.last_greeting + .10)
 
     def close(self):
         if self.timer:
@@ -86,13 +95,16 @@ class Prepared:
         """Race only the method reply, never credentials or destinations."""
         attempts = []
         winner = None
+        elapsed = 0.0
 
         def accept():
-            nonlocal winner
+            nonlocal winner, elapsed
             if winner is not None or self.live.closed:
                 raise asyncio.CancelledError
             # Called synchronously after method validation, before any auth write.
             winner = asyncio.current_task()
+            if self.first is not None:
+                elapsed = time.monotonic() - self.first
             for task in attempts:
                 if task is not winner:
                     task.cancel()
@@ -101,9 +113,16 @@ class Prepared:
         primary = asyncio.create_task(core._open_chain(leg, None, on_greeting=accept, on_first=self._ack))
         attempts.append(primary)
         try:
-            await asyncio.wait(attempts, timeout=GREETING_WAIT)
+            # The cable barrier checks earlier than the later pulses. Do not
+            # spend its shorter lead time waiting on a stalled method reply.
+            delay = self.reserve_after()
+            if previous is None:
+                delay = min(delay, FIRST_CHECK_DELAY)
+            await asyncio.wait(attempts, timeout=delay)
             if primary.done() or winner or self.first == previous or self.live.closed:
-                return await primary, None
+                stream = await primary
+                self.last_greeting = elapsed
+                return stream, None
             # The original first-hop clock remains authoritative. A second
             # local CONNECT cannot refresh it or rescue an observed failure.
             spare = asyncio.create_task(core._open_chain(leg, None, on_greeting=accept, on_first=None))
@@ -114,7 +133,9 @@ class Prepared:
                     task.result()
             if winner is None:
                 raise core.Denied("心跳协商已中止")
-            return await winner, winner is spare
+            stream = await winner
+            self.last_greeting = elapsed if winner is primary else 0.0
+            return stream, winner is spare
         finally:
             for task in attempts:
                 if not task.done():

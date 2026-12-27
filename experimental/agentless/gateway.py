@@ -69,7 +69,8 @@ class Gateway:
         self.timings = {}
         self.stopped = threading.Event()
         self.threads = []
-        self.reason = ""
+        self._reason = ""
+        self._reason_ready = threading.Event()
         self.started = self.active = False
         self.pulse_until = self.host_until = self.vm_until = 0
         self.probes = 0
@@ -275,8 +276,9 @@ class Gateway:
         # stop() can win just after the peer check. Project its reason, lock
         # and the disappearance of live counters from the same observation.
         with self.lock:
-            locked, cause, probes = self.stopped.is_set(), self.reason, self.probes
+            locked, probes = self.stopped.is_set(), self.probes
             online = online and not locked
+        cause = self.reason if locked else ""
         return dict(open=online and state.get("dhcp", False), waiting=online and not state.get("dhcp"),
                     locked=locked, cause=cause, probes=probes,
                     active=state["active"] if online else 0, country=state["exitCountry"] if online else None,
@@ -285,27 +287,37 @@ class Gateway:
                     dnsHealth=health if online else {},
                     pulseHealth=self.engine.pulse_stats.copy() if online else {})
 
+    @property
+    def reason(self):
+        # The final notification may race socket teardown. Never wait inside
+        # the permission lock or on the data path.
+        if self.stopped.is_set():
+            self._reason_ready.wait(.1)
+        return self._reason
+
     def stop(self, stage="manual", detail=None):
         with self.lock:
             if self.stopped.is_set():
                 return
             self.active = False
-            self.reason = stage + ("."+detail if detail else "")
-            # An in-flight heartbeat or prepared CONNECT can see EOF before
-            # the process watcher runs. Only refine generic network failures.
-            if (self.kernel and stage in ("firstHop", "secondHop", "exit")
-                    and detail in ("network", "heartbeat.network")):
-                try:
-                    if not self.kernel.alive():
-                        self.reason = "kernel"
-                except OSError:
-                    pass  # Keep the observed failure and finish revoking.
+            self._reason = stage + ("."+detail if detail else "")
+            check_exit = (self.kernel is not None and stage in ("firstHop", "secondHop", "exit")
+                          and detail in (None, "network", "heartbeat.network"))
+            if not check_exit:
+                self._reason_ready.set()
             self.stopped.set()
         try:
             self.engine.stop()
         finally:
-            if self.kernel:
-                self.kernel.close()
+            try:
+                if check_exit and not self.kernel.alive(exit_wait=.05):
+                    self._reason = "kernel"
+            except OSError:
+                pass  # Keep the original failure if the process cannot be queried.
+            finally:
+                self._reason_ready.set()
+                if self.kernel:
+                    self.kernel.close()
 
     def close(self):
         self.stop()

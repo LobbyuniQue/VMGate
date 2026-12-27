@@ -690,7 +690,7 @@ class InnerTLS:
             self.writer.write(data)
             await self.writer.drain()
 
-    async def _do(self, operation):
+    async def _do(self, operation, *, flush=True):
         while True:
             try:
                 result = operation()
@@ -704,14 +704,18 @@ class InnerTLS:
             except ssl.SSLWantWriteError:
                 await self._flush()
             else:
-                await self._flush()
+                if flush:
+                    await self._flush()
                 return result
 
-    async def handshake(self):
-        await self._do(self.tls.do_handshake)
+    async def handshake(self, *, flush=True):
+        await self._do(self.tls.do_handshake, flush=flush)
 
     async def request(self, data):
-        await self.handshake()
+        # Let the first write drain the completed handshake and the request
+        # together. All blocking reads and standalone handshakes still flush.
+        # Application bytes are produced only after successful verification.
+        await self.handshake(flush=False)
         await self._do(lambda: self.tls.write(data))
 
     async def until(self, marker, limit):
@@ -871,7 +875,7 @@ def _transport_dns(session):
             and getattr(session.config.local_core, "has_entry_transport", False) is True)
 
 
-async def _dns(session, host, qtype, *, can_reopen=None):
+async def _dns(session, host, qtype, *, can_reopen=None, fresh=False, idle_only=False):
     resolver = _public_ip(RESOLVER_IP, session.countries)
     persistent = session.dns_idle is not None
     if persistent:
@@ -879,13 +883,16 @@ async def _dns(session, host, qtype, *, can_reopen=None):
     connection = "keep-alive" if persistent else "close"
     req = (f"GET /dns-query?name={host}&type={qtype} HTTP/1.1\r\nHost: {RESOLVER_NAME}\r\n"
            f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
-    tls = _dns_take(session)
+    tls = None if fresh else _dns_take(session)
     writer = None
-    borrower = asyncio.current_task() if tls is not None and session.dns_reopen else None
-    if borrower is not None:
-        session.dns_borrowers.add(borrower)
+    borrower = None
     try:
-        if tls is not None:
+        for retry in (False, True):
+            if tls is None:
+                break
+            if session.dns_reopen is not None:
+                borrower = asyncio.current_task()
+                session.dns_borrowers.add(borrower)
             writer = tls.writer
             session.dns_reused += 1
             try:
@@ -894,22 +901,37 @@ async def _dns(session, host, qtype, *, can_reopen=None):
                 else:
                     async with asyncio.timeout(DNS_REUSE_TIMEOUT):
                         head = await _dns_head(tls, req)
+                break
             except (ConnectionError, _ResponseEnded, ssl.SSLEOFError, TimeoutError):
-                # Only a stale idle stream, only before any response header bytes.
-                # A fresh attempt must go through the same chain, within the caller's
-                # existing budget. Authentication and policy failures never retry.
-                if tls.buf or session.closed or not session.dns_reopen:
+                # One replacement before any header bytes, using the same
+                # resolver and original query budget. Never replay a refusal.
+                if retry or tls.buf or session.closed or not session.dns_reopen:
                     raise
                 if can_reopen is not None and not can_reopen():
                     raise
-                if not session.dns_reopen():
-                    raise
-                if borrower is not None:
-                    session.dns_borrowers.discard(borrower)
-                    borrower = None
+                session.dns_borrowers.discard(borrower)
+                borrower = None
                 session.drop(writer)
                 writer = tls = None
+                # A transported cold dial can cost several seconds. Give the
+                # other reader a bounded chance to return its verified stream.
+                # Never wait on ourselves or hold a stale socket while waiting.
+                borrow = not idle_only and _transport_dns(session)
+                if borrow and not session.dns_idle and session.dns_borrowers:
+                    await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT,
+                                       return_when=asyncio.FIRST_COMPLETED)
+                if (session.closed or not session.dns_reopen
+                        or can_reopen is not None and not can_reopen()
+                        or not session.dns_reopen()):
+                    raise
+                if borrow:
+                    _check_chain(session)
+                    tls = _dns_take(session)
         if tls is None:
+            # A burst slot can borrow a verified stream but may never dial.
+            # Return it to the regular queue if the idle stream went away.
+            if idle_only:
+                return None
             reader, writer = await _tunnel(session, resolver, 443)
             tls = InnerTLS(reader, writer, RESOLVER_NAME)
             head = await _dns_head(tls, req)
@@ -954,8 +976,8 @@ async def _dns(session, host, qtype, *, can_reopen=None):
 
 
 async def _query_both(session, target):
-    # A transported switch queues each family separately. A snapshot of the
-    # borrowers would wake every waiting name for the same two HTTP/1 streams.
+    # A transported switch queues each family separately. Never wake every
+    # waiting name for the same set of HTTP/1 streams.
     slot = session.dns_slot
     queued = _transport_dns(session)
     if not queued and session.dns_borrowers and len(session.dns_idle or ()) < 2:
@@ -969,15 +991,20 @@ async def _query_both(session, target):
         nonlocal refused
         if slot is None:
             return await _dns(session, target, typ)
-        async with slot(queued):
-            if refused:
-                raise Denied("同一目标的解析已被拒绝")
-            try:
-                return await _dns(session, target, typ, can_reopen=lambda: not refused)
-            except BlockedRegion:
-                # Mark the refusal before a waiting sibling can acquire a slot.
-                refused = True
-                raise
+        for allow_burst in (True, False):
+            async with slot(queued, allow_burst=allow_burst) as idle_only:
+                if refused:
+                    raise Denied("同一目标的解析已被拒绝")
+                try:
+                    answer = await _dns(session, target, typ, can_reopen=lambda: not refused,
+                                        idle_only=idle_only, fresh=not allow_burst)
+                    if answer is not None:
+                        return answer
+                except BlockedRegion:
+                    # Mark refusal before a waiting sibling can acquire a slot.
+                    refused = True
+                    raise
+        raise Denied("解析连接不可用")
 
     # Both families must succeed for admission. Cancel outstanding requests on failure.
     tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]
@@ -1120,13 +1147,15 @@ def _probe_reason(exc):
 
 
 async def _probe_target(session, target, addr):
-    # An opted-in switch can warm its first control stream during the last
-    # preflight. A method response doesn't grant a lease or open the guest.
-    options = {"on_greeting": session.pulse_prepare.start} if session.pulse_prepare else {}
-    reader, writer = await _tunnel(session, addr, 443, **options)
+    reader, writer = await _tunnel(session, addr, 443)
     try:
         tls = InnerTLS(reader, writer, target)
         await tls.request(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        # Start the first control stream only after the authenticated target
+        # request. Its hop clock must not include the preceding CONNECT and TLS.
+        # The response and a separate exit check are still required for access.
+        if session.pulse_prepare is not None:
+            session.pulse_prepare.start()
         status, _ = _parse_headers(await tls.until(b"\r\n\r\n", HEADER_LIMIT))
         match = re.fullmatch(rb"HTTP/1\.[01] ([23][0-9]{2})(?: .*)?", status)
         if not match:

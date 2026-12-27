@@ -62,7 +62,7 @@ class StartupWeb(unittest.IsolatedAsyncioTestCase):
         return [c.args[0] for _, w in self.connections for c in w.write.call_args_list
                 if c.args[0].startswith(b"\x05\x01\x00\x01")]
 
-    async def live_request(self, resolve, *, transported=True):
+    async def live_request(self, resolve, *, transported=True, startup=False):
         # Pass through the production request handler with a validated TLS name.
         engine = ingress.SwitchEngine.__new__(ingress.SwitchEngine)
         engine._session, engine._emit = self.s, Mock()
@@ -70,7 +70,7 @@ class StartupWeb(unittest.IsolatedAsyncioTestCase):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=transported))
         self.s.pulse_prepare = Mock() if transported else None
         self.group.lease = time.monotonic() + 30
-        self.group.web_until = time.monotonic() - 1
+        self.group.web_until = time.monotonic() + (10 if startup else -1)
         client = output_stream()
         client.get_extra_info.return_value = (self.s.config.guest, 51230)
 
@@ -117,6 +117,49 @@ class StartupWeb(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.connections[0][1].write.call_count, 2)
         self.connections[0][1].transport.abort.assert_called_once()
         self.assertFalse(self.group.negotiating or self.s.tasks)
+
+    async def test_transported_first_connect_does_not_refill_standbys(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=1.2)
+        reader, writer = await self.prepared()
+        self.replies = False
+        first = asyncio.create_task(self.group.web_tunnel("8.8.8.8", 443))
+        try:
+            async with asyncio.timeout(.5):
+                while not self.targets():
+                    await asyncio.sleep(.002)
+            await asyncio.sleep(.01)
+            self.assertEqual(self.open.await_count, 1)
+            self.assertFalse(self.group.web_slots)
+        finally:
+            reader.feed_data(CONNECTED)
+            await first
+        self.assertEqual(self.targets(), [bytes.fromhex("050100010808080801bb")])
+        self.assertEqual(writer.write.call_count, 4)
+        self.assertEqual(self.group.web_started, 1)
+
+    async def test_transported_startup_without_spare_waits_for_dns_before_auth(self):
+        async def resolve(*args):
+            self.assertEqual(len(await self.method_only()), 2)
+            self.group._prepare_web(1)  # Another DNS response arrives.
+            await asyncio.sleep(.01)
+            self.assertEqual(self.open.await_count, 1)
+            return ["8.8.8.8"]
+
+        self.assertIn("allow", await self.live_request(resolve, startup=True))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(len(self.targets()), 1)
+        self.assertFalse(self.group.negotiating)
+
+    async def test_transported_startup_refusal_does_not_release_credentials(self):
+        async def resolve(*args):
+            await self.method_only()
+            raise core.BlockedRegion("MO")
+
+        self.assertNotIn("allow", await self.live_request(resolve, startup=True))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(self.connections[0][1].write.call_count, 2)
+        self.assertFalse(self.targets() or self.group.negotiating)
 
     async def test_expired_lease_before_slow_method_reply_cannot_release_auth(self):
         self.banner = HANDSHAKE[:-4]
