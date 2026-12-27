@@ -483,7 +483,15 @@ class NodeWorkflows(unittest.TestCase):
                 response = self.preview([pinned])
             self.assertIsNone(response["proposal"])
             self.assertFalse(response["groups"][0]["candidates"])
-            self.assertTrue(response["groups"][0]["reason"])
+            reason = response["groups"][0]["reason"]
+            self.assertTrue(reason)
+            self.assertNotIn(address, reason)
+            self.assertNotIn(HOST, reason)
+            if region in ("CN", "HK", "MO"):
+                self.assertIn(region, reason)
+                self.assertIn("整组", reason)
+            else:
+                self.assertNotRegex(reason, r"\b(?:CN|HK|MO)\b")
         self.regions.clear()
         with patch.object(core, "_query_both", return_value=(V6,)):
             self.assertIsNone(self.preview([pinned])["proposal"])

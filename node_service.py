@@ -92,6 +92,14 @@ def _candidates(answers, countries):
     return candidates
 
 
+def _resolution_denial(exc):
+    if isinstance(exc, core.BlockedRegion):
+        region = {"CN": "中国大陆（CN）", "HK": "香港（HK）", "MO": "澳门（MO）"}.get(exc.country)
+        if region:
+            return f"入口解析到{region}，已按地区规则拒绝整组。"
+    return "包含非公网、受限或地区未知的地址，已拒绝整组。"
+
+
 def _counts(total=0):
     return dict(total=total, done=0, success=0, failed=0, active=[])
 
@@ -256,8 +264,8 @@ class NodeService:
                     answers = tuple(await core._resolve(session, host))
                 group["candidates"] = _candidates(answers, session.countries)
                 accepted[host] = (tuple(ids), answers)
-            except core.PolicyDenied:
-                group["reason"] = "包含非公网、受限或地区未知的地址，已拒绝整组。"
+            except core.PolicyDenied as exc:
+                group["reason"] = _resolution_denial(exc)
             except PublicError:
                 group["reason"] = "没有可用的境外 IPv4。"
             except (ValueError, OSError, asyncio.IncompleteReadError):
@@ -330,13 +338,13 @@ class NodeService:
             raise PublicError(CANCELLED) from None
         except subscriptions.DownloadError as exc:
             raise PublicError(str(exc)) from None
-        except core.PolicyDenied:
+        except core.PolicyDenied as exc:
             if op == "test":
                 return dict(ok=False, reason="入口未通过链路策略检查", failedStage="firstHop",
                             failureCode="policy", timingsMs={})
             if op in ("prepare", "update"):
                 raise PublicError("订阅域名或解析结果未通过地区检查，已停止下载。") from None
-            raise PublicError("解析结果包含受限地址，未修改节点。") from None
+            raise PublicError(_resolution_denial(exc) + "未修改节点。") from None
         except core.ProbeError as exc:
             diagnostics = core.probe_diagnostics(session, exc)
             reason = probe_reason(exc, diagnostics)
