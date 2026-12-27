@@ -871,7 +871,7 @@ def _transport_dns(session):
             and getattr(session.config.local_core, "has_entry_transport", False) is True)
 
 
-async def _dns(session, host, qtype, *, can_reopen=None):
+async def _dns(session, host, qtype, *, can_reopen=None, fresh=False, idle_only=False):
     resolver = _public_ip(RESOLVER_IP, session.countries)
     persistent = session.dns_idle is not None
     if persistent:
@@ -879,7 +879,7 @@ async def _dns(session, host, qtype, *, can_reopen=None):
     connection = "keep-alive" if persistent else "close"
     req = (f"GET /dns-query?name={host}&type={qtype} HTTP/1.1\r\nHost: {RESOLVER_NAME}\r\n"
            f"Accept: application/dns-json\r\nConnection: {connection}\r\n\r\n").encode("ascii")
-    tls = _dns_take(session)
+    tls = None if fresh else _dns_take(session)
     writer = None
     borrower = asyncio.current_task() if tls is not None and session.dns_reopen else None
     if borrower is not None:
@@ -910,6 +910,10 @@ async def _dns(session, host, qtype, *, can_reopen=None):
                 session.drop(writer)
                 writer = tls = None
         if tls is None:
+            # A burst slot can borrow a verified stream but may never dial.
+            # Return it to the regular queue if the idle stream went away.
+            if idle_only:
+                return None
             reader, writer = await _tunnel(session, resolver, 443)
             tls = InnerTLS(reader, writer, RESOLVER_NAME)
             head = await _dns_head(tls, req)
@@ -954,8 +958,8 @@ async def _dns(session, host, qtype, *, can_reopen=None):
 
 
 async def _query_both(session, target):
-    # A transported switch queues each family separately. A snapshot of the
-    # borrowers would wake every waiting name for the same two HTTP/1 streams.
+    # A transported switch queues each family separately. Never wake every
+    # waiting name for the same set of HTTP/1 streams.
     slot = session.dns_slot
     queued = _transport_dns(session)
     if not queued and session.dns_borrowers and len(session.dns_idle or ()) < 2:
@@ -969,15 +973,20 @@ async def _query_both(session, target):
         nonlocal refused
         if slot is None:
             return await _dns(session, target, typ)
-        async with slot(queued):
-            if refused:
-                raise Denied("同一目标的解析已被拒绝")
-            try:
-                return await _dns(session, target, typ, can_reopen=lambda: not refused)
-            except BlockedRegion:
-                # Mark the refusal before a waiting sibling can acquire a slot.
-                refused = True
-                raise
+        for allow_burst in (True, False):
+            async with slot(queued, allow_burst=allow_burst) as idle_only:
+                if refused:
+                    raise Denied("同一目标的解析已被拒绝")
+                try:
+                    answer = await _dns(session, target, typ, can_reopen=lambda: not refused,
+                                        idle_only=idle_only, fresh=not allow_burst)
+                    if answer is not None:
+                        return answer
+                except BlockedRegion:
+                    # Mark refusal before a waiting sibling can acquire a slot.
+                    refused = True
+                    raise
+        raise Denied("解析连接不可用")
 
     # Both families must succeed for admission. Cancel outstanding requests on failure.
     tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]

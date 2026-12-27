@@ -96,6 +96,7 @@ class PipeIngress(web.Ingress):
         self.dns_metrics = dict(warmups=0, warmFailures=0, reopens=0, servfail=0, answers=0, lastMs=None)
         session.dns_reopen = self._reopen_dns
         self.dns_slots = asyncio.Semaphore(2)
+        self.dns_burst = asyncio.Semaphore(2)
         session.dns_slot = self._dns_slot
         self.counter = self.ack = self.lease = 0
         self.dhcp_stage = "waiting"
@@ -190,13 +191,17 @@ class PipeIngress(web.Ingress):
         return bool(self.counter and self.is_serving() and super().valid(peer))
 
     @contextlib.asynccontextmanager
-    async def _dns_slot(self, queued):
+    async def _dns_slot(self, queued, *, allow_burst=True):
         # Bound both cold dials and reuse without caching a DNS answer. Waiting
         # consumes the original request deadline and confers no right to send.
-        async with self.dns_slots if queued else contextlib.nullcontext():
+        extra = bool(queued and allow_burst and self.dns_slots.locked() and self.session.dns_idle
+                     and len(self.session.dns_borrowers) >= 2
+                     and time.monotonic() < self.web_until and not self.dns_burst.locked())
+        slots = self.dns_burst if extra else self.dns_slots
+        async with slots if queued else contextlib.nullcontext():
             if not self._can_prepare():
                 raise core.Denied("加密 DNS 连接许可已失效")
-            yield
+            yield extra
 
     def _reopen_dns(self):
         if not self._can_prepare():
@@ -223,13 +228,16 @@ class PipeIngress(web.Ingress):
         self.session.tasks.add(self.priming)
         self.priming.add_done_callback(self.session.tasks.discard)
 
-    async def _prime_resolver(self):
+    async def _prime_resolver(self, fresh_type=None):
         if not self._can_prepare():
             return
         self.dns_metrics["warmups"] += 1
         try:
             async with asyncio.timeout(web.DNS_BUDGET):
-                await core._resolve(self.session, core.RESOLVER_NAME)
+                if fresh_type is None:
+                    await core._resolve(self.session, core.RESOLVER_NAME)
+                else:
+                    await core._dns(self.session, core.RESOLVER_NAME, fresh_type, fresh=True)
         except (ValueError, OSError, EOFError, TimeoutError):
             # Proxy loss still revokes the session in _tunnel. A failed
             # optimization never allows a direct lookup or an unchecked name.
@@ -267,6 +275,16 @@ class PipeIngress(web.Ingress):
             if second and second.scheme == "socks5" and self.session.guard_token:
                 self.web_until = now + WEB_START_WINDOW
                 self._prepare_web(1)
+                # Only a slow, explicitly transported route can fill the
+                # remaining two positions in the existing four-stream pool.
+                # Do it once. Maintenance still refreshes just the normal pair.
+                prepared = self.session.pulse_prepare
+                if (prepared and prepared.last_greeting >= pulse.GREETING_WAIT
+                        and core._transport_dns(self.session) and self._can_prepare()):
+                    for family in ("A", "AAAA"):
+                        task = asyncio.create_task(self._prime_resolver(family))
+                        self.session.tasks.add(task)
+                        task.add_done_callback(self.session.tasks.discard)
 
     def _prepare_web(self, limit):
         if (len(self.web_slots) >= limit or time.monotonic() >= self.web_until or self.web_started >= WEB_START_LIMIT

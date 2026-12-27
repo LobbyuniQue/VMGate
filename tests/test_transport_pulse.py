@@ -125,6 +125,31 @@ class PreparedPulse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.writers), len(self.sent), self.trace.await_count), (3, 2, 2))
         self.assertEqual(self.engine.pulse_stats["reserved"], 0)
 
+    async def test_consistently_slow_primary_avoids_repeated_spares(self):
+        async def delayed(leg, target, *, on_first, on_greeting):
+            if on_first:
+                on_first()
+            await asyncio.sleep(.105)
+            return await self.authenticate(leg, target, on_first=None, on_greeting=on_greeting)
+
+        self.auth.side_effect = delayed
+        with patch.object(pulse, "GREETING_WAIT", .08):
+            async with asyncio.timeout(2):
+                for _ in range(3):
+                    (_, writer), spare = await self.slot._negotiate(self.live)
+                    self.live.drop(writer)
+        self.assertEqual(self.auth.await_count, 4)
+        self.assertEqual(len(self.writers), 3)
+        self.assertIsNone(spare)
+        self.assertFalse(self.live.pulse_hops or self.sent)
+
+    async def test_worst_sample_does_not_defer_a_stalled_primary_indefinitely(self):
+        self.slot.last_greeting = 30
+        self.assertLessEqual(self.slot.reserve_after(), pulse.GREETING_WAIT + .30)
+        self.assertGreaterEqual(self.slot.reserve_after(), pulse.GREETING_WAIT)
+        self.slot.last_greeting = .2
+        self.assertEqual(self.slot.reserve_after(), pulse.GREETING_WAIT)
+
     async def test_slow_greeting_only_one_leg_can_authenticate_or_query(self):
         stalled = asyncio.Event()
         auth_writes = []

@@ -167,6 +167,121 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.s.dns_idle), 2)
         self.assertFalse(self.s.pending_dns)
 
+    async def first_lease(self, delay=1.66, transported=True):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=transported))
+        self.s.pulse_prepare = Mock(last_greeting=delay)
+        self.s.guard_token = Mock()
+        await core._resolve(self.s, "already.example.org")
+        self.group.lease = 0
+        self.group._prepare_web = Mock()
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+
+    async def test_slow_transport_warms_only_the_first_lease_and_only_control_dns(self):
+        await self.first_lease()
+        self.assertEqual(len(self.s.dns_idle), 4)
+        for _ in range(15):
+            self.group._lease_ack(time.monotonic())
+        await asyncio.sleep(0)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertCountEqual([(x["name"], x["type"]) for _, x in self.used[2:]],
+                              [(core.RESOLVER_NAME, 1), (core.RESOLVER_NAME, 28)])
+        self.assertFalse(self.group.leases)
+        self.result = "1.2.3.5"
+        denied = await self.group.answer(question(), self.peer)
+        self.assertEqual((denied[3] & 15, denied[7]), (5, 0))
+        self.assertFalse(self.group.leases)
+
+    async def test_fast_path_does_not_prepare_extra_dns(self):
+        await self.first_lease(.10)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_external_route_does_not_prepare_extra_dns(self):
+        await self.first_lease(transported=False)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_extra_stream_can_never_dial_or_release_a_stale_answer(self):
+        await self.first_lease()
+        # Confine a failing borrower to idle-only service, as in an overflow slot.
+        writer = next(reversed(self.s.dns_idle))
+        tls, _ = self.s.dns_idle[writer]
+        tls.until.side_effect = ConnectionResetError
+        self.assertIsNone(await core._dns(self.s, "other.example.org", "A", idle_only=True))
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertNotIn(writer, self.s.writers)
+        self.assertFalse(self.group.leases)
+
+    async def test_expired_burst_falls_back_to_normal_capacity_without_making_new_dials(self):
+        await self.first_lease()
+        self.group.web_until = time.monotonic() - 1
+        async with self.group.dns_slots, self.group.dns_slots:
+            pending = asyncio.create_task(core._resolve(self.s, "next.example.org"))
+            await asyncio.sleep(.02)
+            self.assertFalse(pending.done())
+            self.assertEqual(len(self.s.dns_idle), 4)
+        self.assertEqual(await pending, [self.result])
+        self.assertEqual(self.tunnel.await_count, 4)
+
+    async def test_borrowed_eof_after_lock_never_joins_a_new_dial(self):
+        await self.first_lease()
+        async def expire(*args):
+            self.group.lease = time.monotonic() - .01
+            raise ConnectionResetError
+        for tls, _ in self.s.dns_idle.values():
+            tls.until.side_effect = expire
+        with self.assertRaises(ConnectionResetError):
+            await core._dns(self.s, "other.example.org", "A", idle_only=True)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertFalse(self.group.leases)
+
+    async def test_cancellation_while_warming_discards_both_streams(self):
+        await core._resolve(self.s, "warm.example.org")
+        blocked = asyncio.Event()
+        async def wait(session, address, port):
+            blocked.set()
+            await asyncio.Event().wait()
+        self.tunnel.side_effect = wait
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=1.7)
+        self.s.guard_token = Mock()
+        self.group.lease = 0
+        self.group._prepare_web = Mock()
+        self.group._lease_ack(time.monotonic())
+        await asyncio.wait_for(blocked.wait(), 1)
+        tasks = list(self.s.tasks)
+        self.s.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertFalse(self.s.dns_idle or self.s.writers or self.s.tasks or self.group.leases)
+
+    async def test_transported_dns_burst_can_use_four_already_clean_streams(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.group.web_until = time.monotonic() + 10
+        self.s.pulse_prepare = Mock(last_greeting=1.65)
+        await asyncio.gather(*(core._dns(self.s, "control.example.com", "A") for _ in range(4)))
+        self.assertEqual(len(self.s.dns_idle), 4)
+        release, full = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+        arrivals = []
+        for tls, _ in self.s.dns_idle.values():
+            async def hold(data, send=tls.request):
+                arrivals.append(1)
+                if len(arrivals) == 4:
+                    full.set()
+                await release.wait()
+                await send(data)
+            tls.request = hold
+        pending = [asyncio.create_task(core._resolve(self.s, f"query{i}.example.org")) for i in range(5)]
+        try:
+            await asyncio.wait_for(full.wait(), .5)
+            self.assertEqual(len(arrivals), 4)
+            self.assertEqual(self.tunnel.await_count, 4)
+        finally:
+            release.set()
+            await asyncio.gather(*pending)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertEqual(len(self.s.dns_idle), 4)
+        self.assertEqual(len(arrivals), 10)
+
     async def test_transported_queue_rechecks_the_lease_before_starting_a_question(self):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
         busy, release = await self.occupy_pair()
