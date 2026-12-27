@@ -19,13 +19,15 @@
   <a class="skip-link" href="#main">跳到主内容</a>
   <div class="shell">
     <aside class="sidebar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>VMGate</strong><small>虚拟机网关</small></div></div>
+      <div class="brand"><span class="vm-mark" aria-hidden="true"><i></i><i></i><i></i></span><div><strong>VMGate</strong><small>G6 经典代理</small></div></div>
       <nav aria-label="主导航">
+        <span class="nav-group">运行</span>
         <a href="#overview" data-page="overview" aria-current="page"><span data-icon="grid"></span><span>网关总览</span></a>
         <a href="#monitor" data-page="monitor"><span data-icon="radio"></span><span>实时通信</span></a>
         <a href="#diagnose" data-page="diagnose"><span data-icon="diagnose"></span><span>故障诊断</span></a>
         <a href="#activity" data-page="activity"><span data-icon="history"></span><span>运行记录</span></a>
-        <a href="#profiles" data-page="profiles" class="nav-break"><span data-icon="monitor"></span><span>虚拟机档案</span></a>
+        <span class="nav-group">配置与维护</span>
+        <a href="#profiles" data-page="profiles"><span data-icon="monitor"></span><span>虚拟机档案</span></a>
         <a href="#route" data-page="route"><span data-icon="route"></span><span>出网链路</span></a>
         <a href="#domain-rules" data-page="domain-rules"><span data-icon="shield"></span><span>域名白名单</span></a>
         <a href="#deploy" data-page="deploy"><span data-icon="package"></span><span>部署与检查</span></a>
@@ -34,7 +36,7 @@
       <div class="side-bottom"><span class="side-system" data-icon="server"></span><div><strong>本地控制台</strong><small>宿主机管理</small></div><button id="quit" class="exit-button" type="button" disabled aria-label="锁定网关并退出程序" title="锁定网关并退出程序"><span data-icon="exit"></span></button></div>
     </aside>
     <div class="content-wrap">
-      <header class="topbar"><div class="breadcrumb">工作台 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate v1.5-rc.4，G6 经典代理" title="预览版，基于 v1.5.0">v1.5-rc.4</small></div><div class="topbar-actions"><button id="global-lock" type="button" class="button danger small" hidden><span data-icon="lock"></span>立即锁定</button><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></div></header>
+      <header class="topbar"><div class="breadcrumb"><span class="mobile-brand"><span class="vm-mark" aria-hidden="true"><i></i><i></i><i></i></span>VMGate</span>G6 经典代理 <span>/</span> <b id="crumb">网关总览</b><small class="version" aria-label="VMGate v1.5-rc.4，G6 经典代理" title="预览版，基于 v1.5.0">v1.5-rc.4</small></div><div class="topbar-actions"><button id="global-lock" type="button" class="button danger small" hidden><span data-icon="lock"></span>立即锁网</button><span class="controller" id="control-state"><i class="dot"></i>正在连接</span></div></header>
       <main id="main" tabindex="-1">
         <div id="notice" role="status" aria-live="polite" hidden></div>
         <div id="lock-alert" role="alert" hidden>
@@ -44,18 +46,27 @@
         <div id="operation-status" role="status" hidden></div>
         <section class="page" id="overview" aria-labelledby="overview-title">
           <header class="overview-heading">
-            <h1 id="overview-title">网关总览</h1>
+            <div>
+              <p class="eyebrow" id="overview-mode">目标来宾</p>
+              <h1 id="overview-title">正在读取来宾</h1>
+            </div>
             <div class="identity-bar" id="identity-bar" hidden><a id="identity-link" href="#profiles"><span data-icon="monitor"></span><b id="identity-summary"></b><span data-icon="arrow-right"></span></a></div>
           </header>
           <article class="gateway-sheet" aria-labelledby="setup-title">
-            <div class="topology gateway-head">
-              <div class="status-art" aria-hidden="true"><span data-icon="lock"></span><span data-icon="radio"></span></div>
+            <div class="gateway-head">
+              <div class="status-art" aria-hidden="true"><span data-icon="lock"></span><span data-icon="radio"></span><span data-icon="info"></span><span data-icon="pulse"></span></div>
               <div class="status-copy">
-                <span id="state-badge" class="state-badge"><i class="dot"></i><b>读取中</b></span>
+                <span id="state-badge" class="state-badge" role="status" data-state="unknown"><b>读取中</b></span>
                 <p id="route-summary">正在读取宿主机网关配置。</p>
               </div>
-              <button class="button primary" id="power" disabled><span data-icon="power"></span><span id="power-label">启用网关</span></button>
+              <button class="button primary" id="power" disabled><span data-icon="power"></span><span id="power-label">验证并开启</span></button>
             </div>
+            <dl class="gateway-facts" aria-label="当前来宾和保护状态">
+              <div><dt><span data-icon="monitor"></span>来宾 IPv4</dt><dd id="overview-address">待确认</dd></div>
+              <div><dt><span data-icon="route"></span>上游链路</dt><dd id="overview-upstream">待确认</dd></div>
+              <div><dt><span data-icon="shield"></span>地区封锁</dt><dd id="overview-policy">待确认</dd></div>
+              <div><dt><span data-icon="pulse"></span>断线保护</dt><dd id="overview-protection">待确认</dd></div>
+            </dl>
             <div class="setup-cap">
               <h2 id="setup-title">搭建网关</h2>
               <span id="checks-count">— / 3</span>
@@ -147,7 +158,7 @@
             <div class="machine-band">
               <div class="computer-emblem" data-icon="monitor"></div>
               <div class="machine-caption"><small id="profile-name">当前档案</small><h2 id="bound-name">尚未读取</h2><p id="machine-network"></p></div>
-              <button class="button danger" id="profile-lock" type="button" hidden><span data-icon="power"></span>立即锁定</button>
+              <button class="button danger" id="profile-lock" type="button" hidden><span data-icon="power"></span>立即锁网</button>
             </div>
             <div id="machine-proof" class="exam-items"></div>
             <p id="profile-note" class="lab-note" role="status"></p>
@@ -169,7 +180,7 @@
           <p class="lab-note">Windows 上的 VMware Workstation 一次只识别一台运行中的来宾。程序每 5 秒复核一次身份，并在接入时核对网卡。克隆会复制机器标识，请为每个副本分配独立的身份和地址。</p>
         </section>
         <section class="page" id="health" aria-labelledby="health-title" hidden>
-          <header class="page-head"><div><h1 id="health-title">安全体检</h1><p id="exam-caption">核查隔离、出网链路和来宾保护。体检不会自动开网。</p></div><div class="lab-buttons"><button id="exam-stop" class="button danger" hidden><span data-icon="power"></span>锁网</button><button id="run-checkup" class="button primary" disabled><span data-icon="pulse"></span>运行体检</button></div></header>
+          <header class="page-head"><div><h1 id="health-title">安全体检</h1><p id="exam-caption">核查隔离、出网链路和来宾保护。体检不会自动开网。</p></div><div class="lab-buttons"><button id="exam-stop" class="button danger" hidden><span data-icon="power"></span>立即锁网</button><button id="run-checkup" class="button primary" disabled><span data-icon="pulse"></span>运行体检</button></div></header>
           <article class="card metric-panel">
             <div class="metric-header"><h2>链路表现</h2><small>本次运行的最近一小时</small></div>
             <dl class="metric-readings">
@@ -215,6 +226,7 @@
                 <p class="field-note"><span data-icon="info"></span>为来宾选择 DHCP 动态池以外的未占用地址。来宾系统代理填写网关监听地址和端口。</p>
               </article>
               <article class="card form-card"><div class="card-heading"><span class="card-icon mint" data-icon="globe"></span><h2>上游代理</h2></div>
+                <p id="kernel-warning" class="lab-feedback caution" hidden>当前程序包缺少独立内核。请换用 Windows x64 完整包，或手动选择外部代理。仅切换选项不会改写原配置。</p>
                 <label class="field">第一跳来源<select id="up-source"><option value="external">外部代理 · HTTP / HTTPS</option><option value="mihomo">独立内核 · Mihomo</option></select></label>
                 <div id="managed-first" hidden>
                   <p class="field-note" role="status" id="kernel-state"></p>
@@ -352,7 +364,7 @@
           <header class="page-head watch-heading">
             <div><h1 id="monitor-title">实时通信</h1><p id="watch-scope">查看当前来宾经过网关的连接。</p></div>
             <div class="watch-actions"><button id="pause-watch" type="button" class="button secondary" disabled><span data-icon="pause"></span>暂停刷新</button>
-              <button id="watch-lock" type="button" class="button danger" disabled><span data-icon="power"></span>立即锁定</button></div>
+              <button id="watch-lock" type="button" class="button danger" disabled><span data-icon="power"></span>立即锁网</button></div>
           </header>
           <div class="watch-summary" aria-label="本次网关会话">
             <div><span>当前连接</span><strong id="watch-open">—</strong></div>
@@ -412,12 +424,12 @@
         <section class="page" id="diagnose" aria-labelledby="diagnose-title" hidden>
           <header class="page-head">
             <div><h1 id="diagnose-title">故障诊断</h1><p id="fault-scope">核对来宾的连接记录和宿主机的链路检查。</p></div>
-            <button id="fault-lock" type="button" class="button danger" disabled><span data-icon="power"></span>立即锁定</button>
+            <button id="fault-lock" type="button" class="button danger" disabled><span data-icon="power"></span>立即锁网</button>
           </header>
           <section class="fault-trace" aria-labelledby="fault-test-title">
             <div class="fault-top">
-              <div><h2 id="fault-test-title">上游链路检查</h2><p id="fault-probe-note"></p></div>
-              <button class="button secondary" type="button" id="fault-retry" disabled><span data-icon="pulse"></span><span>复测已保存链路</span></button>
+              <div><h2 id="fault-test-title"><span data-icon="route"></span>宿主机链路检查</h2><p id="fault-probe-note"></p></div>
+              <button class="button primary" type="button" id="fault-retry" disabled><span data-icon="pulse"></span><span>复测已保存链路</span></button>
             </div>
             <div id="fault-probe"></div>
             <p id="fault-test-help"></p>

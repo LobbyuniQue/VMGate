@@ -416,6 +416,9 @@ function fillRules() {
 let externalDual = false;
 let pickedNode = null;
 function usingKernel() { return $('up-source').value === 'mihomo'; }
+function missingKernel() {
+  return connected && savedConfig().upstream?.scheme === 'mihomo' && !state.kernel?.available;
+}
 function syncSource() {
   const managed = usingKernel(), saved = formConfig().upstream || {};
   const present = saved.scheme === 'mihomo';
@@ -431,7 +434,8 @@ function syncSource() {
   const option = $('up-source').querySelector('[value="mihomo"]');
   option.disabled = !kernel?.available && !managed;
   option.textContent = kernel?.available ? '独立内核 · Mihomo' : '独立内核 · 需 Windows 完整包';
-  $('kernel-state').textContent = !kernel?.available ? '此程序包没有内核组件，请使用 Windows x64 完整包。' :
+  $('kernel-warning').hidden = !missingKernel();
+  $('kernel-state').textContent = !connected ? '控制服务未连接，内核状态未知。' : !kernel?.available ? '当前程序包无法启动独立 Mihomo。' :
     'Mihomo ' + kernel.version + (kernel.running ? ' · 运行中' : ' · 按需启动') +
     (present ? ' · ' + saved.nodeType.toUpperCase() + ' · ' + saved.host + ':' + saved.port : ' · 仅监听本机');
 }
@@ -568,10 +572,13 @@ function failed(value) {
 }
 function statusOf(key) {
   const result = connected ? state?.verification?.[key] : undefined;
-  if (key === 'upstream' && result?.ok && !savedConfig().upstream?.port) return undefined;
+  if (key === 'upstream' && result?.ok && (!savedConfig().upstream?.port || missingKernel())) return undefined;
   return result;
 }
 function isOnline() { return connected && state?.status?.online === true; }
+function gatewayPending() {
+  return connected && (changesGateway.has(pending) || (!isOnline() && (state.status.running || Boolean(lockOutstanding))));
+}
 function serverBusy() { return connected && state?.status?.busy === true; }
 function canStop() {
   return isOnline() || (connected && state?.status?.running === true) || Boolean(lockOutstanding) || ['start','stop','region','quit'].includes(pending)
@@ -591,17 +598,16 @@ function renderOperation() {
     $('lock-explanation').textContent = active ? '锁定结果未确认。网关仍在线，请立即重试锁定。'
       : '上次锁定结果未确认。请等待服务核对入口状态，或重试锁定。';
   }
-  document.querySelector('.topology').classList.toggle('online', active && !transition);
-  const closing = connected && !active && state?.status?.running;
+  const closing = connected && !active && (state?.status?.running || lockOutstanding);
   $('state-badge').dataset.state = !connected && !closed ? 'unknown' : transition ? 'pending'
     : active ? 'online' : closing || protectionIssue() || state?.lastLock?.level === 'error' ? 'error' : 'locked';
   $('state-badge').querySelector('b').textContent = closed ? '网关已锁定' : !connected ? '状态未知'
-    : transition ? '操作中' : active ? '网关在线' : closing ? '入口待确认' : '网关已锁定';
+    : transition ? '正在确认' : active ? '网关在线' : closing ? '入口待确认' : '网关已锁定';
   $('route-summary').textContent = closed ? '网关已锁定。重新运行 VMGate 可打开控制台。'
     : !connected ? '等待本地控制服务确认当前链路和网关状态。'
     : transition ? description + '，请等待操作结果。'
     : state?.profileError ? '原档案未加载。网关保持锁定，已暂停配置写入。'
-    : closing ? '监听仍在运行，尚未确认入口关闭。可以立即锁定。'
+    : closing ? '尚未确认入口关闭。请核对状态或重试锁网。'
     : active ? '代理入口已打开，仅允许指定来宾使用此链路。' : '代理入口已关闭。完成检查并启用后，来宾才可出网。';
   $('deploy-progress').textContent = !connected ? '当前检查结果待确认'
     : transition ? description : active ? '网关在线' : protectionIssue() ? '数据待复核' : state?.diagnosticHold ? '来宾保护待复核'
@@ -620,7 +626,7 @@ function protectionIssue() {
 }
 function readiness() {
   return !state?.diagnosticHold && !state?.receiptReview && !state?.profiles?.error && (!state?.identity?.required || Boolean(state.identity.name))
-    && connected && Boolean(savedConfig().upstream?.port) && !protectionIssue() && checks.every(item => valid(statusOf(item.key)));
+    && connected && Boolean(savedConfig().upstream?.port) && !missingKernel() && !protectionIssue() && checks.every(item => valid(statusOf(item.key)));
 }
 let guestMode = '', guestModeKey = '';
 function guestGuide() {
@@ -690,7 +696,7 @@ function controls() {
   for (const [id, label] of [['power', $('power-label')], ['deploy-power', $('deploy-power').lastElementChild]]) {
     $(id).disabled = !ok || (stop ? (!token || pending === 'stop' || pending === 'quit') : !canStart);
     $(id).className = 'button ' + (stop ? 'danger' : 'primary');
-    label.textContent = closed ? '已退出' : !ok ? '网关状态待确认' : pending === 'stop' || pending === 'quit' ? '正在锁定…' : pending === 'start' ? '取消启动' : stop ? '立即锁定' : '启用网关';
+    label.textContent = closed ? '已退出' : !ok ? '网关状态待确认' : pending === 'stop' || pending === 'quit' ? '正在锁定…' : pending === 'start' ? '取消启动' : stop ? '立即锁网' : '验证并开启';
     $(id).title = !ok ? '请连接本地控制台' : stop ? '关闭网关及现有代理连接' : dirty ? '先保存或撤销链路编辑' : canStart ? '开启来宾出网' : '请先完成部署与检查';
   }
   const rulesReady = ruleDataReady();
@@ -727,7 +733,10 @@ function controls() {
     $(id).disabled = !ok || readOnly || busy || dirty || (['harden','undo-host'].includes(id) && !writable);
     $(id).title = dirty ? '请先保存或撤销链路编辑' : '';
   }
-  if (ok && !savedConfig().upstream?.port) {
+  if (missingKernel()) {
+    $('probe').disabled = true;
+    $('probe').title = '缺少独立内核。请换用 Windows x64 完整包，或手动选择外部代理。';
+  } else if (ok && !savedConfig().upstream?.port) {
     $('probe').disabled = true;
     $('probe').title = '请先在出网链路填写并保存上游代理端口';
   }
@@ -749,7 +758,7 @@ function controls() {
   $('deploy-progress-note').textContent = !ok ? '请在已连接的控制台核对网关状态。' : issue || (busy ? '请等待当前操作完成。' : dirty ? '先前往出网链路保存或撤销编辑。' : active ? '可以随时锁定网关并关闭已有连接。' : readiness() ? '当前可以开启代理入口。' : '完成各项检查后可以启用网关。');
   $('config-form').setAttribute('aria-busy', String(Boolean(pending)));
   for (const entry of $('config-form').querySelectorAll('input, select')) entry.disabled = Boolean(pending) || !writable;
-  $('node-input').disabled ||= !usingKernel();
+  $('node-input').disabled ||= !usingKernel() || !state?.kernel?.available;
   $('open-library').disabled = !state?.kernel?.available || !connected || Boolean(pending) || !writable || conflict;
   // A background audit owns the write lock, but check-rule is stateless.
   // Keep the draft independent while preview and save still require an idle service.
@@ -783,7 +792,7 @@ function renderLabControls(writable, busy, active) {
     $(id).hidden = !connected || !canStop();
     $(id).disabled = !token || pending === 'stop' || pending === 'quit';
   }
-  $('run-checkup').disabled = !ok || !state?.metrics || Boolean(state?.identity?.required && !state.identity.name);
+  $('run-checkup').disabled = !ok || missingKernel() || !state?.metrics || Boolean(state?.identity?.required && !state.identity.name);
   const reportAllowed = ok && state?.checkup?.pending && state.checkup.online === active;
   $('get-check-kit').disabled = $('load-guest-test').disabled = !reportAllowed;
   $('guest-exam-note').textContent = !connected ? '连接本地控制台后再核对本轮报告。'
@@ -846,6 +855,8 @@ function renderLab() {
     if (profiles) $('profile-select').value = profiles.current;
     profileKey = fingerprint;
   }
+  $('overview-mode').textContent = data?.config?.interfaceAlias ? '目标来宾　/　' + data.config.interfaceAlias : '目标来宾';
+  $('overview-title').textContent = !data ? '来宾待确认' : vm?.name || selected?.name || (vm?.required ? '待绑定来宾' : '网关总览');
   $('identity-bar').hidden = !profiles;
   $('profile-name').textContent = selected?.name || '当前档案';
   $('bound-name').textContent = vm?.name || (!data ? '状态待确认' : vm?.required ? '等待绑定来宾' : '尚未绑定');
@@ -857,7 +868,7 @@ function renderLab() {
   examRow(proof, '运行身份复核', vm?.live ? true : vm?.error ? false : null, '在线匹配', '请核对', '开启时核验');
   examRow(proof, '连接来源网卡', vm?.peer ? true : null, '最近一次匹配', '', '等待接入');
   $('identity-summary').textContent = data?.diagnosticHold ? '来宾保护异常，需重新体检' : data?.receiptReview ? '请重新导入来宾部署回执' :
-    (vm?.name || selected?.name || '档案') + (vm?.live ? ' · 运行身份已核验' : vm?.name ? ' · 已绑定，开网时复核' : vm?.required ? ' · 待绑定' : '');
+    (vm?.live ? '运行身份已核验' : vm?.name ? '已绑定，开网时复核' : vm?.required ? '待绑定来宾' : '查看档案');
   $('binding-reminder').hidden = !vm?.required || Boolean(vm?.name);
   $('profile-note').textContent = !connected ? '本地服务未连接。' : profiles?.error || vm?.error ||
     (dirty ? '请先保存或撤销未提交的链路编辑。' : data.status.running ?
@@ -1031,7 +1042,7 @@ function paintLog(container, entries, emptyMessage) {
 }
 let logKey = '';
 function renderLogs() {
-  const lock = state?.lastLock;
+  const lock = connected ? state?.lastLock : null;
   const fingerprint = JSON.stringify([connected,state?.revision,lock,state?.events,
     $('log-query').value,$('log-level').value,$('log-action').value]);
   if (fingerprint === logKey) return;
@@ -1044,7 +1055,7 @@ function renderLogs() {
       elem('p','',(where ? where + ' · ' : '') + lock.message));
     if (lock.level === 'error') summary.append(setupPanel.link(setupPanel.logTarget(lock)));
   }
-  const all = Array.isArray(state?.events) ? [...state.events] : [];
+  const all = connected && Array.isArray(state?.events) ? [...state.events] : [];
   const sorted = all.map((event, index) => ({event, index, stamp: Date.parse(event.time) || (typeof event.time === 'number' ? event.time : 0)}))
     .sort((a, b) => b.stamp - a.stamp || a.index - b.index).map(item => item.event);
   paintLog($('recent-events'), sorted.slice(0, 3), '运行事件将在这里显示。');
@@ -1121,6 +1132,10 @@ function render() {
   updateHealth();
   $('checks-count').textContent = protectionIssue() ? '待复核' : (connected ? count : '—') + ' / 3';
   if (connected) fillForm();
+  else {
+    $('kernel-state').textContent = '控制服务未连接，内核状态未知。';
+    $('kernel-warning').hidden = true;
+  }
   renderLab(); renderMigration(); renderLogs(); controls();
 }
 let renderedMonth;
@@ -1132,8 +1147,11 @@ function renderKey(data) {
   return JSON.stringify({...data, health:h && {...h, host:{...h.host, remaining:null},
     upstream:{...h.upstream, remaining:null}}});
 }
+function validSnapshot(data) {
+  return data?.config && typeof data.status?.online === 'boolean' && typeof data.status.running === 'boolean';
+}
 function accept(data) {
-  if (!data || !data.config || !data.status) throw new Error('本地服务返回了无效状态。');
+  if (!validSnapshot(data)) throw new Error('本地服务返回了无效状态。');
   if (state && state.profiles?.current !== data.profiles?.current) {
     resetRuleFilter();
     focusReview = false;
@@ -1241,7 +1259,13 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
       const data = await res.json();
       if (issued !== epoch) return false;
       if (data.ok === false) throw new Error(data.message || data.error || '操作未完成。');
-      if (locking) lockOutstanding = name === 'stop' && data.state?.status?.online ? 'stop' : '';
+      // A successful quit shuts down the server. Other actions must return a readable state.
+      if (data.ok !== true || (name !== 'quit' && !validSnapshot(data.state))) {
+        if (locking) lockOutstanding = name;
+        disconnected(locking ? '锁定结果未确认。' : '操作结果未确认。');
+        return false;
+      }
+      if (locking) lockOutstanding = name === 'stop' && (data.state.status.online || data.state.status.running) ? 'stop' : '';
       if (name === 'quit') {
         closed=true; connected=false; token='';
         if (state?.status) state.status.online=false;
@@ -1273,6 +1297,10 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
         notice(data.message || '来宾时间存在偏差，请校时后复查。','warning',true);
         return true;
       }
+      if (name === 'start' && !isOnline()) {
+        notice('未确认网关开启，请核对当前状态。','warning',true);
+        return false;
+      }
       if (connected && !lockOutstanding) notice(data.message || fallback);
     }
     return true;
@@ -1287,10 +1315,10 @@ async function action(name, body = {}, fallback = '操作完成。', proof = '')
         } else {
           notice('其他页面已更新配置，本次操作未执行。请核对最新配置后再试。', 'warning', true);
         }
-      } else if (error instanceof TypeError || error instanceof SessionExpired || error.name === 'AbortError') {
+      } else if (error instanceof TypeError || error instanceof SessionExpired || error.name === 'AbortError' || (locking && !validSnapshot(error.snapshot))) {
         disconnected(locking ? '锁定结果未确认。' : '操作结果未确认。', error instanceof SessionExpired);
       } else {
-        if (error.snapshot?.status && error.snapshot?.config && token && !sessionExpired) accept(error.snapshot);
+        if (validSnapshot(error.snapshot) && token && !sessionExpired) accept(error.snapshot);
         notice(error.message || '操作失败。', 'failure', true, name);
       }
     }

@@ -50,6 +50,7 @@ async function matrix(page,name,panels,actions) {
   const results=[];
   for(const [width,height] of sizes) {
     await page.setViewportSize({width,height});
+    await page.mouse.move(0,0);
     await page.evaluate(async()=>{
       await document.fonts.ready;
       window.scrollTo(0,0);

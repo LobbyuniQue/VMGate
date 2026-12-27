@@ -63,7 +63,7 @@ const trafficPanel = (() => {
       context = key;
       clear();
       if (visible) { draw(); poll(); }
-    } else if (visible && !isOnline()) draw();
+    } else if (visible && (!isOnline() || gatewayPending())) draw();
   }
   async function poll() {
     if (!visible || loading || !isOnline() || paused || document.hidden || pending === 'stop' || closed) return;
@@ -384,7 +384,7 @@ const trafficPanel = (() => {
     });
     const status = $('watch-status');
     status.className = paused ? 'paused' : data ? 'running' : '';
-    const message = !connected ? '控制服务未连接' : !isOnline() ? '网关已锁定' : failure ? '实时数据暂不可用'
+    const message = !connected ? '控制服务未连接' : gatewayPending() ? '网关状态待确认' : !isOnline() ? '网关已锁定' : failure ? '实时数据暂不可用'
       : paused ? '已暂停 · ' + received + ' 的快照' : data ? '实时更新 · 每秒' : '正在读取会话';
     if (status.textContent !== message) status.textContent = message;
     $('watch-total').textContent = data ? rows.length + ' / ' + all.length + ' 条' : '';
@@ -393,6 +393,7 @@ const trafficPanel = (() => {
     $('watch-empty').hidden = Boolean(rows.length);
     if (!rows.length) {
       const [title, body] = !connected ? ['等待控制台重新连接','上一次的连接信息已清空。']
+        : gatewayPending() ? ['网关状态待确认','请等待本地服务确认入口是否关闭。']
         : !isOnline() ? ['网关已锁定','完成部署检查并启用网关后，这里会显示来宾连接。']
         : failure ? ['连接数据暂时无法读取','正在重新获取本机数据。']
         : !data ? ['正在读取会话','等待本机网关返回数据。']
@@ -401,7 +402,7 @@ const trafficPanel = (() => {
         : ['等待来宾发起请求','在来宾中打开网页，即可看到经过网关的请求。'];
       $('empty-title').textContent = title;
       $('empty-body').textContent = body;
-      $('empty-deploy').hidden = !connected || isOnline();
+      $('empty-deploy').hidden = !connected || isOnline() || gatewayPending();
     }
     display(view === 'list' ? rows : []);
   }
