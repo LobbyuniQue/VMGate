@@ -588,6 +588,44 @@ class RecoveryStatus(unittest.TestCase):
         self.assertEqual(gate.reason, "exit.expired")
         self.assertEqual(gate.probes, 0)
 
+    def test_kernel_exit_racing_an_interrupted_heartbeat_is_identified(self):
+        for alive, code, expected in (
+            (False, "network", "kernel"), (True, "network", "exit.heartbeat.network"),
+            (False, "auth", "exit.heartbeat.auth"), (False, "tls", "exit.heartbeat.tls"),
+            (False, "timeout", "exit.heartbeat.timeout"),
+        ):
+            with self.subTest(code=code, alive=alive):
+                gate = self.make_gate()
+                gate.kernel = Mock()
+                gate.kernel.alive.return_value = alive
+                self.engine.heartbeat.side_effect = core.HeartbeatError(code, "exit")
+                gate._pulses(time.monotonic())
+                self.assertEqual(gate.reason, expected)
+                self.assertTrue(gate.stopped.is_set())
+                self.assertFalse(gate.allowed())
+                gate.stop("manual")
+                self.assertEqual(gate.reason, expected)
+                gate.kernel.close.assert_called_once_with()
+
+    def test_prepared_connection_loss_uses_the_same_exit_evidence(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        gate.kernel.alive.return_value = False
+        self.engine.link_failure("secondHop", "network")
+        self.assertEqual(gate.reason, "kernel")
+        self.assertFalse(gate.allowed())
+
+    def test_process_query_error_does_not_delay_revocation(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        gate.kernel.alive.side_effect = OSError("query failed")
+        gate.stop("firstHop", "network")
+        self.assertTrue(gate.stopped.is_set())
+        self.assertEqual(gate.reason, "firstHop.network")
+        self.assertFalse(gate.allowed())
+        self.engine.stop.assert_called_once_with()
+        gate.kernel.close.assert_called_once_with()
+
     def test_terminal_heartbeat_reports_public_reason_without_reopening(self):
         for stage, code, wording in (("secondHop", "timeout", "超时"), ("exit", "changed", "IP"),
                                     ("firstHop", "auth", "认证"), ("exit", "tls", "TLS")):

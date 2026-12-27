@@ -429,7 +429,12 @@ class FirstHop:
             self.proc.wait()
         else:
             while self.alive() and self._entry_transport.available():
-                self.closed.wait(.25)
+                # Wake on process exit even between transport ownership checks.
+                try:
+                    self.proc.wait(timeout=.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         if not self.closed.is_set():
             lost()
 
