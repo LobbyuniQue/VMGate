@@ -16,6 +16,20 @@ SECOND_MARGIN = 2.0
 PREPARE_PAUSE = .25
 
 
+def prepared_due(verified, previous_due):
+    """Advance only the first check for the cable barrier.
+
+    For the rest, leave the normal two-second idle interval for SOCKS
+    authentication wherever possible. A new first-hop ack can occur just
+    after the previous due time. Budget for it even on a slow exit check.
+    The actual hop deadlines still use ack times, not this schedule.
+    """
+    if previous_due is None:
+        return verified + 1
+    return min(verified + link_guard.HEARTBEAT,
+               previous_due + link_guard.HOP_SILENCE - .75)
+
+
 class Prepared:
     """A single, one-use SOCKS authentication for the next control check.
 

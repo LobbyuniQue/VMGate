@@ -13,6 +13,17 @@ from experimental.agentless import ingress, pulse
 from test_strict_core import strict_session, output_stream
 
 
+class PreparedSchedule(unittest.TestCase):
+    def test_first_barrier_then_regular_cadence(self):
+        self.assertEqual(pulse.prepared_due(10, None), 11)
+        self.assertEqual(pulse.prepared_due(11.5, 11), 13.5)
+
+    def test_queued_timer_cannot_drift_on_slow_checks(self):
+        self.assertEqual(pulse.prepared_due(13.2, 11), 14.75)
+        self.assertEqual(pulse.prepared_due(13.74, 11), 14.75)
+        self.assertLess(pulse.prepared_due(16, 11), 16)
+
+
 class PreparedPulse(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         live = self.live = strict_session()

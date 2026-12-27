@@ -230,12 +230,18 @@ class Gateway:
         socks = (self.config.get("secondHop") or {}).get("scheme") == "socks5"
         prepared = socks and getattr(self.kernel, "has_entry_transport", False) is True
         previous_start = stamp
+        previous_due = None
         while not self.stopped.is_set():
-            early = prepared or (self.engine.cable_pending and not self.probes)
-            due = stamp + (1 if early else link_guard.HEARTBEAT)
-            start = stamp if early else due
-            if socks and not early:
+            if prepared:
+                start = stamp
+                due = pulse.prepared_due(stamp, previous_due)
+                previous_due = due
+            elif self.engine.cable_pending and not self.probes:
+                start, due = stamp, stamp + 1
+            elif socks:
                 start, due = pulse.schedule(stamp, previous_start)
+            else:
+                start = due = stamp + link_guard.HEARTBEAT
             if self.stopped.wait(max(0, start-time.monotonic())):
                 return
             previous_start = time.monotonic()
