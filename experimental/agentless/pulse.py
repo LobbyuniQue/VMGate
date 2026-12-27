@@ -9,6 +9,7 @@ import strict_upstream
 
 # Leave time to complete both authenticated hops under the original deadlines.
 GREETING_WAIT = 1.5
+FIRST_CHECK_DELAY = 1.0
 MIN_WAIT = 1.0
 FIRST_MARGIN = .20
 MIN_FIRST_MARGIN = .04
@@ -25,7 +26,7 @@ def prepared_due(verified, previous_due):
     The actual hop deadlines still use ack times, not this schedule.
     """
     if previous_due is None:
-        return verified + 1
+        return verified + FIRST_CHECK_DELAY
     return min(verified + link_guard.HEARTBEAT,
                previous_due + link_guard.HOP_SILENCE - GREETING_WAIT)
 
@@ -112,7 +113,12 @@ class Prepared:
         primary = asyncio.create_task(core._open_chain(leg, None, on_greeting=accept, on_first=self._ack))
         attempts.append(primary)
         try:
-            await asyncio.wait(attempts, timeout=self.reserve_after())
+            # The cable barrier checks earlier than the later pulses. Do not
+            # spend its shorter lead time waiting on a stalled method reply.
+            delay = self.reserve_after()
+            if previous is None:
+                delay = min(delay, FIRST_CHECK_DELAY)
+            await asyncio.wait(attempts, timeout=delay)
             if primary.done() or winner or self.first == previous or self.live.closed:
                 stream = await primary
                 self.last_greeting = elapsed

@@ -182,6 +182,19 @@ class PreparedPulse(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(spare)
         self.assertFalse(self.live.pulse_hops or self.sent)
 
+    async def test_only_initial_reserve_uses_the_shorter_cable_barrier(self):
+        # Observe scheduling without sleeping for either timeout. Even a
+        # fresh primary cannot spend 1.5 s of the 1 s first check interval.
+        with patch.object(pulse.asyncio, "wait", wraps=asyncio.wait) as wait:
+            for _ in range(2):
+                (_, writer), spare = await self.slot._negotiate(self.live)
+                self.live.drop(writer)
+                self.assertIsNone(spare)
+        self.assertEqual([call.kwargs["timeout"] for call in wait.await_args_list],
+                         [pulse.prepared_due(0, None), pulse.GREETING_WAIT])
+        self.assertEqual(len(self.writers), 2)
+        self.assertFalse(self.sent or self.trace.called)
+
     async def test_worst_sample_does_not_defer_a_stalled_primary_indefinitely(self):
         self.slot.last_greeting = 30
         self.assertLessEqual(self.slot.reserve_after(), pulse.GREETING_WAIT + .30)
