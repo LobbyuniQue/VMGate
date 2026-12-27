@@ -1829,6 +1829,9 @@ class Engine:
     async def _web_tunnel(self, session, addr, port):
         return await _tunnel(session, addr, port)
 
+    def _web_request(self, session, port):
+        return contextlib.nullcontext(self._web_tunnel)
+
     def _can_forward(self, session, peer):
         # Check the live, in-memory deadlines. Neighbor-table reads belong to
         # admission and the identity guard, not the per-chunk data path.
@@ -1884,21 +1887,21 @@ class Engine:
                     grant_timer.reschedule(asyncio.get_running_loop().time() + _grant_remaining(expiry))
                 phase = "dns"
                 _require_permit(permitted)
-                addresses = await _resolve(session, host)
-                _require_permit(permitted)
-                if expiry is not None:
-                    _grant_remaining(expiry)
-                if rule and rule.ip_policy == "anthropic":
-                    for address in addresses:
-                        ip = ipaddress.ip_address(address)
-                        if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
-                            raise PolicyDenied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
-                addr = addresses[0]
-                # The measured interval includes both proxy handshakes, not DNS,
-                # client think time or the destination's TLS response.
-                phase = "connect"
-                start = session.traffic.clock()
-                remote, upstream = await self._web_tunnel(session, addr, port)
+                async with self._web_request(session, port) as dial:
+                    addresses = await _resolve(session, host)
+                    _require_permit(permitted)
+                    if expiry is not None:
+                        _grant_remaining(expiry)
+                    if rule and rule.ip_policy == "anthropic":
+                        for address in addresses:
+                            ip = ipaddress.ip_address(address)
+                            if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
+                                raise PolicyDenied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
+                    addr = addresses[0]
+                    # Measure the remaining tunnel wait from the DNS decision.
+                    phase = "connect"
+                    start = session.traffic.clock()
+                    remote, upstream = await dial(session, addr, port)
                 _require_permit(permitted)
                 if expiry is not None:
                     _grant_remaining(expiry)

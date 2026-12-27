@@ -62,6 +62,121 @@ class StartupWeb(unittest.IsolatedAsyncioTestCase):
         return [c.args[0] for _, w in self.connections for c in w.write.call_args_list
                 if c.args[0].startswith(b"\x05\x01\x00\x01")]
 
+    async def live_request(self, resolve, *, transported=True):
+        # Pass through the production request handler with a validated TLS name.
+        engine = ingress.SwitchEngine.__new__(ingress.SwitchEngine)
+        engine._session, engine._emit = self.s, Mock()
+        engine._http_errors = lambda *_: False
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=transported))
+        self.s.pulse_prepare = Mock() if transported else None
+        self.group.lease = time.monotonic() + 30
+        self.group.web_until = time.monotonic() - 1
+        client = output_stream()
+        client.get_extra_info.return_value = (self.s.config.guest, 51230)
+
+        async def named(*args):
+            return "TLS_STREAM", "example.com", 443, b"client hello", 0
+
+        engine._incoming = named
+        with patch.object(core, "_resolve", side_effect=resolve), patch.object(core, "_relay"):
+            await asyncio.wait_for(engine._client(self.s, asyncio.StreamReader(), client), 1)
+        self.assertFalse(self.s.writers or self.group.web_slots)
+        return [c.args[0] for c in engine._emit.call_args_list]
+
+    async def method_only(self):
+        async with asyncio.timeout(.5):
+            while not self.connections or self.connections[0][1].write.call_count < 2:
+                await asyncio.sleep(.002)
+        await asyncio.sleep(0)
+        return [c.args[0] for _, w in self.connections for c in w.write.call_args_list]
+
+    async def test_idle_request_can_negotiate_but_never_authenticate_during_dns(self):
+        seen = []
+
+        async def resolve(*args):
+            seen.extend(await self.method_only())
+            return ["8.8.8.8"]
+
+        result = await self.live_request(resolve)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1], b"\x05\x01\x02")
+        self.assertIn("allow", result)
+        self.assertEqual(len(self.connections), 1)
+        frames = [c.args[0] for c in self.connections[0][1].write.call_args_list]
+        self.assertTrue(frames[2].startswith(b"\x01"))
+        self.assertEqual(self.targets(), [bytes.fromhex("050100010808080801bb")])
+        self.assertEqual(frames[-1], b"client hello")
+
+    async def test_idle_blocked_region_discards_method_without_credentials(self):
+        async def resolve(*args):
+            await self.method_only()
+            raise core.BlockedRegion("HK")
+
+        self.assertNotIn("allow", await self.live_request(resolve))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(self.connections[0][1].write.call_count, 2)
+        self.connections[0][1].transport.abort.assert_called_once()
+        self.assertFalse(self.group.negotiating or self.s.tasks)
+
+    async def test_expired_lease_before_slow_method_reply_cannot_release_auth(self):
+        self.banner = HANDSHAKE[:-4]
+
+        async def resolve(*args):
+            await self.method_only()
+
+            def revoke():
+                self.group.lease = 0
+                self.connections[0][0].feed_data(OK)
+
+            asyncio.get_running_loop().call_soon(revoke)
+            return ["8.8.8.8"]
+
+        self.assertNotIn("allow", await self.live_request(resolve))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(self.connections[0][1].write.call_count, 2)
+        self.assertFalse(self.targets() or self.group.negotiating)
+
+    async def test_cancel_while_waiting_for_dns_releases_method_without_auth(self):
+        waiting = asyncio.Event()
+
+        async def resolve(*args):
+            await self.method_only()
+            waiting.set()
+            await asyncio.Event().wait()
+
+        client = asyncio.create_task(self.live_request(resolve))
+        try:
+            await asyncio.wait_for(waiting.wait(), .8)
+        finally:
+            client.cancel()
+            await asyncio.gather(client, return_exceptions=True)
+        self.assertTrue(client.cancelled())
+        self.assertEqual(self.connections[0][1].write.call_count, 2)
+        self.connections[0][1].transport.abort.assert_called_once()
+        self.assertFalse(self.s.writers or self.s.tasks or self.group.negotiating)
+
+    async def test_no_negotiation_without_explicit_entry_transport(self):
+        async def resolve(*args):
+            await asyncio.sleep(.02)
+            self.assertEqual(self.open.await_count, 0)
+            return ["8.8.8.8"]
+
+        self.assertIn("allow", await self.live_request(resolve, transported=False))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(len(self.targets()), 1)
+
+    async def test_no_second_attempt_when_requested_proxy_rejects_auth(self):
+        self.banner = HANDSHAKE[:-1] + b"\x01"
+
+        async def resolve(*args):
+            await self.method_only()
+            return ["8.8.8.8"]
+
+        self.assertNotIn("allow", await self.live_request(resolve))
+        self.assertEqual(self.open.await_count, 1)
+        self.assertEqual(self.connections[0][1].write.call_count, 3)
+        self.assertFalse(self.targets() or self.s.tasks or self.group.negotiating)
+
     async def test_only_fixed_hop_handshake_no_dns_no_guest_target(self):
         _, writer = await self.prepared()
         first, greeting, auth = writer.write.call_args_list
