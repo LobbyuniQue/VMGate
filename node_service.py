@@ -142,7 +142,8 @@ def probe_reason(exc, diagnostics=None):
 
 
 class NodeService:
-    def __init__(self, root=None, db_path=None):
+    def __init__(self, root=None, db_path=None, *, entry_transport=None):
+        self._entry_transport = entry_transport
         self.library = node_library.Library(root)
         self.db_path = db_path or geodb.path_for(Path(__file__).resolve().parent)
         self._cache = self._pending = self._active = self._progress = None
@@ -278,7 +279,8 @@ class NodeService:
     async def _exchange(self, token, route, countries, op, value):
         task = asyncio.current_task()
         loop = asyncio.get_running_loop()
-        kernel = (mihomo.FirstHop(on_certificate_error=lambda: loop.call_soon_threadsafe(task.cancel))
+        kernel = (mihomo.FirstHop(on_certificate_error=lambda: loop.call_soon_threadsafe(task.cancel),
+                                  entry_transport=self._entry_transport)
                   if mihomo.enabled(route) else None)
         with self._mutex:
             self._check(token)
@@ -377,7 +379,7 @@ class NodeService:
 
     def _measure(self, token, route, countries):
         self._check(token)
-        hint = _route_hint(route)
+        hint = _route_hint(route) if self._entry_transport is None else "unknown"
         result = asyncio.run(self._exchange(token, route, countries, "test", None))
         self._check(token)
         return dict(result, routeHint=hint)

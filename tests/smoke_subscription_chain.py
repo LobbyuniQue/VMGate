@@ -95,8 +95,8 @@ async def rejected_first_certificate(tmp, tls, *, issue="authority", sni=PROVIDE
     async with await asyncio.start_server(invalid, HOST, 0, ssl=tls) as server:
         port = server.sockets[0].getsockname()[1]
         payload = mihomo._payload
-        def local(node, *args):
-            assert node["server"] == "9.9.9.9" and node["sni"] == sni
+        def local(node, *args, entry_transport=None):
+            assert entry_transport is None and node["server"] == "9.9.9.9" and node["sni"] == sni
             assert not node.get("skip-cert-verify")
             ports.append(args[1])
             return payload(dict(node, server=HOST, port=port), *args)
@@ -281,8 +281,8 @@ async def main(tmp, benchmark=None, guest=False):
         real = mihomo._payload
         connect = asyncio.open_connection
 
-        def local(node, *args):
-            assert node in entries
+        def local(node, *args, entry_transport=None):
+            assert entry_transport is None and node in entries
             kernels.append(args[1])
             endpoint = silent.getsockname()[1] if scenario == "first-refused" else port
             return real(dict(node,server=HOST,port=endpoint), *args)

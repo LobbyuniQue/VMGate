@@ -48,7 +48,8 @@ async def passed(session):
 
 
 class FakeKernel:
-    def __init__(self, *, on_certificate_error):
+    def __init__(self, *, on_certificate_error, entry_transport):
+        assert entry_transport is None
         self.closed = threading.Event()
         self.on_certificate_error = on_certificate_error
         self.issue = None
