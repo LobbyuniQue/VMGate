@@ -56,10 +56,12 @@ def verify_adapter(binary, expected):
 
 class Gateway:
     """One instance, one epoch. An error cannot revive this instance."""
-    def __init__(self, binding, config, binary, digest, on_event=None):
+    def __init__(self, binding, config, binary, digest, on_event=None, *, entry_transport=None):
         self.target = binding
         self.config = strict_config(binding, config)
-        self.kernel = mihomo.FirstHop() if mihomo.enabled(self.config) else None
+        if entry_transport is not None and not mihomo.enabled(self.config):
+            raise IsolationError("前置传输仅可用于独立内核。")
+        self.kernel = mihomo.FirstHop(entry_transport=entry_transport) if mihomo.enabled(self.config) else None
         self.binary, self.digest = binary, digest
         self.lock = threading.Lock()
         self.inventory_lock = threading.Lock()
@@ -226,13 +228,20 @@ class Gateway:
 
     def _pulses(self, stamp):
         socks = (self.config.get("secondHop") or {}).get("scheme") == "socks5"
+        prepared = socks and getattr(self.kernel, "has_entry_transport", False) is True
         previous_start = stamp
+        previous_due = None
         while not self.stopped.is_set():
-            first = self.engine.cable_pending and not self.probes
-            due = stamp + (1 if first else link_guard.HEARTBEAT)
-            start = stamp if first else due
-            if socks and not first:
+            if prepared:
+                start = stamp
+                due = pulse.prepared_due(stamp, previous_due)
+                previous_due = due
+            elif self.engine.cable_pending and not self.probes:
+                start, due = stamp, stamp + 1
+            elif socks:
                 start, due = pulse.schedule(stamp, previous_start)
+            else:
+                start = due = stamp + link_guard.HEARTBEAT
             if self.stopped.wait(max(0, start-time.monotonic())):
                 return
             previous_start = time.monotonic()

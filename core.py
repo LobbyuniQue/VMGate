@@ -88,6 +88,14 @@ class PolicyDenied(Denied):
     """A target or address explicitly excluded by the gateway policy."""
 
 
+class BlockedRegion(PolicyDenied):
+    """Expose a policy code without exposing any DNS answer or hostname."""
+
+    def __init__(self, country):
+        self.country = country
+        super().__init__("目标 IP 属于已封锁地区 " + country)
+
+
 class ECHRequired(Denied):
     """An exact-host exception could help. Other denials are never actionable."""
 
@@ -300,7 +308,7 @@ def _public_ip(value, countries):
     if countries is not None:
         cc = countries.lookup(addr)
         if isinstance(cc, str) and cc in BLOCKED_COUNTRIES:
-            raise PolicyDenied("目标 IP 属于已封锁地区 " + cc)
+            raise BlockedRegion(cc)
         codes = getattr(countries, "country_codes", None)
         if (not isinstance(cc, str) or cc in UNKNOWN_COUNTRIES or not re.fullmatch("[A-Z]{2}", cc)
                 or isinstance(codes, (set, frozenset)) and cc not in codes):
@@ -448,6 +456,7 @@ class Session:
         self.dns_reused = 0
         self.pulse_due = None
         self.pulse_hops = None
+        self.pulse_prepare = None
         self.probe_timings = None
         self.cancelled_probe_ms = None
         self.speed_test = False
@@ -479,6 +488,9 @@ class Session:
     def cancel_clients(self, preserve=()):
         # A mode transition retains only authenticated local replies. A full
         # stop always calls this without exceptions, including in mid-switch.
+        if self.pulse_prepare is not None:
+            self.pulse_prepare.close()
+            self.pulse_prepare = None
         for writer in tuple(self.writers):
             if writer not in preserve:
                 self.drop(writer)
@@ -576,8 +588,8 @@ async def _tunnel(session, addr, port, *, on_greeting=None):
     return await _open_chain(session, (addr, port), on_greeting)
 
 
-async def _open_chain(session, target, on_greeting=None):
-    """A missing target only prepares a fixed SOCKS relay for an admitted Web guest."""
+async def _open_chain(session, target, on_greeting=None, *, on_first=None):
+    """A missing target only authenticates a guarded SOCKS stream, with no CONNECT."""
     _check_chain(session)
     cfg = session.config
     second = cfg.second
@@ -606,6 +618,8 @@ async def _open_chain(session, target, on_greeting=None):
             if diagnostics and hasattr(cfg.local_core, "observe_first"):
                 cfg.local_core.observe_first(writer)
             await _connect_request(reader, writer, *first_target, cfg.auth, "第一跳")
+            if on_first is not None:
+                on_first()
         if second:
             stage = "secondHop"
             async with _hop_window(session, stage):
@@ -1047,7 +1061,10 @@ def _probe_reason(exc):
 
 
 async def _probe_target(session, target, addr):
-    reader, writer = await _tunnel(session, addr, 443)
+    # An opted-in switch can warm its first control stream during the last
+    # preflight. A method response doesn't grant a lease or open the guest.
+    options = {"on_greeting": session.pulse_prepare.start} if session.pulse_prepare else {}
+    reader, writer = await _tunnel(session, addr, 443, **options)
     try:
         tls = InnerTLS(reader, writer, target)
         await tls.request(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")

@@ -1,4 +1,5 @@
 """No system proxy, VM, live endpoint or imported credentials required."""
+import asyncio
 import base64
 from dataclasses import replace
 import json
@@ -189,7 +190,108 @@ class Parsing(unittest.TestCase):
                 settings.load(f)
 
 
+class Transport(unittest.TestCase):
+    def setUp(self):
+        self.node, self.relay = mihomo.check_route(settings.validate(draft()), US)
+        self.upstream = dict(scheme="http", host="127.0.0.1", port=9191,
+                             username="transport-user", password="transport-key")
+        self.owner = 322
+        self.listeners = self.enterContext(patch.object(mihomo, "_owners",
+            return_value=((bytes([127, 0, 0, 1]), self.owner),)))
+
+    def test_explicit_transport_can_only_carry_the_checked_tls_entry(self):
+        local = mihomo.EntryTransport(self.upstream, self.owner, self.node)
+        direct = json.loads(mihomo._payload(self.node, self.relay, 5678, "u", "p"))
+        body = mihomo._payload(self.node, self.relay, 5678, "u", "p", entry_transport=local)
+        routed = json.loads(body)
+        self.assertEqual(routed["rules"], direct["rules"])
+        first, transport = routed["proxies"]
+        self.assertEqual(first.pop("dialer-proxy"), transport["name"])
+        self.assertEqual(first, direct["proxies"][0])
+        self.assertEqual(transport, dict(name="VMGATE-TRANSPORT", type="http", server="127.0.0.1",
+            port=9191, udp=False, username="transport-user", password="transport-key"))
+        self.assertNotIn("transport-key", repr(local))
+        self.assertNotIn(SECOND["password"].encode(), body)
+        self.assertNotIn("dialer-proxy", self.node)
+        self.assertNotIn("transport-key", json.dumps(direct))
+        for change in (dict(type="hysteria2"), dict(server="1.0.0.1"), dict(port=444),
+                       dict(sni="example.net"), {"skip-cert-verify": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                mihomo._payload(dict(self.node, **change), self.relay, 5678, "u", "p", entry_transport=local)
+
+    def test_no_untrusted_or_replaced_listener_no_fallback(self):
+        for change in (dict(host="1.1.1.1"), dict(scheme="socks5"), dict(port=0),
+                       dict(password=""), dict(username=""), dict(username="in:valid")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                mihomo.EntryTransport(dict(self.upstream, **change), self.owner, self.node)
+        local = mihomo.EntryTransport(self.upstream, self.owner, self.node)
+        for changed in ((), ((bytes(4), self.owner),), ((bytes([127, 0, 0, 1]), self.owner + 1),)):
+            self.listeners.return_value = changed
+            self.assertFalse(local.available())
+            with self.assertRaises(ValueError):
+                mihomo._payload(self.node, self.relay, 5678, "u", "p", entry_transport=local)
+            with patch.object(mihomo, "installed", return_value=True), patch.object(mihomo, "_spawn") as launch:
+                with self.assertRaises(ValueError):
+                    mihomo.FirstHop(entry_transport=local).start(settings.validate(draft()), US)
+                launch.assert_not_called()
+
+
 class Guard(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(REAL, "opt-in Windows component")
+    async def test_entry_transport_refuses_without_fallback_and_loss_revokes(self):
+        requests, bypasses = [], []
+        async def refuse(reader, writer):
+            try:
+                requests.append(await reader.readuntil(b"\r\n\r\n"))
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+            finally:
+                writer.close()
+        async def trap(reader, writer):
+            bypasses.append(True)
+            writer.close()
+        host = "127.0.0.1"
+        async with (await asyncio.start_server(refuse, host, 0) as proxy,
+                    await asyncio.start_server(trap, host, 0) as direct):
+            port = proxy.sockets[0].getsockname()[1]
+            target = direct.sockets[0].getsockname()[1]
+            up = dict(scheme="http", host=host, port=port, username="local", password="temporary")
+            cfg = settings.validate(draft())
+            transport = mihomo.EntryTransport(up, os.getpid(), cfg["upstream"]["node"])
+            hop, lost = mihomo.FirstHop(entry_transport=transport), threading.Event()
+            generate = mihomo._payload
+            def loopback(*args, **kwargs):
+                # Keep the generated dialer & rules intact. Redirect any real
+                # attempt at bypassing CONNECT to our loopback trap.
+                data = json.loads(generate(*args, **kwargs))
+                data["proxies"][0].update(server=host, port=target)
+                return json.dumps(data).encode()
+            try:
+                with (patch.object(mihomo, "EXE", Path(os.environ["VMGATE_TEST_CORE"])),
+                      patch.object(mihomo, "_payload", loopback)):
+                    runtime = hop.start(cfg, US, lost.set)
+                self.assertTrue(hop.owns_port())
+                session = core.Session(core.Config.read(runtime))
+                session.countries = US
+                try:
+                    with self.assertRaises((core.Denied, OSError, asyncio.IncompleteReadError)):
+                        await asyncio.wait_for(core._open_chain(session, ("9.9.9.9", 443)), 6)
+                finally:
+                    session.cancel()
+                self.assertTrue(requests)
+                for header in requests:
+                    self.assertTrue(header.startswith(f"CONNECT {host}:{target} ".encode()))
+                    self.assertIn(core._credentials(up), header)
+                    self.assertNotIn(SECOND["password"].encode(), header)
+                self.assertFalse(bypasses)
+                self.assertFalse(lost.is_set())
+                proxy.close()
+                await proxy.wait_closed()
+                self.assertTrue(await asyncio.to_thread(lost.wait, 1.5))
+                self.assertFalse(hop.owns_port())
+            finally:
+                hop.close()
+
     async def test_changed_listener_does_not_receive_either_password(self):
         kernel = Mock()
         kernel.owns_port.return_value = False

@@ -133,7 +133,7 @@ def _vmess(encoded):
 
 
 def _uri(text):
-    if not text.isprintable() or re.search(r"%(?![0-9a-fA-F]{2})", text):
+    if len(text) > MAX_TEXT or not text.isprintable() or re.search(r"%(?![0-9a-fA-F]{2})", text):
         raise ValueError
     uri = urlsplit(text)
     label = unquote(uri.fragment, errors="strict")
@@ -178,9 +178,20 @@ def _uri(text):
             if "sni" in query:
                 node["sni"] = query.pop("sni")
     elif kind in ("trojan", "vless", "hysteria2", "tuic"):
-        for key in ("allowInsecure", "insecure", "skip-cert-verify"):
-            if query.pop(key, "0").lower() not in ("0", "false"):
+        flags = [query.pop(k).lower() for k in ("allowInsecure", "insecure", "skip-cert-verify") if k in query]
+        if len(flags) > 1:
+            raise InvalidNode("tls")
+        if flags and flags[0] not in ("0", "false"):
+            if flags[0] not in ("1", "true") or kind not in ("trojan", "hysteria2"):
                 raise InsecureTLS(INVALID)
+            # Remains forbidden by _normalise. Only explicit subscription
+            # conversion can replace this flag before normalisation.
+            node["skip-cert-verify"] = True
+        if kind == "trojan" and "peer" in query:
+            peer = _dns(query.pop("peer"))
+            if "sni" in query and _dns(query["sni"]) != peer:
+                raise InvalidNode("tls")
+            query["sni"] = peer
         if "sni" in query:
             node["servername" if kind == "vless" else "sni"] = query.pop("sni")
         if kind in ("trojan", "vless"):
@@ -220,6 +231,13 @@ def _uri(text):
     if query:
         raise ValueError
     return node, label
+
+
+def subscription_uri(text):
+    """Decode one opt-in bundle entry. The returned mapping is still untrusted."""
+    node, name = _uri(text)
+    node["name"] = name
+    return node
 
 
 def _transport_fields(node, out):

@@ -32,9 +32,13 @@ window.VMGateNodes = (() => {
     const label=last.failedStage==='firstHop'?'第一跳':known(stages,last.failedStage)?stages[last.failedStage]:'双跳验证';
     return last.reason?.includes(label)?last.reason:label+' · '+(last.reason || '未通过核验');
   }
+  const localTcpOnly = last => last.failedStage==='firstHop' && last.failureCode==='timeout' &&
+    last.routeHint==='tunnel' && last.entrySignal==='tcpConnected';
   function repair(last) {
     const {failedStage:stage,failureCode:code}=last;
     if(code==='policy') return '核对地区规则、节点地址和本机地区库。换用符合策略的节点。';
+    if(localTcpOnly(last))
+      return '本机 TCP 已连接，远端入口仍未确认。请在宿主代理的连接记录中核对该入口是直连、经代理还是被拦截。';
     if(stage==='firstHop' && code==='timeout') return '入口建链超时。先核对宿主选路和第一跳可达性，再用不同入口 IP 交叉测试。此结果无法确认第二跳是否过期。';
     if(code==='auth') return stage==='secondHop'?'在固定第二跳中重新填写账号、密码和认证方式，再测试。':'向提供方核实第一跳凭据与有效期，更新来源后再测。';
     if(certificateIssue(last)) return certificateIssues[last.certificateIssue]+'请保留证书校验。';
@@ -192,9 +196,9 @@ window.VMGateNodes = (() => {
           <p class="n-help" id="n-mode-help"></p>
           <details id="n-advanced"><summary>支持的格式与证书选项</summary>
           <label id="n-verify-box"><input id="n-verify" type="checkbox" aria-describedby="n-verify-help">改用强制验签</label>
-          <p id="n-verify-help" class="n-help">仅用于标记跳过验签的 Clash Trojan 和 Hysteria2 节点。连接时必须通过证书校验，失败即阻断。</p>
-          <p>支持 SS、VMess、VLESS、Trojan、Hysteria2、TUIC v5、SOCKS5、HTTP 和 HTTPS。可导入多行链接、Base64、Clash 的 proxies、sing-box 的 outbounds 或节点 JSON。纯地址清单请先指定协议。每次最多 512 KiB 或 1,000 条。</p>
-          <p>仅提取节点，忽略分流规则和监听设置，拒绝不安全的证书选项、插件和配置引用。域名须经双跳解析后再用。</p></details>
+          <p id="n-verify-help" class="n-help">适用于 Clash、Base64 和 sing-box 订阅中的 Trojan、Hysteria2。连接时必须通过证书校验，失败即阻断。</p>
+          <p>支持 SS、VMess、VLESS、Trojan、Hysteria2、TUIC v5、SOCKS5、HTTP 和 HTTPS。纯地址清单请先指定协议。每次最多 512 KiB、1,000 条。</p>
+          <p>仅提取节点，忽略分流和监听设置。域名需经双跳解析。拒绝插件、配置引用和关闭验签。</p></details>
           <div class="n-end"><button type="button" id="n-back">取消</button><button type="button" id="n-prepare" class="n-primary">检查并预览</button></div>
         </div>
         <div id="n-confirm" class="n-form" hidden></div>
@@ -837,7 +841,7 @@ window.VMGateNodes = (() => {
       summary.append(tag('p','n-help','第一跳传输 '+transport+' · 宿主选路 '+route+(last.exit?' · 出口 '+region(last.exit):'')));
       if(known(entrySignals,last.entrySignal)){
         const timing=last.timingsMs?.entryTcp;
-        summary.append(tag('p','n-help','入口观测 · '+entrySignals[last.entrySignal]+(milliseconds(timing)?' · '+relayStages.entryTcp+' '+timing+' ms':'')));
+        summary.append(tag('p','n-help','入口观测 · '+entrySignals[last.entrySignal]+(milliseconds(timing)?' · 最多 '+timing+'\u00a0ms':'')));
       }
       panel.append(summary);
       if(!last.ok) panel.append(tag('p','n-warn',repair(last)));
@@ -858,7 +862,9 @@ window.VMGateNodes = (() => {
       }
       actions.append(retry);
       panel.append(actions);
-      if(['tunnel','virtual'].includes(last.routeHint)) panel.append(tag('p','n-warn','系统选路经过'+route+'，可能受宿主 TUN 影响。仅凭选路无法判断原因，请核对该入口的宿主路由。'));
+      if(!last.ok && ['tunnel','virtual'].includes(last.routeHint) && !localTcpOnly(last)) {
+        panel.append(tag('p','n-help','系统选路经过'+route+'，可能受宿主 TUN 影响。是否经代理取决于宿主的分流规则。'));
+      }
       const unknown=[];
       function meter(labels) {
         const table=tag('dl','n-meter');

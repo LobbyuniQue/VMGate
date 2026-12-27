@@ -153,8 +153,8 @@ async def exercise():
     async with await asyncio.start_server(emulator, HOST, 0) as server:
         port = server.sockets[0].getsockname()[1]
         generate = mihomo._payload
-        def local_node(node, *args):
-            assert node == UP
+        def local_node(node, *args, entry_transport=None):
+            assert node == UP and entry_transport is None
             return generate(dict(node, server=HOST, port=port), *args)
         hop, lost = mihomo.FirstHop(), threading.Event()
         session = None
