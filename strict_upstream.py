@@ -87,7 +87,11 @@ async def socks5_authenticate(reader, writer, basic_auth, *, on_greeting=None, m
         if selected != method:
             raise FixedRelayAuthError("固定 SOCKS5 第二跳拒绝所配置的认证方式。")
     if on_greeting is not None:
-        on_greeting()
+        # Race winners claim their stream synchronously. A request negotiating
+        # during DNS must also wait for admission before writing credentials.
+        barrier = on_greeting()
+        if barrier is not None:
+            await barrier
     if credentials:
         with measure("relayAuth"):
             version, status = await _exchange(reader, writer, credentials, 2, "relayAuthReply")

@@ -34,7 +34,6 @@ DNS_LIMIT = 64 * 1024
 DNS_IDLE_SECONDS = 10
 DNS_REUSE_TIMEOUT = 1.4
 DNS_PAIR_WAIT = .35
-TRANSPORT_DNS_PAIR_WAIT = .65
 SETUP_TIMEOUT = 18
 SPEED_FIRST_TUNNEL_TIMEOUT = 8
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
@@ -453,6 +452,7 @@ class Session:
         self.pending_dns: dict[str, _PendingDNS] = {}
         self.dns_idle = None
         self.dns_reopen = None
+        self.dns_slot = None
         self.dns_borrowers: set[asyncio.Task] = set()
         self.dns_reused = 0
         self.pulse_due = None
@@ -823,6 +823,7 @@ def _dns_addresses(session, host, typ, records):
     if not isinstance(records, list) or len(records) > 128:
         raise Denied("加密 DNS 记录异常")
     aliases, owners, addresses = {}, set(), []
+    blocked = None
     for record in records:
         if (not isinstance(record, dict) or type(record.get("type")) is not int
                 or not isinstance(record.get("name"), str) or not isinstance(record.get("data"), str)):
@@ -839,7 +840,13 @@ def _dns_addresses(session, host, typ, records):
             if aliases.setdefault(owner, target) != target:
                 raise Denied("加密 DNS 别名指向多个目标")
         elif record["type"] in (1, 28):
-            ip = _public_ip(record["data"], session.countries)
+            try:
+                ip = _public_ip(record["data"], session.countries)
+            except BlockedRegion as exc:
+                # Valid public IP, forbidden destination. Still check the type,
+                # remaining records and owners before classifying the response.
+                blocked = exc.country
+                ip = record["data"]
             if record["type"] != typ or (":" in ip) != (typ == 28):
                 raise Denied("加密 DNS 地址类型错误")
             owners.add(owner)
@@ -854,10 +861,17 @@ def _dns_addresses(session, host, typ, records):
         terminal = aliases[terminal]
     if len(seen) != len(aliases) or owners - {terminal}:
         raise Denied("加密 DNS 地址与查询名称不匹配")
+    if blocked is not None:
+        raise BlockedRegion(blocked)
     return addresses
 
 
-async def _dns(session, host, qtype):
+def _transport_dns(session):
+    return (session.dns_slot is not None
+            and getattr(session.config.local_core, "has_entry_transport", False) is True)
+
+
+async def _dns(session, host, qtype, *, can_reopen=None):
     resolver = _public_ip(RESOLVER_IP, session.countries)
     persistent = session.dns_idle is not None
     if persistent:
@@ -884,8 +898,15 @@ async def _dns(session, host, qtype):
                 # Only a stale idle stream, only before any response header bytes.
                 # A fresh attempt must go through the same chain, within the caller's
                 # existing budget. Authentication and policy failures never retry.
-                if tls.buf or session.closed or not session.dns_reopen or not session.dns_reopen():
+                if tls.buf or session.closed or not session.dns_reopen:
                     raise
+                if can_reopen is not None and not can_reopen():
+                    raise
+                if not session.dns_reopen():
+                    raise
+                if borrower is not None:
+                    session.dns_borrowers.discard(borrower)
+                    borrower = None
                 session.drop(writer)
                 writer = tls = None
         if tls is None:
@@ -907,13 +928,23 @@ async def _dns(session, host, qtype):
                 or not isinstance(question[0].get("name"), str)
                 or _hostname(question[0].get("name"), session.config.regional) != host):
             raise Denied("加密 DNS 问题与目标不匹配")
-        addresses = _dns_addresses(session, host, typ, answer.get("Answer", []))
+        blocked = None
+        try:
+            addresses = _dns_addresses(session, host, typ, answer.get("Answer", []))
+        except BlockedRegion as exc:
+            if not _transport_dns(session):
+                raise
+            # The authenticated resolver answered correctly. Only its clean
+            # connection can be used again, never the target or the denial.
+            blocked = exc.country
         # Only authenticated, fully framed responses can return to this session.
         # Never cache an answer or downgrade the resolver transport.
         if (persistent and status.startswith(b"HTTP/1.1 ") and
                 all(v.lower() == b"keep-alive" for v in headers.get(b"connection", []))
                 and _dns_return(session, tls)):
             writer = None
+        if blocked is not None:
+            raise BlockedRegion(blocked)
         return addresses
     finally:
         if borrower is not None:
@@ -923,20 +954,42 @@ async def _dns(session, host, qtype):
 
 
 async def _query_both(session, target):
-    # A short burst may catch both warm streams in use. Wait only for current
-    # borrowers, within the caller's original deadline. Never share their answers.
-    if session.dns_borrowers and len(session.dns_idle or ()) < 2:
-        # A transported first hop adds a round trip. Prefer a busy, already
-        # authenticated DoH stream over another dial, inside the same budget.
-        transported = getattr(session.config.local_core, "has_entry_transport", False) is True
-        wait = TRANSPORT_DNS_PAIR_WAIT if transported else DNS_PAIR_WAIT
-        await asyncio.wait(tuple(session.dns_borrowers), timeout=wait)
+    # A transported switch queues each family separately. A snapshot of the
+    # borrowers would wake every waiting name for the same two HTTP/1 streams.
+    slot = session.dns_slot
+    queued = _transport_dns(session)
+    if not queued and session.dns_borrowers and len(session.dns_idle or ()) < 2:
+        await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT)
         if session.closed:
             raise Denied("网关已锁定")
-    # Both families must succeed. If either fails, close the other tunnel too.
-    tasks = [asyncio.create_task(_dns(session, target, typ)) for typ in ("A", "AAAA")]
+
+    refused = False
+
+    async def lookup(typ):
+        nonlocal refused
+        if slot is None:
+            return await _dns(session, target, typ)
+        async with slot(queued):
+            if refused:
+                raise Denied("同一目标的解析已被拒绝")
+            try:
+                return await _dns(session, target, typ, can_reopen=lambda: not refused)
+            except BlockedRegion:
+                # Mark the refusal before a waiting sibling can acquire a slot.
+                refused = True
+                raise
+
+    # Both families must succeed for admission. Cancel outstanding requests on failure.
+    tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]
     try:
         v4, v6 = await asyncio.gather(*tasks)
+    except BlockedRegion:
+        # Only drain a sibling already reading an authenticated DoH stream.
+        # Its read deadline still applies. Bound even a stalled body, inside
+        # the original caller deadline. Never use the result for admission.
+        if queued and (active := session.dns_borrowers.intersection(tasks)):
+            await asyncio.wait(active, timeout=DNS_REUSE_TIMEOUT)
+        raise
     finally:
         for task in tasks:
             task.cancel()
@@ -1776,6 +1829,9 @@ class Engine:
     async def _web_tunnel(self, session, addr, port):
         return await _tunnel(session, addr, port)
 
+    def _web_request(self, session, port):
+        return contextlib.nullcontext(self._web_tunnel)
+
     def _can_forward(self, session, peer):
         # Check the live, in-memory deadlines. Neighbor-table reads belong to
         # admission and the identity guard, not the per-chunk data path.
@@ -1831,21 +1887,21 @@ class Engine:
                     grant_timer.reschedule(asyncio.get_running_loop().time() + _grant_remaining(expiry))
                 phase = "dns"
                 _require_permit(permitted)
-                addresses = await _resolve(session, host)
-                _require_permit(permitted)
-                if expiry is not None:
-                    _grant_remaining(expiry)
-                if rule and rule.ip_policy == "anthropic":
-                    for address in addresses:
-                        ip = ipaddress.ip_address(address)
-                        if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
-                            raise PolicyDenied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
-                addr = addresses[0]
-                # The measured interval includes both proxy handshakes, not DNS,
-                # client think time or the destination's TLS response.
-                phase = "connect"
-                start = session.traffic.clock()
-                remote, upstream = await self._web_tunnel(session, addr, port)
+                async with self._web_request(session, port) as dial:
+                    addresses = await _resolve(session, host)
+                    _require_permit(permitted)
+                    if expiry is not None:
+                        _grant_remaining(expiry)
+                    if rule and rule.ip_policy == "anthropic":
+                        for address in addresses:
+                            ip = ipaddress.ip_address(address)
+                            if not any(ip in prefix for prefix in ANTHROPIC_INGRESS):
+                                raise PolicyDenied("Claude ECH 目标不属于 Anthropic 入站网段，已阻断")
+                    addr = addresses[0]
+                    # Measure the remaining tunnel wait from the DNS decision.
+                    phase = "connect"
+                    start = session.traffic.clock()
+                    remote, upstream = await dial(session, addr, port)
                 _require_permit(permitted)
                 if expiry is not None:
                     _grant_remaining(expiry)

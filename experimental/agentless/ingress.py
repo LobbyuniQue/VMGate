@@ -91,9 +91,12 @@ class PipeIngress(web.Ingress):
         self.web_until = 0
         self.web_started = 0
         self.web_slots = {}
+        self.negotiating = False
         self.refresh_at = 0
         self.dns_metrics = dict(warmups=0, warmFailures=0, reopens=0, servfail=0, answers=0, lastMs=None)
         session.dns_reopen = self._reopen_dns
+        self.dns_slots = asyncio.Semaphore(2)
+        session.dns_slot = self._dns_slot
         self.counter = self.ack = self.lease = 0
         self.dhcp_stage = "waiting"
         self.dhcp_start = self.dhcp_ms = None
@@ -186,6 +189,15 @@ class PipeIngress(web.Ingress):
         # Normal requests still need valid(), including an unexpired lease.
         return bool(self.counter and self.is_serving() and super().valid(peer))
 
+    @contextlib.asynccontextmanager
+    async def _dns_slot(self, queued):
+        # Bound both cold dials and reuse without caching a DNS answer. Waiting
+        # consumes the original request deadline and confers no right to send.
+        async with self.dns_slots if queued else contextlib.nullcontext():
+            if not self._can_prepare():
+                raise core.Denied("加密 DNS 连接许可已失效")
+            yield
+
     def _reopen_dns(self):
         if not self._can_prepare():
             return False
@@ -227,8 +239,7 @@ class PipeIngress(web.Ingress):
             self.fail("dns")
 
     async def answer(self, data, peer, *, deadline=None):
-        # A speculative cold dial cannot hold up an actual query. _query_both
-        # already waits briefly for borrowed warm streams within the budget.
+        # Both address families share the caller's original time budget.
         started = time.monotonic()
         response = await super().answer(data, peer, deadline=deadline)
         if response:
@@ -295,6 +306,71 @@ class PipeIngress(web.Ingress):
         if self.web_slots.pop(task, None) is not None:
             self.session.drop(writer)
 
+    @contextlib.asynccontextmanager
+    async def requested_tunnel(self, port):
+        """Overlap one requested SOCKS method exchange with fresh DNS.
+
+        The guest has already supplied an authorized HTTP Host or TLS SNI.
+        This is a single-use dial, never a standby or a retry.
+        """
+        session, peer = self.session, (self.session.config.guest, port)
+        if not self.valid(peer):
+            raise core.Denied("来宾出网许可已失效")
+        approved = asyncio.Event()
+        claimed = False
+
+        async def before_auth():
+            await approved.wait()
+            if not self.valid(peer):
+                raise core.Denied("来宾出网许可已失效")
+            core._check_chain(session)
+
+        async def finish(owner, address, target_port):
+            nonlocal claimed
+            if owner is not session or port != target_port or claimed or not self.valid(peer):
+                raise core.Denied("来宾出网许可已失效")
+            addr = core._public_ip(address, session.countries)
+            approved.set()
+            reader, writer = await pending
+            claimed = True
+            return await self._finish_web(reader, writer, addr, port)
+
+        pending = asyncio.create_task(core._open_chain(session, None, on_greeting=before_auth))
+        session.tasks.add(pending)
+        self.negotiating = True
+        try:
+            yield finish
+        finally:
+            self.negotiating = False
+            session.tasks.discard(pending)
+            if not claimed and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            if not claimed and not pending.cancelled() and pending.exception() is None:
+                session.drop(pending.result()[1])
+
+    async def _finish_web(self, reader, writer, address, port):
+        session = self.session
+        peer = (session.config.guest, port)
+        try:
+            if not self.valid(peer):
+                raise core.Denied("来宾出网许可已失效")
+            if (writer.is_closing() or reader.at_eof() or reader.exception()
+                    or getattr(reader, "_buffer", None)):
+                raise core.Denied("固定代理在收到目标前返回了异常数据")
+            core._check_chain(session)
+            addr = core._public_ip(address, session.countries)
+            self._prepare_web(2)
+            await strict_upstream.socks5_finish(reader, writer, addr, port)
+            if not self.valid(peer):
+                raise core.Denied("来宾出网许可已失效")
+            return reader, writer
+        except BaseException as exc:
+            session.drop(writer)
+            if isinstance(exc, strict_upstream.FixedRelayError):
+                raise core.Denied(str(exc)) from None
+            raise
+
     async def web_tunnel(self, address, port):
         session = self.session
         peer = (session.config.guest, port)
@@ -321,24 +397,7 @@ class PipeIngress(web.Ingress):
             if time.monotonic() >= deadline or writer.is_closing() or reader.at_eof():
                 session.drop(writer)
                 continue
-            if reader.exception() or getattr(reader, "_buffer", None):
-                session.drop(writer)
-                raise core.Denied("固定代理在收到目标前返回了异常数据")
-            try:
-                if not self.valid(peer):
-                    raise core.Denied("来宾出网许可已失效")
-                core._check_chain(session)
-                addr = core._public_ip(address, session.countries)
-                self._prepare_web(2)
-                await strict_upstream.socks5_finish(reader, writer, addr, port)
-                if not self.valid(peer):
-                    raise core.Denied("来宾出网许可已失效")
-                return reader, writer
-            except BaseException as exc:
-                session.drop(writer)
-                if isinstance(exc, strict_upstream.FixedRelayError):
-                    raise core.Denied(str(exc)) from None
-                raise
+            return await self._finish_web(reader, writer, address, port)
         if not self.valid(peer):
             raise core.Denied("来宾出网许可已失效")
         return await core._tunnel(session, address, port)
@@ -404,6 +463,7 @@ class PipeIngress(web.Ingress):
             task.cancel()
         self.web_slots.clear()
         self.session.dns_reopen = None
+        self.session.dns_slot = None
         if self.priming and not self.priming.done():
             self.priming.cancel()
         if self.timer:
@@ -465,6 +525,13 @@ class SwitchEngine(web.WebEngine):
 
     async def _web_tunnel(self, session, addr, port):
         return await session.server.web_tunnel(addr, port)
+
+    def _web_request(self, session, port):
+        group = session.server
+        if (session.pulse_prepare is not None and not group.web_slots and not group.negotiating
+                and 0 < group.web_until <= time.monotonic() and port in (80, 443)):
+            return group.requested_tunnel(port)
+        return super()._web_request(session, port)
 
     def disconnect(self, session, number):
         async def cancel():
