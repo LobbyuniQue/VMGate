@@ -904,6 +904,9 @@ async def _dns(session, host, qtype, *, can_reopen=None):
                     raise
                 if not session.dns_reopen():
                     raise
+                if borrower is not None:
+                    session.dns_borrowers.discard(borrower)
+                    borrower = None
                 session.drop(writer)
                 writer = tls = None
         if tls is None:
@@ -963,22 +966,29 @@ async def _query_both(session, target):
     refused = False
 
     async def lookup(typ):
+        nonlocal refused
         if slot is None:
             return await _dns(session, target, typ)
         async with slot(queued):
-            return await _dns(session, target, typ, can_reopen=lambda: not refused)
+            if refused:
+                raise Denied("同一目标的解析已被拒绝")
+            try:
+                return await _dns(session, target, typ, can_reopen=lambda: not refused)
+            except BlockedRegion:
+                # Mark the refusal before a waiting sibling can acquire a slot.
+                refused = True
+                raise
 
     # Both families must succeed for admission. Cancel outstanding requests on failure.
     tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]
     try:
         v4, v6 = await asyncio.gather(*tasks)
     except BlockedRegion:
-        refused = True
-        # The target is already refused. Give only a sibling already using
-        # an authenticated DoH connection a short chance to finish its frame.
-        # No new dial, detached task, stored result or extension to the caller.
+        # Only drain a sibling already reading an authenticated DoH stream.
+        # Its read deadline still applies. Bound even a stalled body, inside
+        # the original caller deadline. Never use the result for admission.
         if queued and (active := session.dns_borrowers.intersection(tasks)):
-            await asyncio.wait(active, timeout=DNS_PAIR_WAIT)
+            await asyncio.wait(active, timeout=DNS_REUSE_TIMEOUT)
         raise
     finally:
         for task in tasks:

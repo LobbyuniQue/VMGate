@@ -204,12 +204,55 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
                 await request(data)
             tls.request = send
         self.result = "1.2.3.4"
-        response = await self.group.answer(question(), self.peer)
+        # The sibling is already reading, not trying to borrow somebody else's
+        # socket. A slower reply must not be cut off by the pool contention timer.
+        with patch.object(core, "DNS_PAIR_WAIT", .005):
+            response = await self.group.answer(question(), self.peer)
         self.assertEqual((response[3] & 15, response[7]), (5, 0))
         self.assertFalse(self.group.leases)
         self.assertEqual(len(self.s.dns_idle), 2)
         self.result = "8.8.8.8"
         self.assertEqual(await core._resolve(self.s, "another.example.com"), [self.result])
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_refused_pair_does_not_start_a_sibling_still_waiting_for_a_slot(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.result = "1.2.3.4"
+        async with self.group.dns_slots:
+            response = await self.group.answer(question(), self.peer)
+        self.assertEqual((response[3] & 15, response[7]), (5, 0))
+        self.assertFalse(self.group.leases)
+        self.assertEqual(self.tunnel.await_count, 1)
+        self.assertEqual([item["type"] for _, item in self.used], [1])
+
+    async def test_stuck_body_after_refusal_is_cancelled_and_never_pooled(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def stuck_body(*args):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        for tls, _ in self.s.dns_idle.values():
+            async def send(data, request=tls.request, conn=tls):
+                await request(data)
+                if b"type=AAAA " in data:
+                    conn.body = stuck_body
+                else:
+                    await started.wait()
+            tls.request = send
+        self.result = "1.2.3.4"
+        with patch.object(core, "DNS_REUSE_TIMEOUT", .1):
+            response = await asyncio.wait_for(self.group.answer(question(), self.peer), .8)
+        self.assertEqual((response[3] & 15, response[7]), (5, 0))
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(self.s.dns_borrowers or self.group.leases)
+        self.assertEqual(len(self.s.dns_idle), 1)
         self.assertEqual(self.tunnel.await_count, 2)
 
     async def test_late_dns_reset_after_refusal_never_opens_a_replacement(self):
