@@ -289,8 +289,17 @@ class Gateway:
         with self.lock:
             if self.stopped.is_set():
                 return
-            self.reason = stage + ("."+detail if detail else "")
             self.active = False
+            self.reason = stage + ("."+detail if detail else "")
+            # An in-flight heartbeat or prepared CONNECT can see EOF before
+            # the process watcher runs. Only refine generic network failures.
+            if (self.kernel and stage in ("firstHop", "secondHop", "exit")
+                    and detail in ("network", "heartbeat.network")):
+                try:
+                    if not self.kernel.alive():
+                        self.reason = "kernel"
+                except OSError:
+                    pass  # Keep the observed failure and finish revoking.
             self.stopped.set()
         try:
             self.engine.stop()

@@ -1,5 +1,6 @@
 """RC6. Drive the real A/AAAA, pooling, lease and shutdown paths without a live proxy."""
 import asyncio
+from dataclasses import replace
 import json
 from pathlib import Path
 import ssl
@@ -136,6 +137,31 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
         self.assertEqual(self.s.dns_reused, 4)
         self.assertFalse(self.s.pending_dns)
+
+    async def test_transported_pair_avoids_a_cold_dial_on_a_longer_round_trip(self):
+        # On the transported route both borrowed DoH streams returned in
+        # ~400 ms. Starting over at 350 ms added a full relay handshake.
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        handle = asyncio.get_running_loop().call_later(.43, release.set)
+        self.addCleanup(handle.cancel)
+        result = await self.group.answer(question("example.org"), self.peer)
+        self.assertEqual(await busy, ["8.8.8.8"])
+        self.assertEqual(result[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
+
+    async def test_extra_wait_never_extends_the_dns_deadline(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        deadline = asyncio.get_running_loop().time() + .045
+        result = await self.group.answer(question("example.org"), self.peer, deadline=deadline)
+        self.assertEqual(result[3] & 15, 2)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertFalse(busy.done())
+        self.assertNotIn("example.org", self.group.leases)
+        release.set()
+        await busy
 
     async def test_burst_wait_is_bounded_and_does_not_cancel_current_users(self):
         busy, release = await self.occupy_pair()
@@ -587,6 +613,44 @@ class RecoveryStatus(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(gate.reason, "exit.expired")
         self.assertEqual(gate.probes, 0)
+
+    def test_kernel_exit_racing_an_interrupted_heartbeat_is_identified(self):
+        for alive, code, expected in (
+            (False, "network", "kernel"), (True, "network", "exit.heartbeat.network"),
+            (False, "auth", "exit.heartbeat.auth"), (False, "tls", "exit.heartbeat.tls"),
+            (False, "timeout", "exit.heartbeat.timeout"),
+        ):
+            with self.subTest(code=code, alive=alive):
+                gate = self.make_gate()
+                gate.kernel = Mock()
+                gate.kernel.alive.return_value = alive
+                self.engine.heartbeat.side_effect = core.HeartbeatError(code, "exit")
+                gate._pulses(time.monotonic())
+                self.assertEqual(gate.reason, expected)
+                self.assertTrue(gate.stopped.is_set())
+                self.assertFalse(gate.allowed())
+                gate.stop("manual")
+                self.assertEqual(gate.reason, expected)
+                gate.kernel.close.assert_called_once_with()
+
+    def test_prepared_connection_loss_uses_the_same_exit_evidence(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        gate.kernel.alive.return_value = False
+        self.engine.link_failure("secondHop", "network")
+        self.assertEqual(gate.reason, "kernel")
+        self.assertFalse(gate.allowed())
+
+    def test_process_query_error_does_not_delay_revocation(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        gate.kernel.alive.side_effect = OSError("query failed")
+        gate.stop("firstHop", "network")
+        self.assertTrue(gate.stopped.is_set())
+        self.assertEqual(gate.reason, "firstHop.network")
+        self.assertFalse(gate.allowed())
+        self.engine.stop.assert_called_once_with()
+        gate.kernel.close.assert_called_once_with()
 
     def test_terminal_heartbeat_reports_public_reason_without_reopening(self):
         for stage, code, wording in (("secondHop", "timeout", "超时"), ("exit", "changed", "IP"),

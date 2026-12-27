@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -191,6 +192,29 @@ class Parsing(unittest.TestCase):
 
 
 class Transport(unittest.TestCase):
+    def test_wait_for_process_exit_while_monitoring_transport(self):
+        transport, process, lost = Mock(), Mock(), Mock()
+        hop = mihomo.FirstHop(entry_transport=transport)
+        hop.proc = process
+        process.poll.return_value = None
+        process.wait.side_effect = [mihomo.subprocess.TimeoutExpired("test", .25), 1]
+        transport.available.side_effect = [True, True, False]
+        with patch.object(hop.closed, "wait") as sleep:
+            hop._watch(lost)
+        sleep.assert_not_called()
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertEqual(transport.available.call_count, 2)
+        lost.assert_called_once_with()
+
+    def test_expected_shutdown_during_wait_is_not_a_failure(self):
+        hop = mihomo.FirstHop(entry_transport=Mock())
+        hop.proc, lost = Mock(), Mock()
+        hop.proc.poll.return_value = None
+        hop.proc.wait.side_effect = lambda **kwargs: hop.closed.set()
+        with patch.object(hop.closed, "wait", side_effect=AssertionError):
+            hop._watch(lost)
+        lost.assert_not_called()
+
     def setUp(self):
         self.node, self.relay = mihomo.check_route(settings.validate(draft()), US)
         self.upstream = dict(scheme="http", host="127.0.0.1", port=9191,
@@ -448,6 +472,18 @@ class Agentless(unittest.TestCase):
 
     @unittest.skipUnless(REAL, "opt-in Windows component")
     def test_switch_revokes_on_exit_even_before_its_watchdog_tick(self):
+        self.check_process_exit(None)
+
+    @unittest.skipUnless(REAL, "opt-in Windows component")
+    def test_switch_observes_process_exit_with_entry_transport(self):
+        with socket.socket() as listener:
+            listener.bind((mihomo.HOST, 0))
+            listener.listen()
+            up = dict(scheme="http", host=mihomo.HOST, port=listener.getsockname()[1],
+                      username="loopback", password="fixture")
+            self.check_process_exit(mihomo.EntryTransport(up, os.getpid(), NODE))
+
+    def check_process_exit(self, transport):
         source = ui.route(self.request, self.target)
         engine = Mock()
         def verified(_):
@@ -460,13 +496,13 @@ class Agentless(unittest.TestCase):
               patch.object(gateway.core, "Countries", return_value=US),
               patch.object(gateway, "verify_adapter"), patch.object(gateway.link_guard, "sample_private_switch"),
               patch.object(gateway, "SwitchEngine", return_value=engine)):
-            gate = gateway.Gateway(self.target, source, Path("dummy"), "x")
+            gate = gateway.Gateway(self.target, source, Path("dummy"), "x", entry_transport=transport)
             try:
                 with patch.object(gate, "_spawn"):
                     gate.start()
                 self.assertTrue(gate.allowed())
                 gate.kernel.proc.kill()
-                self.assertTrue(gate.stopped.wait(2))
+                self.assertTrue(gate.stopped.wait(1.5))
                 self.assertFalse(gate.allowed())
                 self.assertEqual(gate.reason, "kernel")
                 self.assertEqual(self.target.confirm.call_count, 2)
