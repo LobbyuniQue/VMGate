@@ -19,15 +19,15 @@ PREPARE_PAUSE = .25
 def prepared_due(verified, previous_due):
     """Advance only the first check for the cable barrier.
 
-    For the rest, leave the normal two-second idle interval for SOCKS
-    authentication wherever possible. A new first-hop ack can occur just
-    after the previous due time. Budget for it even on a slow exit check.
+    Keep at least one normal greeting interval in the next hop window,
+    even when the previous trace took longer than usual. A new first-hop
+    ack can occur just after the previous due time.
     The actual hop deadlines still use ack times, not this schedule.
     """
     if previous_due is None:
         return verified + 1
     return min(verified + link_guard.HEARTBEAT,
-               previous_due + link_guard.HOP_SILENCE - .75)
+               previous_due + link_guard.HOP_SILENCE - GREETING_WAIT)
 
 
 class Prepared:
@@ -82,6 +82,45 @@ class Prepared:
                     "timeout" if isinstance(error, TimeoutError) else "network")
             self._fail(getattr(error, "gateway_stage", "secondHop"), code)
 
+    async def _negotiate(self, leg):
+        """Race only the method reply, never credentials or destinations."""
+        attempts = []
+        winner = None
+
+        def accept():
+            nonlocal winner
+            if winner is not None or self.live.closed:
+                raise asyncio.CancelledError
+            # Called synchronously after method validation, before any auth write.
+            winner = asyncio.current_task()
+            for task in attempts:
+                if task is not winner:
+                    task.cancel()
+
+        previous = self.first
+        primary = asyncio.create_task(core._open_chain(leg, None, on_greeting=accept, on_first=self._ack))
+        attempts.append(primary)
+        try:
+            await asyncio.wait(attempts, timeout=GREETING_WAIT)
+            if primary.done() or winner or self.first == previous or self.live.closed:
+                return await primary, None
+            # The original first-hop clock remains authoritative. A second
+            # local CONNECT cannot refresh it or rescue an observed failure.
+            spare = asyncio.create_task(core._open_chain(leg, None, on_greeting=accept, on_first=None))
+            attempts.append(spare)
+            done, _ = await asyncio.wait(attempts, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if not task.cancelled():
+                    task.result()
+            if winner is None:
+                raise core.Denied("心跳协商已中止")
+            return await winner, winner is spare
+        finally:
+            for task in attempts:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*attempts, return_exceptions=True)
+
     async def _authenticate(self):
         # The preparatory leg has no listener or traffic and cannot renew a
         # probe. Hand ownership to this exact live session before returning.
@@ -89,10 +128,10 @@ class Prepared:
         leg.countries, leg.guard_token = self.live.countries, self.guard
         try:
             async with asyncio.timeout(link_guard.HOP_SILENCE):
-                reader, writer = await core._open_chain(leg, None, on_first=self._ack)
+                (reader, writer), reserve = await self._negotiate(leg)
             leg.writers.remove(writer)
             self.live.keep(writer)
-            return reader, writer, self.first
+            return reader, writer, self.first, reserve
         finally:
             leg.cancel()
 
@@ -103,8 +142,10 @@ class Prepared:
         stats["started"] += 1
         address = core._public_ip(core.RESOLVER_IP, probe.countries)
         async with core._hop_window(probe, "secondHop"):
-            reader, writer, first = await self.pending
+            reader, writer, first, reserve = await self.pending
             self.pending = None
+            if reserve is not None:
+                stats["reserved"] += 1
             self.live.writers.remove(writer)
             probe.keep(writer)
             previous = probe.pulse_hops.get("firstHop")
@@ -125,7 +166,10 @@ class Prepared:
                 raise core.HeartbeatError("timeout", "secondHop")
             self.start()
             await strict_upstream.socks5_finish(reader, writer, address, 443)
-        return await core._exit_response(probe, core.InnerTLS(reader, writer, core.TRACE_NAME))
+        country = await core._exit_response(probe, core.InnerTLS(reader, writer, core.TRACE_NAME))
+        if reserve:
+            stats["selected"] += 1
+        return country
 
 
 def schedule(verified, previous_start):

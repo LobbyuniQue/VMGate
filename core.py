@@ -632,7 +632,8 @@ async def _open_chain(session, target, on_greeting=None, *, on_first=None):
                 if second.scheme == "socks5":
                     try:
                         if target is None:
-                            await strict_upstream.socks5_authenticate(reader, writer, second.auth)
+                            await strict_upstream.socks5_authenticate(reader, writer, second.auth,
+                                                                      on_greeting=on_greeting)
                             return reader, writer
                         options = {} if session.pulse_due is None else {"connect_at": session.pulse_due}
                         if diagnostics:
