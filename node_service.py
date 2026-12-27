@@ -40,6 +40,7 @@ class _Proposal:
     revision: str
     imported: dict | None = None
     answers: dict | None = None
+    preview_revision: str | None = None
 
 
 def _risk(relay):
@@ -196,6 +197,7 @@ class NodeService:
 
     def _view(self, data, cfg, p, stamp, online):
         info = dict(token=stamp, online=online, fixedReady=False, fixedRisk=False,
+                    migrateAvailable=not online and self.library.preview_source() is not None,
                     saved=False, savedRisk=False, fixedReason=BAD_FIXED, savedReason=NO_ROUTE)
         relay = None
         try:
@@ -383,6 +385,17 @@ class NodeService:
         if pending.imported is not None:
             if "choices" in p:
                 raise PublicError(BAD_CHOICE)
+            if pending.preview_revision is not None:
+                if online:
+                    raise PublicError(OFFLINE)
+                source = self.library.preview_source()
+                if not source or source.read()["revision"] != pending.preview_revision:
+                    raise PublicError(EXPIRED)
+                countries = self._countries()
+                for ident in pending.imported["nodes"].keys() - data["nodes"].keys():
+                    row = pending.imported["nodes"][ident]
+                    if subscriptions.check_node(row["node"], countries) != row["country"]:
+                        raise PublicError(EXPIRED)
             return pending.imported
         if online:
             raise PublicError(OFFLINE)
@@ -512,6 +525,22 @@ class NodeService:
             return {"ok": True}
         if op == "confirm":
             data = self._confirm(p, data, stamp, online)
+        elif op == "migrate-preview":
+            if online:
+                raise PublicError(OFFLINE)
+            with self._mutex:
+                self._pending = None
+            source = self.library.preview_source()
+            if source is None:
+                raise PublicError(node_library.NO_PREVIEW)
+            preview = source.read()
+            updated, summary = self.library.migration(data, preview, self._countries())
+            proposal = None
+            if summary["sources"]:
+                proposal = self._proposal(token, stamp, data["revision"], imported=updated,
+                                          preview_revision=preview["revision"])
+            self._check(token)
+            return dict(proposal=proposal, migration=summary)
         elif op in ("test-batch", "resolve-preview"):
             if online:
                 raise PublicError(OFFLINE)

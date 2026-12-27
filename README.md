@@ -4,7 +4,7 @@
 
 [下载稳定版](https://github.com/LobbyuniQue/VMGate/releases/latest) · [预览版列表](https://github.com/LobbyuniQue/VMGate/releases) · [部署与恢复](docs/operations.md) · [更新记录](CHANGELOG.md) · [English](#english)
 
-**当前源码为 v1.5-rc.6 预览版**，基于 v1.5.0。Windows x64 完整包可在三种入口里管理独立 Mihomo 第一跳。只使用已有代理时选 Lite。请按发布页中的版本号下载，预览版与稳定版分开解压。
+**当前源码为 v1.5-rc.7 预览版**，基于 v1.5.0。Windows x64 完整包可在三种入口里管理独立 Mihomo 第一跳。只使用已有代理时选 Lite。请按发布页中的版本号下载，预览版与稳定版分开解压。
 
 ## 我该用哪一种
 

@@ -2,9 +2,11 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import time
 
 import node_import
@@ -17,6 +19,7 @@ MAX_DISK = 8 * 1024 * 1024
 STALE = "节点库已更新。请刷新列表再操作。"
 UNREADABLE = "无法读取此账户的加密节点库。已保留原文件，请核对用户、文件和权限。"
 MISSING = "节点已移除或地址已变化，请重新选择。"
+NO_PREVIEW = "请在完整正式版中使用同一 Windows 账户的默认节点库。未修改任何档案。"
 
 
 def _id():
@@ -85,6 +88,91 @@ def record(item, scope=None):
 class Library:
     def __init__(self, root=None):
         self.path = directory(root) / "library.dat"
+
+    def preview_source(self):
+        """Only the account's standard stable catalog may import from its RC sibling."""
+        if os.name != "nt" or self.path != directory() / "library.dat":
+            return None
+        if settings.local_directory() != settings.local_directory(preview=False):
+            return None
+        other = Library(settings.local_directory(preview=True))
+        try:
+            for path in (self.path, other.path):
+                for part in (path, path.parent, path.parent.parent):
+                    try:
+                        attrs = part.lstat().st_file_attributes
+                    except FileNotFoundError:
+                        continue
+                    if attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        return None
+            if other.path.is_file() and not (self.path.exists() and self.path.samefile(other.path)):
+                return other
+        except OSError:
+            pass
+        return None
+
+    def migration(self, original, preview, countries):
+        """Merge validated sources into a proposal. Never carry grants or service settings."""
+        result = dict(added=0, duplicates=0, sources=0, conflicts=0, clearedPins=0, skipped=0)
+        current = original
+        rows, counted = {}, set()
+        for ident, item in preview["nodes"].items():
+            try:
+                if not _id_ok(ident) or item["id"] != ident or not isinstance(item["node"], dict):
+                    raise ValueError
+                node, _ = node_import.parse_item(item["node"], allow_domain=True)
+                country = subscriptions.check_node(node, countries)
+                row = dict(name=subscriptions.label(item["name"]), node=node, country=country)
+                if item.get("alias"):
+                    row["alias"] = subscriptions.label(item["alias"])
+                if any(node.get(k) and node[k] in title for title in (row["name"], row.get("alias", ""))
+                       for k in ("password", "username", "uuid", "obfs-password")):
+                    raise ValueError
+                rows[ident] = (subscriptions.key(node), row, item.get("favorite") is True)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                result["skipped"] += 1
+        known = {subscriptions.key(item["node"]) for item in original["nodes"].values()}
+        for group in preview["sources"].values():
+            try:
+                name, url, members = subscriptions.label(group["name"]), group["url"], group["members"]
+                if url != "":
+                    subscriptions.endpoint(url)
+                if (not isinstance(members, list) or len(members) > MAX_NODES
+                        or not all(_id_ok(ident) for ident in members)):
+                    raise ValueError
+            except (KeyError, ValueError, TypeError):
+                result["skipped"] += 1
+                continue
+            unique = {}
+            for ident in members:
+                if ident in rows:
+                    key, row, favorite = rows[ident]
+                    if ident not in counted and (key in known or key in unique):
+                        result["duplicates"] += 1
+                    counted.add(ident)
+                    unique.setdefault(key, (row, favorite))
+            if not unique:
+                continue
+            overlaps = [g for g in current["sources"].values() if g["name"] == name or url and g["url"] == url]
+            if overlaps:
+                if (len(overlaps) != 1 or overlaps[0]["url"] != url or
+                        {subscriptions.key(current["nodes"][i]["node"]) for i in overlaps[0]["members"]} != unique.keys()):
+                    result["conflicts"] += 1
+                continue
+            prior = current
+            current, changes = self.prepare(prior, [row for row, _ in unique.values()], {}, name,
+                                            url, force_verify=group.get("forceVerify") is True)
+            if changes["removed"]:
+                raise subscriptions.PublicError(UNREADABLE)
+            for ident in current["nodes"].keys() - prior["nodes"].keys():
+                row = current["nodes"][ident]
+                key = subscriptions.key(row["node"])
+                row["favorite"] = unique[key][1]
+                known.add(key)
+                result["clearedPins"] += int(not row["country"])
+            result["added"] += changes["added"]
+            result["sources"] += 1
+        return current, result
 
     def read(self):
         try:

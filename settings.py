@@ -26,10 +26,11 @@ DEFAULT = {
 }
 
 
-def local_directory():
+def local_directory(*, preview=None):
     # Keep preview defaults separate. Explicit --state-dir always wins.
     from host_version import VERSION
-    preview = "-rc." in VERSION
+    if preview is None:
+        preview = "-rc." in VERSION
     if os.name == "nt":
         return Path(os.environ["LOCALAPPDATA"]) / ("VMGate-Preview" if preview else "VMGate")
     return Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / ("vmgate-preview" if preview else "vmgate")

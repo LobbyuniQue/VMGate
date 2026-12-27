@@ -84,6 +84,45 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(self.ctrl.online)
         return self.ctrl
 
+    def test_900_second_receipt_locks_rejects_reuse_then_requires_manual_start(self):
+        c = self.timed()
+        receipt = self.at(0)
+        c.accept_receipt(receipt)
+        c.online = True
+        c.deadlines = dict(host=c.clock() + 1200, upstream=c.clock() + 1200)
+        self.advance(899)
+        self.assertTrue(c._admit())
+        self.advance(1)
+        self.assertFalse(c._admit())
+        self.assertTrue(c.expire_if_due())
+        self.assertFalse(c.online)
+        self.assertEqual(c.state()["lastLock"]["lockReason"], "receiptExpired")
+        with self.assertRaises(ValueError):
+            c.accept_receipt(receipt)
+        with self.assertRaisesRegex(ValueError, "G7 回执"):
+            c.perform("start", {"revision": c._start_revision()})
+        c.accept_receipt(self.at(900))
+        self.assertFalse(c.online)
+        self.assertFalse(c._admit())
+        self.assertEqual(c.state()["remaining"], 900)
+
+        # Exercise real controller admission and explicit start. Keep all I/O simulated.
+        def audit(cfg):
+            c.deadlines["host"] = c.clock() + 60
+            return {"ok": True}
+
+        view = dict(running=True, modeReady=True, ingressMode=c.engine.desired_mode)
+        with patch.object(c, "audit", audit), patch.object(c, "_confirm_vm", return_value=None), \
+                patch.object(c, "_sample_link", return_value=None), patch.object(c, "_require_region_data"), \
+                patch.object(c.engine, "start", return_value=dict(exitCountry="US")) as start, \
+                patch.object(c.engine, "wait_mode"), patch.object(c.engine, "status", return_value=view):
+            c.perform("start", {"revision": c._start_revision()})
+            start.assert_called_once()
+            self.assertTrue(c.online)
+            self.assertTrue(c._admit())
+            self.advance(900)
+            self.assertFalse(c._admit())
+
     def test_receipt_positive_skew_duplicate_and_restart_keep_first_deadline(self):
         c = self.timed()
         receipt = self.at(119)
