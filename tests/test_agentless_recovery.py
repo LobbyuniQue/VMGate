@@ -179,6 +179,37 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(item["name"] == "waiting.example.com" for _, item in self.used))
         self.assertNotIn("waiting.example.com", self.group.leases)
 
+    async def test_valid_region_denials_do_not_exhaust_transported_resolver_streams(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        for blocked in ("1.2.3.4", "1.2.3.5", "1.2.3.6"):
+            self.result = blocked
+            response = await self.group.answer(question(), self.peer)
+            self.assertEqual((response[3] & 15, response[7]), (5, 0))
+            self.assertFalse(self.group.leases)
+        self.result = "8.8.8.8"
+        response = await self.group.answer(question(), self.peer)
+        self.assertEqual(response[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(sum(item["name"] == "example.com" and item["type"] == 1
+                             for _, item in self.used), 4)
+
+    async def test_blocked_answer_cannot_mask_a_malformed_record_or_contaminated_stream(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        row = dict(name="example.com", type=1, data="1.2.3.4")
+        for bad in (dict(row, name="other.example.com"), dict(row, type=28),
+                    dict(row, data="127.0.0.1"), None):
+            with self.subTest(record=bad):
+                self.answer = [row, bad]
+                with self.assertRaises(core.Denied):
+                    await core._dns(self.s, "example.com", "A")
+                self.assertFalse(self.s.dns_idle or self.s.writers)
+        self.answer = [row]
+        self.failure = lambda tls: tls.buf.extend(b"unexpected")
+        with self.assertRaises(core.BlockedRegion):
+            await core._dns(self.s, "example.com", "A")
+        self.assertFalse(self.s.dns_idle or self.s.writers)
+
     async def test_cancelled_waiter_does_not_send_or_block_later_families(self):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
         busy, release = await self.occupy_pair()

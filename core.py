@@ -823,6 +823,7 @@ def _dns_addresses(session, host, typ, records):
     if not isinstance(records, list) or len(records) > 128:
         raise Denied("加密 DNS 记录异常")
     aliases, owners, addresses = {}, set(), []
+    blocked = None
     for record in records:
         if (not isinstance(record, dict) or type(record.get("type")) is not int
                 or not isinstance(record.get("name"), str) or not isinstance(record.get("data"), str)):
@@ -839,7 +840,13 @@ def _dns_addresses(session, host, typ, records):
             if aliases.setdefault(owner, target) != target:
                 raise Denied("加密 DNS 别名指向多个目标")
         elif record["type"] in (1, 28):
-            ip = _public_ip(record["data"], session.countries)
+            try:
+                ip = _public_ip(record["data"], session.countries)
+            except BlockedRegion as exc:
+                # Valid public IP, forbidden destination. Still check the type,
+                # remaining records and owners before classifying the response.
+                blocked = exc.country
+                ip = record["data"]
             if record["type"] != typ or (":" in ip) != (typ == 28):
                 raise Denied("加密 DNS 地址类型错误")
             owners.add(owner)
@@ -854,7 +861,14 @@ def _dns_addresses(session, host, typ, records):
         terminal = aliases[terminal]
     if len(seen) != len(aliases) or owners - {terminal}:
         raise Denied("加密 DNS 地址与查询名称不匹配")
+    if blocked is not None:
+        raise BlockedRegion(blocked)
     return addresses
+
+
+def _transport_dns(session):
+    return (session.dns_slot is not None
+            and getattr(session.config.local_core, "has_entry_transport", False) is True)
 
 
 async def _dns(session, host, qtype):
@@ -907,13 +921,23 @@ async def _dns(session, host, qtype):
                 or not isinstance(question[0].get("name"), str)
                 or _hostname(question[0].get("name"), session.config.regional) != host):
             raise Denied("加密 DNS 问题与目标不匹配")
-        addresses = _dns_addresses(session, host, typ, answer.get("Answer", []))
+        blocked = None
+        try:
+            addresses = _dns_addresses(session, host, typ, answer.get("Answer", []))
+        except BlockedRegion as exc:
+            if not _transport_dns(session):
+                raise
+            # The authenticated resolver answered correctly. Only its clean
+            # connection can be used again, never the target or the denial.
+            blocked = exc.country
         # Only authenticated, fully framed responses can return to this session.
         # Never cache an answer or downgrade the resolver transport.
         if (persistent and status.startswith(b"HTTP/1.1 ") and
                 all(v.lower() == b"keep-alive" for v in headers.get(b"connection", []))
                 and _dns_return(session, tls)):
             writer = None
+        if blocked is not None:
+            raise BlockedRegion(blocked)
         return addresses
     finally:
         if borrower is not None:
@@ -926,7 +950,7 @@ async def _query_both(session, target):
     # A transported switch queues each family separately. A snapshot of the
     # borrowers would wake every waiting name for the same two HTTP/1 streams.
     slot = session.dns_slot
-    queued = slot is not None and getattr(session.config.local_core, "has_entry_transport", False) is True
+    queued = _transport_dns(session)
     if not queued and session.dns_borrowers and len(session.dns_idle or ()) < 2:
         await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT)
         if session.closed:
