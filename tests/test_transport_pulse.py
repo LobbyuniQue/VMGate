@@ -109,6 +109,45 @@ class PreparedPulse(unittest.IsolatedAsyncioTestCase):
     async def beat(self, due=None):
         return await self.engine._heartbeat(self.live.guard_token, due or time.monotonic())
 
+    async def preflight(self, request):
+        async def tunnel(session, addr, port, *, on_greeting=None):
+            if on_greeting is not None:
+                on_greeting()
+            return object(), session.keep(output_stream())
+
+        async def headers(*args):
+            self.assertIsNotNone(self.slot.pending)
+            await self.slot.pending
+            self.assertFalse(self.sent or self.trace.called)
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+
+        with patch.object(core, "_tunnel", tunnel), patch.object(core, "InnerTLS") as tls:
+            tls.return_value.request = request
+            tls.return_value.until = headers
+            return await core._probe_target(self.live, "example.com", "8.8.8.8")
+
+    async def test_target_tls_cannot_consume_the_first_control_stream_clock(self):
+        async def delayed_request(data):
+            self.assertTrue(data.startswith(b"HEAD "))
+            await asyncio.sleep(.09)
+            self.assertFalse(self.live.closed)
+            self.assertIsNone(self.slot.first)
+
+        with patch.object(pulse.link_guard, "HOP_SILENCE", .05):
+            self.assertEqual(await self.preflight(delayed_request), 200)
+            self.assertIsNotNone(self.slot.first)
+            self.assertEqual(self.auth.await_count, 1)
+            self.assertFalse(self.live.pulse_hops or self.sent)
+
+    async def test_failed_preflight_tls_never_begins_pulse_preparation(self):
+        async def reject(data):
+            raise core.Denied("tls")
+
+        with self.assertRaises(core.Denied):
+            await self.preflight(reject)
+        self.assertIsNone(self.slot.pending)
+        self.assertFalse(self.sent or self.live.writers)
+
     async def test_one_new_stream_per_check_never_sends_connect_early(self):
         self.slot.start()
         await self.slot.pending
@@ -124,6 +163,44 @@ class PreparedPulse(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.sent[1][0], self.writers[1])
         self.assertEqual((len(self.writers), len(self.sent), self.trace.await_count), (3, 2, 2))
         self.assertEqual(self.engine.pulse_stats["reserved"], 0)
+
+    async def test_consistently_slow_primary_avoids_repeated_spares(self):
+        async def delayed(leg, target, *, on_first, on_greeting):
+            if on_first:
+                on_first()
+            await asyncio.sleep(.105)
+            return await self.authenticate(leg, target, on_first=None, on_greeting=on_greeting)
+
+        self.auth.side_effect = delayed
+        with patch.object(pulse, "GREETING_WAIT", .08):
+            async with asyncio.timeout(2):
+                for _ in range(3):
+                    (_, writer), spare = await self.slot._negotiate(self.live)
+                    self.live.drop(writer)
+        self.assertEqual(self.auth.await_count, 4)
+        self.assertEqual(len(self.writers), 3)
+        self.assertIsNone(spare)
+        self.assertFalse(self.live.pulse_hops or self.sent)
+
+    async def test_only_initial_reserve_uses_the_shorter_cable_barrier(self):
+        # Observe scheduling without sleeping for either timeout. Even a
+        # fresh primary cannot spend 1.5 s of the 1 s first check interval.
+        with patch.object(pulse.asyncio, "wait", wraps=asyncio.wait) as wait:
+            for _ in range(2):
+                (_, writer), spare = await self.slot._negotiate(self.live)
+                self.live.drop(writer)
+                self.assertIsNone(spare)
+        self.assertEqual([call.kwargs["timeout"] for call in wait.await_args_list],
+                         [pulse.prepared_due(0, None), pulse.GREETING_WAIT])
+        self.assertEqual(len(self.writers), 2)
+        self.assertFalse(self.sent or self.trace.called)
+
+    async def test_worst_sample_does_not_defer_a_stalled_primary_indefinitely(self):
+        self.slot.last_greeting = 30
+        self.assertLessEqual(self.slot.reserve_after(), pulse.GREETING_WAIT + .30)
+        self.assertGreaterEqual(self.slot.reserve_after(), pulse.GREETING_WAIT)
+        self.slot.last_greeting = .2
+        self.assertEqual(self.slot.reserve_after(), pulse.GREETING_WAIT)
 
     async def test_slow_greeting_only_one_leg_can_authenticate_or_query(self):
         stalled = asyncio.Event()

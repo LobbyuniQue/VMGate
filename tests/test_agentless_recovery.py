@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import ssl
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -166,6 +167,184 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
             self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == host], [1, 28])
         self.assertEqual(len(self.s.dns_idle), 2)
         self.assertFalse(self.s.pending_dns)
+
+    async def first_lease(self, delay=1.66, transported=True):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=transported))
+        self.s.pulse_prepare = Mock(last_greeting=delay)
+        self.s.guard_token = Mock()
+        await core._resolve(self.s, "already.example.org")
+        self.group.lease = 0
+        self.group._prepare_web = Mock()
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+
+    async def test_slow_transport_warms_only_the_first_lease_and_only_control_dns(self):
+        await self.first_lease()
+        self.assertEqual(len(self.s.dns_idle), 4)
+        for _ in range(15):
+            self.group._lease_ack(time.monotonic())
+        await asyncio.sleep(0)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertCountEqual([(x["name"], x["type"]) for _, x in self.used[2:]],
+                              [(core.RESOLVER_NAME, 1), (core.RESOLVER_NAME, 28)])
+        self.assertFalse(self.group.leases)
+        self.result = "1.2.3.5"
+        denied = await self.group.answer(question(), self.peer)
+        self.assertEqual((denied[3] & 15, denied[7]), (5, 0))
+        self.assertFalse(self.group.leases)
+
+    async def test_fast_path_does_not_prepare_extra_dns(self):
+        await self.first_lease(.10)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_external_route_does_not_prepare_extra_dns(self):
+        await self.first_lease(transported=False)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_first_lease_during_refresh_never_opens_another_pair(self):
+        # One preflight connection expired. The watchdog starts replacing
+        # it before DHCP confirms the address. Hold that one dial open.
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        await core._dns(self.s, "already.example.org", "A")
+        self.group.lease = 0
+        self.group.counter = 1
+        self.group._prepare_web = Mock()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            started.set()
+            await release.wait()
+            return await self.open(*args)
+
+        self.tunnel.side_effect = delayed
+        self.group._maintain_dns(time.monotonic())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            self.group._lease_ack(time.monotonic())
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await asyncio.gather(*list(self.s.tasks))
+        self.group._prepare_web.assert_called_once_with(1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 1)
+        self.assertEqual((await self.group.answer(question(), self.peer))[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_first_lease_without_a_ready_pair_uses_only_regular_warmup(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        self.group._prepare_web = Mock()
+        self.group.lease = 0
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 1)
+
+    async def test_queued_lookup_takes_priority_over_optional_lease_warmup(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        self.group._prepare_web = Mock()
+        await core._resolve(self.s, "first.example.org")
+        self.group.lease = 0
+        pending = asyncio.create_task(core._resolve(self.s, "next.example.org"))
+        await asyncio.sleep(0)
+        self.assertTrue(self.s.pending_dns)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.group._lease_ack(time.monotonic())
+        self.assertEqual(await pending, [self.result])
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 0)
+
+    async def test_extra_stream_can_never_dial_or_release_a_stale_answer(self):
+        await self.first_lease()
+        # Confine a failing borrower to idle-only service, as in an overflow slot.
+        writer = next(reversed(self.s.dns_idle))
+        tls, _ = self.s.dns_idle[writer]
+        tls.until.side_effect = ConnectionResetError
+        self.assertIsNone(await core._dns(self.s, "other.example.org", "A", idle_only=True))
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertNotIn(writer, self.s.writers)
+        self.assertFalse(self.group.leases)
+
+    async def test_expired_burst_falls_back_to_normal_capacity_without_making_new_dials(self):
+        await self.first_lease()
+        self.group.web_until = time.monotonic() - 1
+        async with self.group.dns_slots, self.group.dns_slots:
+            pending = asyncio.create_task(core._resolve(self.s, "next.example.org"))
+            await asyncio.sleep(.02)
+            self.assertFalse(pending.done())
+            self.assertEqual(len(self.s.dns_idle), 4)
+        self.assertEqual(await pending, [self.result])
+        self.assertEqual(self.tunnel.await_count, 4)
+
+    async def test_borrowed_eof_after_lock_never_joins_a_new_dial(self):
+        await self.first_lease()
+        async def expire(*args):
+            self.group.lease = time.monotonic() - .01
+            raise ConnectionResetError
+        for tls, _ in self.s.dns_idle.values():
+            tls.until.side_effect = expire
+        with self.assertRaises(ConnectionResetError):
+            await core._dns(self.s, "other.example.org", "A", idle_only=True)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertFalse(self.group.leases)
+
+    async def test_cancellation_while_warming_discards_both_streams(self):
+        await core._resolve(self.s, "warm.example.org")
+        blocked = asyncio.Event()
+        async def wait(session, address, port):
+            blocked.set()
+            await asyncio.Event().wait()
+        self.tunnel.side_effect = wait
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=1.7)
+        self.s.guard_token = Mock()
+        self.group.lease = 0
+        self.group._prepare_web = Mock()
+        self.group._lease_ack(time.monotonic())
+        await asyncio.wait_for(blocked.wait(), 1)
+        tasks = list(self.s.tasks)
+        self.s.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertFalse(self.s.dns_idle or self.s.writers or self.s.tasks or self.group.leases)
+
+    async def test_transported_dns_burst_can_use_four_already_clean_streams(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.group.web_until = time.monotonic() + 10
+        self.s.pulse_prepare = Mock(last_greeting=1.65)
+        await asyncio.gather(*(core._dns(self.s, "control.example.com", "A") for _ in range(4)))
+        self.assertEqual(len(self.s.dns_idle), 4)
+        release, full = asyncio.Event(), asyncio.Event()
+        self.addCleanup(release.set)
+        arrivals = []
+        for tls, _ in self.s.dns_idle.values():
+            async def hold(data, send=tls.request):
+                arrivals.append(1)
+                if len(arrivals) == 4:
+                    full.set()
+                await release.wait()
+                await send(data)
+            tls.request = hold
+        pending = [asyncio.create_task(core._resolve(self.s, f"query{i}.example.org")) for i in range(5)]
+        try:
+            await asyncio.wait_for(full.wait(), .5)
+            self.assertEqual(len(arrivals), 4)
+            self.assertEqual(self.tunnel.await_count, 4)
+        finally:
+            release.set()
+            await asyncio.gather(*pending)
+        self.assertEqual(self.tunnel.await_count, 4)
+        self.assertEqual(len(self.s.dns_idle), 4)
+        self.assertEqual(len(arrivals), 10)
 
     async def test_transported_queue_rechecks_the_lease_before_starting_a_question(self):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
@@ -392,6 +571,52 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tunnel.await_count, 2)
         self.assertFalse(self.s.dns_idle)
         self.assertFalse(self.s.writers)
+
+    async def test_transported_stale_query_borrows_a_returning_stream_once(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        good, stale = self.s.dns_idle
+        self.s.dns_idle[stale][0].until.side_effect = ConnectionResetError
+        # The other family is still reading when the first stream breaks.
+        async def late_head(*args):
+            await asyncio.sleep(.015)
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+        self.s.dns_idle[good][0].until.side_effect = late_head
+        self.result = "8.8.4.4"
+        self.assertEqual(await core._resolve(self.s, "next.example.org"), [self.result])
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual({item["type"] for w, item in self.used
+                          if w is good and item["name"] == "next.example.org"}, {1, 28})
+        self.assertEqual(self.group.dns_metrics["reopens"], 1)
+        self.assertNotIn(stale, self.s.writers)
+        self.assertFalse(self.s.dns_borrowers)
+
+    async def test_transported_stale_query_cannot_retry_two_broken_streams(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        for tls, _ in self.s.dns_idle.values():
+            tls.until.side_effect = ConnectionResetError
+        with self.assertRaises(ConnectionResetError):
+            await core._dns(self.s, "example.org", "A")
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(self.group.dns_metrics["reopens"], 1)
+        self.assertFalse(self.s.writers or self.s.dns_borrowers)
+
+    async def test_transported_replacement_respects_revocation_while_waiting(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        await core._resolve(self.s, "warm.example.com")
+        good, stale = self.s.dns_idle
+        self.s.dns_idle[stale][0].until.side_effect = ConnectionResetError
+        async def revoke(*args):
+            await asyncio.sleep(.015)
+            self.gate.peer_gate.return_value = False
+            return b"HTTP/1.1 200 OK\r\n\r\n"
+        self.s.dns_idle[good][0].until.side_effect = revoke
+        with self.assertRaises((ConnectionResetError, core.Denied)):
+            await core._resolve(self.s, "example.org")
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.used), 4)
+        self.assertFalse(self.s.dns_borrowers or self.s.pending_dns or self.group.leases)
 
     async def test_reuse_never_retries_denial_partial_response_tls_or_revocation(self):
         for case in ("policy", "cert", "partial", "locked", "expired"):
@@ -808,6 +1033,70 @@ class RecoveryStatus(unittest.TestCase):
         self.engine.link_failure("secondHop", "network")
         self.assertEqual(gate.reason, "kernel")
         self.assertFalse(gate.allowed())
+
+    def test_bare_hop_loss_retains_specific_reason_or_recognizes_dead_kernel(self):
+        for stage in ("firstHop", "secondHop"):
+            for alive in (True, False):
+                with self.subTest(stage=stage, alive=alive):
+                    gate = self.make_gate()
+                    gate.kernel = Mock()
+                    gate.kernel.alive.return_value = alive
+                    self.engine.link_failure(stage)
+                    self.assertTrue(gate.stopped.is_set())
+                    self.assertFalse(gate.allowed())
+                    self.assertEqual(gate.reason, stage if alive else "kernel")
+                    gate.kernel.close.assert_called_once_with()
+
+    def test_explicit_auth_and_tls_failures_take_precedence_over_dead_kernel(self):
+        for detail in ("auth", "tls", "timeout", "changed"):
+            with self.subTest(detail=detail):
+                gate = self.make_gate()
+                gate.kernel = Mock()
+                gate.kernel.alive.return_value = False
+                self.engine.link_failure("secondHop", detail)
+                self.assertEqual(gate.reason, "secondHop." + detail)
+                self.assertTrue(gate.stopped.is_set())
+                self.assertFalse(gate.allowed())
+
+    def test_exit_diagnosis_only_after_cutoff_and_before_own_close(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+
+        def probe(*, exit_wait):
+            self.assertTrue(gate.stopped.is_set())
+            self.assertFalse(gate.allowed())
+            self.engine.stop.assert_called_once_with()
+            gate.kernel.close.assert_not_called()
+            self.assertGreater(exit_wait, 0)
+            self.assertLessEqual(exit_wait, .05)
+            return False
+
+        gate.kernel.alive.side_effect = probe
+        gate.stop("secondHop")
+        self.assertEqual(gate.reason, "kernel")
+        gate.kernel.close.assert_called_once_with()
+
+    def test_concurrent_locked_notification_sees_confirmed_reason(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        reader_arrived = threading.Event()
+        original_wait = gate._reason_ready.wait
+
+        def read_when_ready(timeout):
+            reader_arrived.set()
+            return original_wait(timeout)
+
+        gate.kernel.alive.side_effect = lambda **kwargs: not reader_arrived.wait(1)
+        with patch.object(gate._reason_ready, "wait", read_when_ready):
+            worker = threading.Thread(target=gate.stop, args=("firstHop", "network"))
+            worker.start()
+            try:
+                self.assertTrue(gate.stopped.wait(1))
+                self.assertFalse(gate.allowed())
+                self.assertEqual(gate.reason, "kernel")
+            finally:
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
 
     def test_process_query_error_does_not_delay_revocation(self):
         gate = self.make_gate()

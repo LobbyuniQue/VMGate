@@ -42,6 +42,45 @@ def fixture():
                 blockRegions=True)
 
 
+class InnerWrites(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.writer = mock.Mock(drain=mock.AsyncMock())
+        self.reader = mock.Mock(read=mock.AsyncMock(return_value=b"server handshake"))
+        with mock.patch.object(ssl, "create_default_context"):
+            self.stream = core.InnerTLS(self.reader, self.writer, "probe.invalid")
+        self.bio = self.stream.outgoing
+        self.tls = self.stream.tls
+
+        def handshake():
+            if not self.stream.incoming.pending:
+                self.bio.write(b"hello")
+                raise ssl.SSLWantReadError
+            self.bio.write(b"finished")
+
+        self.tls.do_handshake.side_effect = handshake
+        self.tls.write.side_effect = lambda data: self.bio.write(b"record")
+
+    async def test_request_flushes_verified_records_in_one_write(self):
+        await self.stream.request(b"test")
+        self.assertEqual(self.writer.write.call_args_list,
+                         [mock.call(b"hello"), mock.call(b"finishedrecord")])
+        self.assertEqual(self.writer.drain.await_count, 2)
+        self.tls.write.assert_called_once_with(b"test")
+
+    async def test_standalone_handshake_still_flushes(self):
+        await self.stream.handshake()
+        self.assertEqual(self.writer.write.call_args_list,
+                         [mock.call(b"hello"), mock.call(b"finished")])
+        self.tls.write.assert_not_called()
+
+    async def test_rejected_handshake_sends_no_request(self):
+        self.tls.do_handshake.side_effect = ssl.SSLCertVerificationError()
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            await self.stream.request(b"test")
+        self.tls.write.assert_not_called()
+        self.writer.write.assert_not_called()
+
+
 class PolicyTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
