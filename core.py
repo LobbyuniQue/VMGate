@@ -690,7 +690,7 @@ class InnerTLS:
             self.writer.write(data)
             await self.writer.drain()
 
-    async def _do(self, operation):
+    async def _do(self, operation, *, flush=True):
         while True:
             try:
                 result = operation()
@@ -704,14 +704,18 @@ class InnerTLS:
             except ssl.SSLWantWriteError:
                 await self._flush()
             else:
-                await self._flush()
+                if flush:
+                    await self._flush()
                 return result
 
-    async def handshake(self):
-        await self._do(self.tls.do_handshake)
+    async def handshake(self, *, flush=True):
+        await self._do(self.tls.do_handshake, flush=flush)
 
     async def request(self, data):
-        await self.handshake()
+        # Let the first write drain the completed handshake and the request
+        # together. All blocking reads and standalone handshakes still flush.
+        # Application bytes are produced only after successful verification.
+        await self.handshake(flush=False)
         await self._do(lambda: self.tls.write(data))
 
     async def until(self, marker, limit):
