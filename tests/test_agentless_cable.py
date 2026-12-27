@@ -120,10 +120,11 @@ class Cable(unittest.TestCase):
 class Startup(unittest.TestCase):
     def setUp(self):
         self.target = Mock()
-        self.enterContext(patch.object(gateway, "strict_config", return_value={}))
+        self.enterContext(patch.object(gateway, "strict_config", return_value={"upstream": {"scheme":"http"}}))
         self.enterContext(patch.object(gateway, "verify_adapter"))
         self.enterContext(patch.object(gateway.link_guard, "sample_private_switch"))
         self.engine = self.enterContext(patch.object(gateway, "SwitchEngine")).return_value
+        self.engine.start.side_effect = lambda _: setattr(self.engine, "verified_at", time.monotonic())
         self.gate = gateway.Gateway(self.target, {}, None, "")
         self.addCleanup(self.gate.close)
         self.spawn = self.enterContext(patch.object(self.gate, "_spawn"))
@@ -135,6 +136,15 @@ class Startup(unittest.TestCase):
             self.gate.start(connect=callback)
         callback.assert_not_called()
         self.assertFalse(self.gate.allowed())
+
+    def test_adapter_start_cannot_extend_or_resurrect_the_preflight(self):
+        self.engine.start.side_effect = lambda _: setattr(self.engine, "verified_at", time.monotonic() - 5)
+        connect = Mock()
+        self.pulse()
+        with self.assertRaises(FAIL):
+            self.gate.start(connect=connect)
+        connect.assert_not_called()
+        self.assertFalse(self.gate.peer_allowed())
 
     def test_open_needs_guards_then_live_command_then_new_lease(self):
         self.engine.status.return_value = dict(running=True, active=0, exitCountry="US", dhcp=False)

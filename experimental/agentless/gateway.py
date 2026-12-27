@@ -127,9 +127,12 @@ class Gateway:
                 self.timings["upstream"] = round((now - start) * 1000)
                 if self.stopped.is_set() or now >= min(self.host_until, self.vm_until):
                     raise IsolationError("准入已撤销，请检查隔离状态。")
-                self.pulse_until = now + link_guard.HEARTBEAT_LEASE
+                verified = self.engine.verified_at
+                if not start <= verified <= now or now >= verified + link_guard.HEARTBEAT_LEASE:
+                    raise IsolationError("开启期间出口核验已过期，请重新验证。")
+                self.pulse_until = verified + link_guard.HEARTBEAT_LEASE
                 self.active = True
-            self._spawn(self._pulses, now)
+            self._spawn(self._pulses, verified)
             if connect is not None:
                 # Check the live VMware inventory while a fresh heartbeat proves
                 # that the verified exit survived startup. No H permit yet.
@@ -234,7 +237,7 @@ class Gateway:
                 return
             previous_start = time.monotonic()
             try:
-                self.engine.heartbeat(self.engine.link_failure, due=due)
+                verified = self.engine.heartbeat(self.engine.link_failure, due=due)
             except core.Denied as exc:
                 # Preserve the fixed public reason, never an exception message.
                 detail = "heartbeat"
@@ -243,11 +246,13 @@ class Gateway:
                 self.stop(getattr(exc, "failed_stage", "exit"), detail)
                 return
             with self.lock:
-                stamp = time.monotonic()
+                delivered = time.monotonic()
                 if self.stopped.is_set():
                     return
-                if stamp >= min(self.pulse_until, due + link_guard.HEARTBEAT_TIMEOUT):
+                if (not previous_start <= verified <= delivered
+                        or delivered >= min(self.pulse_until, due + link_guard.HEARTBEAT_TIMEOUT)):
                     break
+                stamp = verified
                 self.probes += 1
                 self.pulse_until = stamp + link_guard.HEARTBEAT_LEASE
         self.stop("exit", "expired")

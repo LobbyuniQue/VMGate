@@ -36,7 +36,10 @@ def fixture(name):
     return module
 
 
-local_hops = fixture("smoke_mihomo")
+# Do not let a fixture prepend a checkout containing different code or no
+# generated adapter manifest when the embedded interpreter loads the package.
+with patch.dict(os.environ, VMGATE_TEST_APP=str(Path(core.__file__).resolve().parent)):
+    local_hops = fixture("smoke_mihomo")
 
 HOST = "127.0.0.1"
 PROVIDER = "provider.example.org"
@@ -112,10 +115,13 @@ async def rejected_first_certificate(tmp, tls, *, issue="authority", sni=PROVIDE
     tls.set_servername_callback(None)
 
 
-async def main(tmp, benchmark=None, guest=False):
+async def main(tmp, benchmark=None, guest=False, guards=False):
     assert mihomo.installed()
     server_tls, client_tls = contexts(tmp)
-    if not benchmark and not guest:
+    if guards:
+        matrix = fixture("smoke_guard_matrix")
+        control = matrix.Fixture()
+    if not benchmark and not guest and not guards:
         await rejected_first_certificate(tmp, server_tls)
         await rejected_first_certificate(tmp, server_tls, issue="name", sni="other.example.org")
         await rejected_first_certificate(tmp, expired_context(tmp), issue="validity")
@@ -170,8 +176,12 @@ async def main(tmp, benchmark=None, guest=False):
                     query = parse_qs(urlsplit(target).query)
                     qtype = 1 if query["type"] == ["A"] else 28
                     qname = query["name"][0]
-                    assert qname in {TARGET, PROVIDER, "edge.example.org", "badcert.example.org", core.RESOLVER_NAME}
+                    assert (qname in {TARGET, PROVIDER, "edge.example.org", "badcert.example.org", core.RESOLVER_NAME}
+                            or (guards and qname in matrix.BLOCKED))
                     ip = "9.9.9.9" if qname != TARGET else "8.8.4.4"
+                    if guards and qname in matrix.BLOCKED:
+                        ip = matrix.BLOCKED[qname]
+                        control.checked.add((qname, qtype))
                     question = dict(name=qname, type=qtype)
                     records = [dict(question, data=ip)] if qtype == 1 else []
                     if mode=="mixed" and qname==PROVIDER and qtype==1:
@@ -181,6 +191,10 @@ async def main(tmp, benchmark=None, guest=False):
                     events["doh"] += 1
                 elif host == core.TRACE_NAME:
                     assert address == core.RESOLVER_IP and target=="/cdn-cgi/trace"
+                    if guards and control.silent:
+                        control.suppressed.set()
+                        await reader.read()
+                        return
                     body = b"loc=HK\nip=8.8.4.4\n" if mode=="region" else b"loc=US\nip=8.8.4.4\n"
                     events["exit"] += 1
                 elif host == TARGET:
@@ -191,6 +205,10 @@ async def main(tmp, benchmark=None, guest=False):
                         await release.wait()
                     else:
                         await asyncio.sleep(.020)
+                elif mode == "matrix":
+                    assert guards and host == PROVIDER and method == "GET" and address == "9.9.9.9"
+                    await control.stream(writer)
+                    return
                 elif mode == "guest":
                     assert host == PROVIDER and method == "GET" and address == "9.9.9.9"
                     events["guest"] += 1
@@ -216,6 +234,9 @@ async def main(tmp, benchmark=None, guest=False):
                 writer.write(head.encode()+body)
                 await writer.drain()
         except (OSError, asyncio.IncompleteReadError):
+            if guards and mode in {"matrix", "invalid-certificate", "region"}:
+                # The first-hop worker can be stopped while this socket is active.
+                return
             if mode == "guest" and paused.is_set():
                 return  # The disposable core was interrupted mid-stream.
             if mode not in {"pause", "region", "badcert", "lost-second", "mixed"}:
@@ -295,6 +316,25 @@ async def main(tmp, benchmark=None, guest=False):
               patch.object(ssl,"create_default_context",return_value=client_tls)):
             if benchmark:
                 await measure(benchmark)
+                return
+            if guards:
+                pipe = fixture("smoke_agentless_pipe")
+                route = dict(cfg, upstream=dict(scheme="mihomo", node=service.library.node(ident)))
+                await matrix.no_relay(pipe, tmp, route)
+                scenario = "invalid-certificate"
+                no_ca = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                with patch.object(ssl, "create_default_context", return_value=no_ca):
+                    await matrix.no_certificate(pipe, tmp, route)
+                scenario = "region"
+                await pipe.reject(tmp, route)
+                assert not control.streams
+                scenario = "matrix"
+                await matrix.run(pipe, tmp, route, PROVIDER, control)
+                async with asyncio.timeout(2):
+                    while opened:
+                        await asyncio.sleep(.02)
+                assert not errors and not any(mihomo._owners(port) for port in kernels), errors
+                print("Loopback matrix complete. No network adapter, provider or VM was used.")
                 return
             if guest:
                 pipe = fixture("smoke_agentless_pipe")
@@ -400,6 +440,8 @@ if __name__ == "__main__":
                       help="Run only the 6-node loopback benchmark with one warm-up and 3 samples.")
     mode.add_argument("--guest", action="store_true",
                       help="Run an in-memory guest against the agentless pipe and interrupt the test core.")
+    mode.add_argument("--guards", action="store_true",
+                      help="Inject exit and adapter faults into the isolated in-memory guest.")
     options = cli.parse_args()
     with tempfile.TemporaryDirectory(prefix="vmgate-chain-") as folder:
-        asyncio.run(main(Path(folder), options.benchmark, options.guest))
+        asyncio.run(main(Path(folder), options.benchmark, options.guest, options.guards))

@@ -538,12 +538,27 @@ class RecoveryStatus(unittest.TestCase):
                 now += duration
             else:
                 gate.stop()
+            return now
 
         self.engine.heartbeat.side_effect = beat
         with (patch.object(gateway, "time") as clock, patch.object(gate.stopped, "wait", sleep)):
             clock.monotonic.side_effect = lambda: now
             gate._pulses(start)
         return calls, gate
+
+    def test_delivery_delay_must_not_extend_exit_permission(self):
+        gate = self.make_gate()
+        gate.config = {"secondHop": {"scheme": "socks5"}}
+        gate.engine.cable_pending = True
+        gate.pulse_until = 105
+        samples = iter([100, 100, 101.70, 101.70])
+        self.engine.heartbeat.return_value = 101.25
+        with (patch.object(gateway, "time") as clock,
+              patch.object(gate.stopped, "wait", side_effect=[False, True])):
+            clock.monotonic.side_effect = lambda: next(samples)
+            gate._pulses(100)
+        self.assertEqual(gate.probes, 1)
+        self.assertEqual(gate.pulse_until, 101.25 + gateway.link_guard.HEARTBEAT_LEASE)
 
     def test_slow_check_prepares_next_socks_stream_before_first_hop_expires(self):
         # The actual slow check took 4.466 s. Only 34 ms remained to start

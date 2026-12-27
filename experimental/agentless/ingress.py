@@ -429,6 +429,7 @@ class SwitchEngine(web.WebEngine):
     def __init__(self, binding, binary, on_event=None):
         self.binding = binding
         self.binary = binary
+        self.verified_at = 0
         self.pulse_stats = dict(started=0, reserved=0, selected=0)
         super().__init__(on_event)
 
@@ -443,10 +444,18 @@ class SwitchEngine(web.WebEngine):
         # preflight. There is no shared pool or cached result across starts.
         session.dns_idle = {}
         session.traffic = SwitchTraffic()
-        return await super()._verify(session)
+        result = await super()._verify(session)
+        # Binding the adapter and returning to the owner can take time. These
+        # are not additional proofs of the exit.
+        self.verified_at = time.monotonic()
+        return result
 
     def _heartbeat_exit(self, session):
         return pulse.verify(session, self.pulse_stats)
+
+    def _can_forward(self, session, peer):
+        # DHCP and adapter control are separate from the host and exit leases.
+        return not session.closed and session.server.valid(peer)
 
     async def _web_tunnel(self, session, addr, port):
         return await session.server.web_tunnel(addr, port)

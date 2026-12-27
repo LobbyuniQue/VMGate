@@ -31,13 +31,14 @@ class Fixture(unittest.TestCase):
         os.replace(tmp, self.path)
 
     def gate(self):
-        self.enterContext(patch.object(gateway, "strict_config", return_value={}))
+        self.enterContext(patch.object(gateway, "strict_config", return_value={"upstream": {"scheme":"http"}}))
         self.enterContext(patch.object(gateway, "verify_adapter"))
         self.sample = self.enterContext(patch.object(gateway.link_guard, "sample_private_switch",
                                                      return_value="link"))
         self.enterContext(patch.object(gateway.link_guard, "route_notifications",
                                        side_effect=lambda _: contextlib.nullcontext()))
         self.engine = self.enterContext(patch.object(gateway, "SwitchEngine")).return_value
+        self.engine.start.side_effect = lambda _: setattr(self.engine, "verified_at", time.monotonic())
         instance = gateway.Gateway(self.target, {}, None, "")
         self.addCleanup(instance.close)
         return instance
@@ -227,6 +228,7 @@ class FileChanges(Fixture):
             last.append((time.monotonic(), due))
             if len(last)==2:
                 gate.stop()
+            return time.monotonic()
         self.engine.heartbeat.side_effect = beat
         now = time.monotonic()
         gate._pulses(now)

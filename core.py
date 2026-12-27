@@ -1205,7 +1205,17 @@ class _TunnelActivity:
     expires_at: int | None = None
 
 
-async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, direction="downloaded"):
+class ForwardingRevoked(Denied):
+    def __init__(self):
+        super().__init__("转发许可已失效")
+
+
+def _require_permit(permitted):
+    if permitted is not None and not permitted():
+        raise ForwardingRevoked()
+
+
+async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, direction="downloaded", permitted=None):
     remaining = byte_count
     while remaining is None or remaining:
         size = 32768 if remaining is None else min(32768, remaining)
@@ -1220,6 +1230,9 @@ async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, di
             return
         if activity is not None and activity.expires_at is not None:
             _grant_remaining(activity.expires_at)
+        # A read can complete after revocation even if the bytes were buffered
+        # while the peer was still eligible. Do not wait for watchdog cleanup.
+        _require_permit(permitted)
         if flow is not None and direction == "downloaded" and flow.data["firstByteMs"] is None:
             flow.first_byte()
         writer.write(chunk)
@@ -1235,11 +1248,12 @@ async def _copy(reader, writer, byte_count=None, *, activity=None, flow=None, di
             remaining -= len(chunk)
 
 
-async def _relay(client_in, client_out, remote_in, remote_out, flow=None, *, expires_at=None):
+async def _relay(client_in, client_out, remote_in, remote_out, flow=None, *, expires_at=None, permitted=None):
     loop = asyncio.get_running_loop()
     activity = _TunnelActivity(loop.time(), expires_at=expires_at)
-    upload = asyncio.create_task(_copy(client_in, remote_out, activity=activity, flow=flow, direction="uploaded"))
-    download = asyncio.create_task(_copy(remote_in, client_out, activity=activity, flow=flow))
+    upload = asyncio.create_task(_copy(client_in, remote_out, activity=activity, flow=flow,
+                                       direction="uploaded", permitted=permitted))
+    download = asyncio.create_task(_copy(remote_in, client_out, activity=activity, flow=flow, permitted=permitted))
     pending = {upload, download}
     try:
         while pending:
@@ -1257,6 +1271,7 @@ async def _relay(client_in, client_out, remote_in, remote_out, flow=None, *, exp
             if download in done:
                 return
             if upload in done and remote_out.can_write_eof():
+                _require_permit(permitted)
                 remote_out.write_eof()
     finally:
         upload.cancel()
@@ -1592,13 +1607,15 @@ class Engine:
                     raise HeartbeatError("changed", stage)
             elif not await asyncio.wait_for(_dns(session, "example.com", "A"), timeout):
                 raise Denied("出口心跳未返回有效地址")
-            if monotonic_ns() / 1e9 >= deadline:
+            verified = monotonic_ns() / 1e9
+            if verified >= deadline:
                 raise TimeoutError
             if self._session is not live or live.closed:
                 raise Denied("网关会话已结束")
             if session.config.local_core:
                 _check_chain(session)
             live.pulse_hops = session.pulse_hops
+            return verified
         except Exception as exc:
             if self._session is live:
                 # Revoke transport immediately, even if the controller thread is busy.
@@ -1736,6 +1753,12 @@ class Engine:
     async def _web_tunnel(self, session, addr, port):
         return await _tunnel(session, addr, port)
 
+    def _can_forward(self, session, peer):
+        # Check the live, in-memory deadlines. Neighbor-table reads belong to
+        # admission and the identity guard, not the per-chunk data path.
+        gate = getattr(self, "admit_gate", None)
+        return not session.closed and (gate is None or gate())
+
     async def _client(self, session, reader, writer):
         upstream = None
         host = None
@@ -1748,6 +1771,10 @@ class Engine:
                 return
             method, host, port, request, count = incoming
             peer = writer.get_extra_info("peername")
+            def permitted():
+                return self._can_forward(session, peer)
+
+            _require_permit(permitted)
             source = peer[1] if isinstance(peer, tuple) and len(peer) >= 2 else None
             flow = session.traffic.begin(source, host, port)
             if session.config.regional:
@@ -1762,6 +1789,7 @@ class Engine:
             async def client_hello(address):
                 nonlocal committed
                 # Once the 200 is queued, a failed drain must not append a 403.
+                _require_permit(permitted)
                 writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 committed = True
                 await writer.drain()
@@ -1779,7 +1807,9 @@ class Engine:
                     # used ECH. Normal TLS for the same host is unaffected.
                     grant_timer.reschedule(asyncio.get_running_loop().time() + _grant_remaining(expiry))
                 phase = "dns"
+                _require_permit(permitted)
                 addresses = await _resolve(session, host)
+                _require_permit(permitted)
                 if expiry is not None:
                     _grant_remaining(expiry)
                 if rule and rule.ip_policy == "anthropic":
@@ -1793,6 +1823,7 @@ class Engine:
                 phase = "connect"
                 start = session.traffic.clock()
                 remote, upstream = await self._web_tunnel(session, addr, port)
+                _require_permit(permitted)
                 if expiry is not None:
                     _grant_remaining(expiry)
                 flow.connected(addr, elapsed(start, session.traffic.clock()), rule.id if rule else None)
@@ -1800,8 +1831,10 @@ class Engine:
                     phase = "request"
                     initial, _ = await client_hello(addr)
                 phase = "transfer"
+                _require_permit(permitted)
                 upstream.write(initial)
                 await upstream.drain()
+                _require_permit(permitted)
                 if expiry is not None:
                     _grant_remaining(expiry)
                 flow.transferring(len(initial))
@@ -1827,14 +1860,12 @@ class Engine:
             # TLS_STREAM is internal to the web adapter. It is never accepted
             # as a request method by the explicit proxy parser.
             if method in ("CONNECT", "TLS_STREAM"):
-                if rule and rule.expires_at is not None:
-                    await _relay(reader, writer, remote, upstream, flow=flow, expires_at=rule.expires_at)
-                else:
-                    await _relay(reader, writer, remote, upstream, flow=flow)
+                await _relay(reader, writer, remote, upstream, flow=flow,
+                             expires_at=rule.expires_at if rule else None, permitted=permitted)
             else:
-                await _copy(reader, upstream, count, flow=flow, direction="uploaded")
+                await _copy(reader, upstream, count, flow=flow, direction="uploaded", permitted=permitted)
                 committed = True
-                await _copy(remote, writer, flow=flow)
+                await _copy(remote, writer, flow=flow, permitted=permitted)
         except _TunnelIdle:
             reason = f"HTTPS 隧道双向空闲 {IDLE_TIMEOUT} 秒，已关闭连接"
             self._emit("idle", reason, host=host)
@@ -1847,13 +1878,14 @@ class Engine:
             reason = _message(exc)
             if suggest and flow is not None and not session.closed:
                 session.traffic.ech_denied(host)
-            if isinstance(exc, GrantExpired):
+            if isinstance(exc, (GrantExpired, ForwardingRevoked)):
+                committed = True
                 _abort(writer)
                 if upstream:
                     session.drop(upstream)
                     upstream = None
             self._emit("deny" if outcome == "blocked" else "error", reason, host=host, stage=failed_stage)
-            if (flow is not None and outcome == "blocked" and not isinstance(exc, GrantExpired)
+            if (flow is not None and outcome == "blocked" and not isinstance(exc, (GrantExpired, ForwardingRevoked))
                     and not session.closed and not reader.at_eof()):
                 await session.traffic.identify_denial(flow)
             if not committed and not session.closed and self._http_errors(session, writer):
