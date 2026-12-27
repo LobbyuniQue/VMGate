@@ -26,7 +26,7 @@ internal sealed class DesktopLayout {
     internal DesktopLayout(float scale, Size area) { Scale=scale; Area=area; }
     internal int Px(int units) { return (int)Math.Round(units*Scale); }
     internal Font Face(int size,bool bold=false) {
-        return new Font("Microsoft YaHei UI",Px(size),bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
+        return new Font(DesktopText.Face,Px(size),bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
     }
     internal void Window(Form f,string caption,int width,int height,bool child=false) {
         f.SuspendLayout();

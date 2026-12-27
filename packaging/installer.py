@@ -44,7 +44,7 @@ def payload(base, uninstall):
         file = ET.SubElement(component, "File", Id=identifier("F", name),
                              Source=str(src.resolve()), Name=relative.name, KeyPath="yes")
         if name in ("VMGate.exe", UNINSTALLER):
-            label = "VMGate" if name == "VMGate.exe" else "卸载 VMGate"
+            label = "VMGate" if name == "VMGate.exe" else "VMGate Uninstall"
             ET.SubElement(file, "Shortcut", Id=identifier("S", name), Name=label,
                           Directory="VMGateMenu", WorkingDirectory="AppFolder",
                           Icon="VMGate.exe", Advertise="yes")
@@ -94,7 +94,8 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
     subprocess.run([str(csc), "/nologo", "/platform:x64", "/target:winexe", "/optimize+",
                     "/codepage:65001", "/r:System.Windows.Forms.dll", "/win32icon:"+str(out/"VMGate.ico"),
                     "/win32manifest:"+str(sources/"launcher.manifest"), "/out:"+str(companion),
-                    str(generated), str(sources/"Uninstall.cs")], check=True, cwd=scratch)
+                    "/r:System.Drawing.dll", str(generated), str(sources/"DesktopText.cs"),
+                    str(sources/"Uninstall.cs")], check=True, cwd=scratch)
     tree = payload(base, companion)
     tree.write(scratch/"Files.wxs", encoding="utf-8", xml_declaration=True)
     subprocess.run([str(wix/"candle.exe"), "-nologo", "-arch", "x64",
@@ -103,7 +104,7 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
                    check=True, cwd=scratch)
     inner = scratch / INNER
     subprocess.run([str(wix/"light.exe"), "-nologo", "-ext", str(wix/"WixUIExtension.dll"),
-                    "-cultures:zh-cn", "-out", str(inner), "-pdbout", str(scratch/"VMGate.wixpdb"),
+                    "-cultures:en-us", "-out", str(inner), "-pdbout", str(scratch/"VMGate.wixpdb"),
                     "VMGate.wixobj", "Files.wixobj"], check=True, cwd=scratch)
     hashes = scratch / "installed.sha256"
     files = {p.relative_to(base).as_posix():p.read_bytes() for p in base.rglob("*") if p.is_file()}
@@ -122,7 +123,7 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
                     "/win32manifest:"+str(sources/"selector.manifest"), "/out:"+str(target),
                     "/resource:"+inner.name+",VMGate.Package", "/resource:"+hashes.name+",VMGate.Files",
                     str(generated), str(identity), str(sources/"Uninstall.cs"),
-                    str(sources/"DesktopLayout.cs"), str(sources/"Setup.cs")],
+                    str(sources/"DesktopText.cs"), str(sources/"DesktopLayout.cs"), str(sources/"Setup.cs")],
                    check=True, cwd=scratch)
     final = verify(out, runtime, mihomo_zip, yaml_source)
     if not final.startswith(checksums):

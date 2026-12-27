@@ -58,6 +58,24 @@ def check_policy(properties, actions, records, dialogs):
         raise ValueError("Unexpected installer registry entries.")
 
 
+def check_windows_ui(properties, fonts, prompts, upgrades):
+    """Settings can show the system UI without ever starting the EXE."""
+    if (properties.get("ProductLanguage") != "0"
+            or not fonts or any(face != "MS Shell Dlg" for face in fonts)):
+        raise ValueError("Windows Installer must use language-neutral system dialogs.")
+    # The two WiX fallback prompts must also work without optional font packs.
+    for dialog in ("FilesInUse", "MsiRMFilesInUse"):
+        text = [value for name, value in prompts if name == dialog and value.strip()]
+        if not text or any(not value.isascii() for value in text):
+            raise ValueError(f"Missing or unreadable {dialog} fallback controls.")
+    code, version = "{" + str(FAMILY).upper() + "}", properties["ProductVersion"]
+    # A language filter would silently exclude the old zh-CN installation.
+    if len(upgrades) != 2 or set(upgrades) != {
+            (code, "", version, "", "1", "WIX_UPGRADE_DETECTED"),
+            (code, version, "", "", "2", "WIX_DOWNGRADE_DETECTED")}:
+        raise ValueError("Unexpected Windows Installer upgrade or downgrade scope.")
+
+
 def check_directories(payload, properties, directories):
     if properties.get("ALLUSERS") != "1":
         raise ValueError("Expected a per-machine Windows installer.")
@@ -192,6 +210,12 @@ def verify_msi(path, version, payload):
         records = query("SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", 5)
         dialogs = {row[0] for row in query("SELECT `Dialog` FROM `Dialog`", 1)}
         check_policy(properties, actions, records, dialogs)
+        fonts = [face for face, in query("SELECT `FaceName` FROM `TextStyle`", 1)]
+        prompts = query("SELECT `Dialog_`, `Text` FROM `Control` "
+                        "WHERE `Dialog_`='FilesInUse' OR `Dialog_`='MsiRMFilesInUse'", 2)
+        upgrades = query("SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, "
+                         "`Attributes`, `ActionProperty` FROM `Upgrade`", 6)
+        check_windows_ui(properties, fonts, prompts, upgrades)
         files = query("SELECT `File`.`File`, `File`.`Component_`, `Component`.`Directory_`, "
                       "`File`.`FileName`, `File`.`FileSize` FROM `File`, `Component` "
                       "WHERE `File`.`Component_` = `Component`.`Component`", 5)

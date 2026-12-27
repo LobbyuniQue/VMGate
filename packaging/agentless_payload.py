@@ -9,7 +9,8 @@ import subprocess
 BASE = "experimental/agentless"
 BINARY = f"app/{BASE}/vmgate-vmnet.exe"
 DIGEST = f"app/{BASE}/_adapter_build.py"
-CONTROLS = ("packaging/DesktopLayout.cs", *(BASE + "/" + n + ".cs" for n in ("Agentless", "Choices", "Connections")))
+CONTROLS = ("packaging/DesktopText.cs", "packaging/DesktopLayout.cs",
+            *(BASE + "/" + n + ".cs" for n in ("Agentless", "Choices", "Connections")))
 MODULES = tuple(BASE + "/" + n + ".py" for n in (
     "__init__", "__main__", "binding", "gateway", "changes", "flows", "ingress",
     "offline", "pulse", "cable", "vmware_menu"))

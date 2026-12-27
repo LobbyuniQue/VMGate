@@ -92,8 +92,29 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(privilege("launcher.manifest"), "requireAdministrator")
         cmd = (ROOT / "experimental/VMGate-G7.cmd").read_text("ascii").splitlines()
         self.assertEqual(cmd, ["@echo off", "setlocal", 'start "" "%~dp0VMGate.exe" --g7'])
-        self.assertIn("配置并检查", (ROOT / "packaging/VMGate.wxs").read_text("utf-8"))
+        self.assertIn("G7, configure and check", (ROOT / "packaging/VMGate.wxs").read_text("utf-8"))
+        self.assertIn("配置并检查", (ROOT / "docs/transparent-lab.md").read_text("utf-8"))
         self.assertIn("原程序路径", (ROOT / "packaging/Uninstall.cs").read_text("utf-8"))
+
+    def test_settings_uninstall_prompts_and_prior_chinese_versions_stay_supported(self):
+        props = dict(ProductLanguage="0", ProductVersion="1.6.0")
+        fonts = ["MS Shell Dlg"]
+        prompts = [("FilesInUse", "Exit"), ("MsiRMFilesInUse", "Cancel")]
+        family = "{" + str(msi_audit.FAMILY).upper() + "}"
+        rows = [(family, "", "1.6.0", "", "1", "WIX_UPGRADE_DETECTED"),
+                (family, "1.6.0", "", "", "2", "WIX_DOWNGRADE_DETECTED")]
+        msi_audit.check_windows_ui(props, fonts, prompts, rows)
+        with self.assertRaisesRegex(ValueError, "language-neutral"):
+            msi_audit.check_windows_ui(dict(props, ProductLanguage="2052"), fonts, prompts, rows)
+        for bad in ([], [*fonts, "Microsoft YaHei UI"]):
+            with self.assertRaisesRegex(ValueError, "language-neutral"):
+                msi_audit.check_windows_ui(props, bad, prompts, rows)
+        for bad in (prompts[:-1], [*prompts, ("FilesInUse", "退出")]):
+            with self.assertRaisesRegex(ValueError, "fallback"):
+                msi_audit.check_windows_ui(props, fonts, bad, rows)
+        for bad in (rows[:-1], rows + rows[:1], [(*rows[0][:3], "1033", *rows[0][4:]), rows[1]]):
+            with self.assertRaisesRegex(ValueError, "upgrade or downgrade"):
+                msi_audit.check_windows_ui(props, fonts, prompts, bad)
 
     def test_preview_tracks_the_stable_family_and_numbering_resets_after_promotion(self):
         baseline = ("v1.3", "v1.3.1")
@@ -172,7 +193,7 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual(len(parts),4)
                 self.assertEqual({p.get("Id") for p in parts}, {p.get("Id") for p in tree.findall(".//ComponentRef")})
                 self.assertTrue(all(p.get("Win64")=="yes" for p in parts))
-                self.assertEqual({s.get("Name") for s in tree.findall(".//Shortcut")},{"VMGate", "卸载 VMGate"})
+                self.assertEqual({s.get("Name") for s in tree.findall(".//Shortcut")},{"VMGate", "VMGate Uninstall"})
                 self.assertEqual({s.get("Directory") for s in tree.findall(".//Shortcut")},{"VMGateMenu"})
                 self.assertEqual(len({uuid.UUID(p.get("Guid")) for p in parts}),4)
                 return {p.find("File").get("Name"):p.get("Guid") for p in parts}

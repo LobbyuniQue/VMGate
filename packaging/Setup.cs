@@ -33,23 +33,23 @@ internal static class VMGateSetup {
 
     internal static Plan Decide(string code, string existing, bool occupied, string busy) {
         if (busy != null)
-            return new Plan(ActionKind.Blocked, existing, busy + " 正在使用安装目录。请锁网、断开虚拟网线，退出网关主窗口后重新检查。", 1618);
+            return new Plan(ActionKind.Blocked, existing, busy + DesktopText.Pick(" 正在使用安装目录。请锁网、断开虚拟网线，退出网关主窗口后重新检查。", " is in use. Lock VMGate, disconnect the VM network adapter and exit the gateway before checking again."), 1618);
         if (code == null)
-            return occupied ? new Plan(ActionKind.Blocked, "", "安装目录已有文件。请将原副本移至其他位置，保留档案后重新检查。", 1638)
+            return occupied ? new Plan(ActionKind.Blocked, "", DesktopText.Pick("安装目录已有文件。请将原副本移至其他位置，保留档案后重新检查。", "This folder already contains files. Back up your profiles and move the existing copy before trying again."), 1638)
                             : new Plan(ActionKind.Install, "");
         Version found;
         if (!Version.TryParse(existing, out found))
-            return new Plan(ActionKind.Blocked, "", "无法读取已安装版本。请在 Windows「已安装的应用」中检查 VMGate。", 1610);
+            return new Plan(ActionKind.Blocked, "", DesktopText.Pick("无法读取已安装版本。请在 Windows「已安装的应用」中检查 VMGate。", "Cannot read the installed version. Check VMGate in Windows Settings > Apps > Installed apps."), 1610);
         int order = found.CompareTo(new Version(ProductIdentity.Version));
         if (order < 0) return new Plan(ActionKind.Upgrade, existing);
         if (order == 0 && String.Equals(code, ProductIdentity.Code, StringComparison.OrdinalIgnoreCase))
             return new Plan(ActionKind.Repair, existing);
-        return new Plan(ActionKind.Blocked, existing, "已安装更新或不兼容的版本。回退前请先锁网、断开虚拟网线并卸载已安装版本。", 1638);
+        return new Plan(ActionKind.Blocked, existing, DesktopText.Pick("已安装更新或不兼容的版本。回退前请先锁网、断开虚拟网线并卸载已安装版本。", "A newer or incompatible version is installed. Lock the gateway, disconnect the VM and uninstall that version before rolling back."), 1638);
     }
 
     internal static Plan Inspect() {
         var root = Uninstall.Root;
-        var conflict = new Plan(ActionKind.Blocked, "", "安装登记异常或目录被重定向。请先在 Windows「已安装的应用」里检查 VMGate。", 1610);
+        var conflict = new Plan(ActionKind.Blocked, "", DesktopText.Pick("安装登记异常或目录被重定向。请先在 Windows「已安装的应用」里检查 VMGate。", "The installed product or folder cannot be verified. Check VMGate in Windows Settings > Apps > Installed apps."), 1610);
         if (File.Exists(root) || (Directory.Exists(root) && (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0))
             return conflict;
         var code = new StringBuilder(39);
@@ -172,16 +172,16 @@ internal static class VMGateSetup {
 
     internal static string Explain(int result) {
         switch (result) {
-            case 1602: return "操作已取消。准备好后可以重试。";
-            case 1605: return "没有找到本版本的安装记录。请重新检查。";
-            case 1618: return "网关或其他安装程序仍在运行。请锁网并退出网关，等待其他安装操作结束。";
-            case 1620: return "安装包校验失败。请从项目发布页重新下载，并核对 SHA-256。";
-            case 1638: return "电脑上的 VMGate 版本已变化。请重新检查，再选择操作。";
-            case 1392: return "已安装文件与清单不一致。请先修复，核对通过前不要接通虚拟网线。";
-            case 112: return "系统盘空间不足。请腾出空间后重试。";
-            case 740: case 5: return "Windows 未授予安装权限。请由管理员确认后再试。";
-            case 3010: return "请自行重启 Windows 以更新占用的文件。重启后请再次检查安装。";
-            default: return "未能完成操作，Windows 返回 " + result + "。请检查安装记录和可用磁盘空间。";
+            case 1602: return DesktopText.Pick("操作已取消。准备好后可以重试。", "Canceled. You can try again when ready.");
+            case 1605: return DesktopText.Pick("没有找到本版本的安装记录。请重新检查。", "Installation record not found for this version. Check again.");
+            case 1618: return DesktopText.Pick("网关或其他安装程序仍在运行。请锁网并退出网关，等待其他安装操作结束。", "VMGate or another installer is busy. Lock and exit VMGate and wait for any other installation to finish.");
+            case 1620: return DesktopText.Pick("安装包校验失败。请从项目发布页重新下载，并核对 SHA-256。", "Package verification failed. Download it again from the project release page and check the SHA-256 hash.");
+            case 1638: return DesktopText.Pick("电脑上的 VMGate 版本已变化。请重新检查，再选择操作。", "The installation has changed. Check again before continuing.");
+            case 1392: return DesktopText.Pick("已安装文件与清单不一致。请先修复，核对通过前不要接通虚拟网线。", "Some files are missing or changed. Repair the installation before reconnecting the VM.");
+            case 112: return DesktopText.Pick("系统盘空间不足。请腾出空间后重试。", "Free up space on the system drive and try again.");
+            case 740: case 5: return DesktopText.Pick("Windows 未授予安装权限。请由管理员确认后再试。", "Administrator approval is required. Confirm the Windows prompt to continue.");
+            case 3010: return DesktopText.Pick("请自行重启 Windows 以更新占用的文件。重启后请再次检查安装。", "Restart Windows when ready to update files in use. Check the installation again after restarting.");
+            default: return DesktopText.Pick("未能完成操作，Windows 返回 ", "Windows returned error ") + result + DesktopText.Pick("。请检查安装记录和可用磁盘空间。", ". Check the installation and free disk space.");
         }
     }
 
@@ -205,7 +205,7 @@ internal static class VMGateSetup {
             }
         } catch (Exception) {
             if (args.Length == 0)
-                MessageBox.Show("无法读取安装包或 Windows 安装信息。请核对文件后重试。", "VMGate 安装",
+                MessageBox.Show(DesktopText.Pick("无法读取安装包或 Windows 安装信息。请核对文件后重试。", "Cannot read the package or Windows Installer information. Verify the file and try again."), DesktopText.Pick("VMGate 安装", "VMGate Setup"),
                                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1603;
         }
@@ -223,23 +223,23 @@ internal static class VMGateSetup {
         bool waiting, done;
         internal Wizard(DesktopLayout ui, Func<Plan> scan, Func<ActionKind, int> execute) {
             read = scan; run = execute;
-            ui.Window(this, "VMGate 安装与维护", 570, 386);
+            ui.Window(this, DesktopText.Pick("VMGate 安装与维护", "VMGate Setup and Maintenance"), 570, 386);
             ui.Brand(this, 20);
-            var version = ui.Txt(this, "完整安装版    " + ProductIdentity.Version + "    /    x64",
+            var version = ui.Txt(this, DesktopText.Pick("完整安装版    ", "Full edition    ") + ProductIdentity.Version + "    /    x64",
                                  236, 20, 310, 32, 14, DesktopLayout.Muted);
             version.TextAlign = ContentAlignment.MiddleRight;
             title = ui.Txt(this, "", 24, 70, 520, 42, 25, DesktopLayout.Ink, true);
             summary = ui.Txt(this, "", 24, 115, 520, 48, 15, DesktopLayout.Muted);
             path = ui.Txt(this, Uninstall.Root, 24, 169, 520, 32, 15, DesktopLayout.Ink, true);
-            path.AccessibleName = "安装位置 " + Uninstall.Root;
+            path.AccessibleName = DesktopText.Pick("安装位置 ", "Install location ") + Uninstall.Root;
             note = ui.Place(this, new Panel(), 24, 214, 522, 86);
             guidance = ui.Txt(note, "", 16, 6, 490, 74, 14, DesktopLayout.Ink);
             progress = ui.Place(this, new ProgressBar { Visible=false, Style=ProgressBarStyle.Marquee,
-                                AccessibleName="正在处理" }, 24, 308, 522, 4);
+                                AccessibleName=DesktopText.Pick("正在处理", "Working") }, 24, 308, 522, 4);
             submit = ui.Btn(this, "", 392, 326, 154, 40, Submit);
             DesktopLayout.Emphasis(submit, DesktopLayout.Accent);
-            cancel = ui.Btn(this, "取消", 278, 326, 102, 40, Close);
-            remove = ui.Btn(this, "卸载此版本", 24, 326, 126, 40, delegate { Begin(ActionKind.Remove); });
+            cancel = ui.Btn(this, DesktopText.Pick("取消", "Cancel"), 278, 326, 102, 40, Close);
+            remove = ui.Btn(this, DesktopText.Pick("卸载此版本", "Uninstall"), 24, 326, 126, 40, delegate { Begin(ActionKind.Remove); });
             remove.ForeColor = DesktopLayout.Danger;
             AcceptButton = submit;
             CancelButton = cancel;
@@ -250,21 +250,21 @@ internal static class VMGateSetup {
 
         void RefreshPlan() {
             try { plan = read(); }
-            catch (Exception) { plan = new Plan(ActionKind.Blocked, "", "暂时无法读取 Windows 安装信息。请确认系统安装服务可用后重试。", 1610); }
+            catch (Exception) { plan = new Plan(ActionKind.Blocked, "", DesktopText.Pick("暂时无法读取 Windows 安装信息。请确认系统安装服务可用后重试。", "Cannot read the installation status. Check the Windows Installer service and try again."), 1610); }
             bool repair = plan.Kind == ActionKind.Repair;
             bool fresh = plan.Kind == ActionKind.Install;
             bool blocked = plan.Kind == ActionKind.Blocked;
             remove.Visible = repair;
-            title.Text = blocked ? "暂时无法继续" : fresh ? "安装虚拟机网关" : repair ? "维护当前安装" : "升级虚拟机网关";
-            submit.Text = blocked ? "重新检查" : fresh ? "安装 VMGate" : repair ? "修复安装" : "升级 VMGate";
-            summary.Text = fresh ? "包含 G6 经典代理、G7 双模式、免 Guest 和独立 Mihomo 内核。" :
-                           blocked ? "请按下方提示处理，再重新检查。不会自动关闭正在运行的程序。" :
-                           repair ? "已安装 " + plan.Existing + "。修复会重新安装程序文件，保留现有配置。" :
-                           "从 " + plan.Existing + " 升级至 " + ProductIdentity.Version + "。保留档案、节点、白名单和回执。";
+            title.Text = blocked ? DesktopText.Pick("暂时无法继续", "Action required") : fresh ? DesktopText.Pick("安装虚拟机网关", "Install VMGate") : repair ? DesktopText.Pick("维护当前安装", "Manage VMGate") : DesktopText.Pick("升级虚拟机网关", "Upgrade VMGate");
+            submit.Text = blocked ? DesktopText.Pick("重新检查", "Check again") : fresh ? DesktopText.Pick("安装 VMGate", "Install") : repair ? DesktopText.Pick("修复安装", "Repair") : DesktopText.Pick("升级 VMGate", "Upgrade");
+            summary.Text = fresh ? DesktopText.Pick("包含 G6 经典代理、G7 双模式、免 Guest 和独立 Mihomo 内核。", "Includes G6 classic proxy, G7 dual mode, guestless mode and the standalone Mihomo engine.") :
+                           blocked ? DesktopText.Pick("请按下方提示处理，再重新检查。不会自动关闭正在运行的程序。", "Resolve the issue below, then check again. Setup will not close running applications.") :
+                           repair ? DesktopText.Pick("已安装 ", "Installed version ") + plan.Existing + DesktopText.Pick("。修复会重新安装程序文件，保留现有配置。", ". Repair reinstalls program files and keeps your settings.") :
+                           DesktopText.Pick("从 ", "From ") + plan.Existing + DesktopText.Pick(" 升级至 ", " to ") + ProductIdentity.Version + DesktopText.Pick("。保留档案、节点、白名单和回执。", ". Your profiles, nodes, allowlist and receipts will be kept.");
             note.BackColor = blocked ? DesktopLayout.Alert : DesktopLayout.Tint;
             guidance.Text = blocked ? plan.Reason : fresh ?
-                "确认后将申请管理员权限，添加开始菜单入口。安装不会自动启动网关、接通虚拟网线或更改系统代理。" :
-                "请先锁网、断开虚拟网线并退出网关。现有网络保护会保留，操作完成后用原账户重新检查链路。";
+                DesktopText.Pick("确认后将申请管理员权限，添加开始菜单入口。安装不会自动启动网关、接通虚拟网线或更改系统代理。", "Windows will request administrator access and add Start menu shortcuts. Setup does not start the gateway, connect the VM or change your system proxy.") :
+                DesktopText.Pick("请先锁网、断开虚拟网线并退出网关。现有网络保护会保留，操作完成后用原账户重新检查链路。", "Lock the gateway, disconnect the VM and quit VMGate. Existing protections will remain. Check the connection again with the original account.");
         }
         void Submit() {
             if (waiting) return;
@@ -277,10 +277,10 @@ internal static class VMGateSetup {
             waiting = true;
             submit.Enabled = cancel.Enabled = remove.Enabled = false;
             progress.Visible = true;
-            title.Text = "正在处理，请稍候";
-            summary.Text = "请确认 Windows 权限提示。如需取消，请在系统对话框中操作。";
+            title.Text = DesktopText.Pick("正在处理，请稍候", "Working…");
+            summary.Text = DesktopText.Pick("请确认 Windows 权限提示。如需取消，请在系统对话框中操作。", "Check the Windows prompt. To cancel, use the system dialog.");
             note.BackColor = DesktopLayout.Tint;
-            guidance.Text = "安装期间请保持虚拟网线断开，不要启动网关。本向导不会自动重启电脑。";
+            guidance.Text = DesktopText.Pick("安装期间请保持虚拟网线断开，不要启动网关。本向导不会自动重启电脑。", "Leave the VM disconnected and keep VMGate closed. Setup will not restart the computer.");
             ThreadPool.QueueUserWorkItem(delegate {
                 int result;
                 try { result = run(action); } catch (Exception) { result = 1603; }
@@ -296,15 +296,15 @@ internal static class VMGateSetup {
                 done = true;
                 cancel.Visible = remove.Visible = false;
                 bool removed = action == ActionKind.Remove;
-                title.Text = code == 3010 ? "还需重启 Windows" : removed ? "宿主程序已卸载" :
-                             action == ActionKind.Repair ? "已修复并核对文件" : "安装完成，文件已核对";
-                summary.Text = removed ? "已保留档案、白名单、回执和网络保护。" :
-                               "从开始菜单打开 VMGate。使用原有来宾时请继续选择原来的模式。";
+                title.Text = code == 3010 ? DesktopText.Pick("还需重启 Windows", "Restart Windows when ready") : removed ? DesktopText.Pick("宿主程序已卸载", "VMGate has been uninstalled") :
+                             action == ActionKind.Repair ? DesktopText.Pick("已修复并核对文件", "Files repaired and verified") : DesktopText.Pick("安装完成，文件已核对", "VMGate installed and verified");
+                summary.Text = removed ? DesktopText.Pick("已保留档案、白名单、回执和网络保护。", "Profiles, allowlist, receipts and network protections were kept.") :
+                               DesktopText.Pick("从开始菜单打开 VMGate。使用原有来宾时请继续选择原来的模式。", "Open VMGate from the Start menu. For existing guests, keep the same mode.");
                 path.Visible = !removed;
                 guidance.Text = code == 3010 ? Explain(code) : removed ?
-                    "来宾和网卡设置没有改动。请保持虚拟网线断开，直到重新配置网关。" :
-                    "先确认地区封锁与断线保护，完成链路验证后再接通虚拟网线。";
-                submit.Text = "完成";
+                    DesktopText.Pick("来宾和网卡设置没有改动。请保持虚拟网线断开，直到重新配置网关。", "The guest and adapter settings were left unchanged. Leave the VM disconnected until the gateway is configured again.") :
+                    DesktopText.Pick("先确认地区封锁与断线保护，完成链路验证后再接通虚拟网线。", "Check region filtering and the kill switch. Connect the VM only after the upstream connection passes verification.");
+                submit.Text = DesktopText.Pick("完成", "Finish");
                 CancelButton = submit;
             } else {
                 RefreshPlan();

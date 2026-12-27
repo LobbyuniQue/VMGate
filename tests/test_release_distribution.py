@@ -221,5 +221,6 @@ internal static class Probe {
         target = self.root / "CheckPaths.exe"
         subprocess.run([compiler, "/nologo", "/main:Probe", "/platform:x64", "/codepage:65001",
                         "/r:System.Windows.Forms.dll", "/out:" + str(target), probe,
+                        "/r:System.Drawing.dll", ROOT / "packaging/DesktopText.cs",
                         ROOT / "packaging/Uninstall.cs"], check=True, timeout=30)
         subprocess.run([target], check=True, timeout=10)

@@ -61,14 +61,14 @@ class VMGateLauncher {
         var form=new Form();
         ui.Window(form,"VMGate  ·  v"+Application.ProductVersion,632,404);
         ui.Brand(form,20);
-        ui.Txt(form,"选择控制台",166,18,260,36,18,DesktopLayout.Ink,true);
+        ui.Txt(form,DesktopText.Pick("选择控制台", "Choose a mode"),166,18,260,36,18,DesktopLayout.Ink,true);
         ui.Txt(form,"v"+Application.ProductVersion,434,20,174,32,14,DesktopLayout.Muted)
             .TextAlign=ContentAlignment.MiddleRight;
-        ui.Txt(form,"已有部署请沿用原模式。切换前先锁网并退出原网关。",24,60,584,26,15,DesktopLayout.Muted);
-        ui.Place(form,new ModeChoice(ui,"G6","经典代理","管理来宾系统代理、应用和域名白名单。",DialogResult.OK),24,98,584,70);
-        ui.Place(form,new ModeChoice(ui,"G7","双模式","在 VMware VMnet1 上切换透明网关与系统代理。",DialogResult.Yes),24,178,584,70);
-        ui.Place(form,new ModeChoice(ui,"免 Guest","单网卡网页网关","来宾无需安装。仅转发网页，其他网卡不受保护。",DialogResult.Retry),24,258,584,70);
-        ui.Txt(form,"选择入口不会迁移配置。G6 与 G7 需要管理员权限核验防火墙。",24,344,584,34,14,DesktopLayout.Muted);
+        ui.Txt(form,DesktopText.Pick("已有部署请沿用原模式。切换前先锁网并退出原网关。", "Use the original mode for existing guests. Lock and exit before switching."),24,60,584,26,15,DesktopLayout.Muted);
+        ui.Place(form,new ModeChoice(ui,"G6",DesktopText.Pick("经典代理", "Classic proxy"),DesktopText.Pick("管理来宾系统代理、应用和域名白名单。", "Manage guest proxy settings, apps and the allowlist."),DialogResult.OK),24,98,584,70);
+        ui.Place(form,new ModeChoice(ui,"G7",DesktopText.Pick("双模式", "Dual mode"),DesktopText.Pick("在 VMware VMnet1 上切换透明网关与系统代理。", "Use transparent or system proxy mode on VMnet1."),DialogResult.Yes),24,178,584,70);
+        ui.Place(form,new ModeChoice(ui,DesktopText.Pick("免 Guest", "No Guest"),DesktopText.Pick("单网卡网页网关", "Web gateway"),DesktopText.Pick("来宾无需安装。仅转发网页，其他网卡不受保护。", "Web only. Other adapters are not protected."),DialogResult.Retry),24,258,584,70);
+        ui.Txt(form,DesktopText.Pick("选择入口不会迁移配置。G6 与 G7 需要管理员权限核验防火墙。", "Selection keeps existing profiles. G6 and G7 need admin rights to check the firewall."),24,344,584,34,14,DesktopLayout.Muted);
         form.KeyPreview=true;
         form.KeyDown+=delegate(object sender,KeyEventArgs e) {
             if(e.KeyCode==Keys.Escape) {form.DialogResult=DialogResult.Cancel;e.Handled=true;}
@@ -84,7 +84,7 @@ class VMGateLauncher {
         string lite=Path.Combine(app,"VMGate-Lite.txt"), full=Path.Combine(app,"VMGate-Full.txt");
         string kernel=Path.Combine(app,"components","mihomo.exe");
         bool isLite=File.Exists(lite), isFull=File.Exists(full);
-        const string invalid="安装文件不完整或混用了 Lite 与完整版。请修复安装，或把所需版本重新解压到空目录。";
+        string invalid=DesktopText.Pick("安装文件不完整或混用了 Lite 与完整版。请修复安装，或把所需版本重新解压到空目录。", "Missing or mixed edition files. Repair VMGate or extract a single edition into a new folder.");
         if(Directory.Exists(lite) || Directory.Exists(full)) throw new InvalidDataException(invalid);
         if(!isLite && !isFull) {
             if(File.Exists(Path.Combine(root,"runtime","python314._pth"))) throw new InvalidDataException(invalid);
@@ -114,11 +114,11 @@ class VMGateLauncher {
         if (!File.Exists(runtime) || !File.Exists(app) ||
             (g7 && (!File.Exists(Path.Combine(root, "app", "experimental", "g7_setup.py")) ||
                     !File.Exists(Path.Combine(root, "app", "experimental", "G7Switch.exe")))))
-            throw new FileNotFoundException("程序文件不完整。请在安装程序中选择修复，或重新解压便携包。");
+            throw new FileNotFoundException(DesktopText.Pick("程序文件不完整。请在安装程序中选择修复，或重新解压便携包。", "Program files are missing. Repair VMGate or extract the portable package again."));
         string args = "-B \"" + app + "\"";
         if (g7) {
             if (String.IsNullOrEmpty(local) || !Path.IsPathRooted(local) || local.Contains("\""))
-                throw new InvalidOperationException("无法确定当前账户的 G7 档案位置。");
+                throw new InvalidOperationException(DesktopText.Pick("无法确定当前账户的 G7 档案位置。", "Cannot locate the G7 profile for this account."));
             string profile = Path.Combine(local, "VMGate-Lab", "G7-Web-03");
             args = "-B -X utf8 -m app --g7 --state-dir \"" + profile + "\"";
         }
@@ -178,8 +178,8 @@ class VMGateLauncher {
             using (Process process = Process.Start(info)) {
                 if (process.WaitForExit(g7 ? 3500 : 1300) && process.ExitCode != 0)
                     throw new InvalidOperationException(g7 ?
-                        "无法启动 G7。请检查程序文件及当前账户的 G7 专用档案，保留原配对资料。" :
-                        "经典控制台启动失败，请检查程序文件和当前账户的档案权限。");
+                        DesktopText.Pick("无法启动 G7。请检查程序文件及当前账户的 G7 专用档案，保留原配对资料。", "Cannot open G7. Check the program files and the G7 profile. Keep your original pairing data.") :
+                        DesktopText.Pick("经典控制台启动失败，请检查程序文件和当前账户的档案权限。", "Cannot open G6. Check the program files and access to the current profile."));
             }
             return 0;
         } catch (Exception e) {

@@ -97,7 +97,7 @@ internal static class Probe {
             if (buttons.Length != 3 ||
                 !buttons.Any(b => b.Text.StartsWith("G6") && b.DialogResult == DialogResult.OK) ||
                 !buttons.Any(b => b.Text.StartsWith("G7") && b.DialogResult == DialogResult.Yes) ||
-                !buttons.Any(b => b.Text.StartsWith("免 Guest") && b.DialogResult == DialogResult.Retry))
+                !buttons.Any(b => b.Text.StartsWith(DesktopText.Pick("免 Guest","No Guest")) && b.DialogResult == DialogResult.Retry))
                 throw new Exception("Wrong panel selection.");
             if (buttons.Any(b => b.Width < form.ClientSize.Width * .85 ||
                                  b.Right > form.ClientSize.Width || b.Bottom > form.ClientSize.Height))

@@ -57,6 +57,8 @@ internal sealed class NativeWindowsTests : Form {
         }
     }
     static void CheckText(Control c) {
+        if(DesktopText.English && (c.FindForm() is VMGateSetup.Wizard || c is Button && c.Text.StartsWith("G")))
+            Require(!c.Text.Any(ch=>ch>=0x4e00 && ch<=0x9fff),"unreadable fallback: "+c.Text);
         if(c.Text.Length==0 || c is TextBoxBase || c is ListBox || c is ListView) return;
         var flags=TextFormatFlags.NoPrefix|TextFormatFlags.WordBreak|TextFormatFlags.TextBoxControl;
         int padding=c is CheckBox || c is ComboBox?ui.Px(24):c is Button?ui.Px(8):0;
@@ -114,7 +116,7 @@ internal sealed class NativeWindowsTests : Form {
             CaptureWindow(wizard,"setup-busy");
             state=upgrade;
             wizard.submit.PerformClick();
-            Require(invoked==0 && wizard.submit.Text.Contains("升级"),"scan launched installation");
+            Require(invoked==0 && wizard.submit.Text==DesktopText.Pick("升级 VMGate","Upgrade"),"scan launched installation");
             CaptureWindow(wizard,"setup-upgrade");
             foreach(int expected in new[]{1602,0}) {
                 wizard.submit.PerformClick();
@@ -127,7 +129,7 @@ internal sealed class NativeWindowsTests : Form {
                 Require(wizard.submit.Enabled && wizard.Result==expected,"unexpected completion");
                 CaptureWindow(wizard,expected==1602?"setup-cancel":"setup-success");
             }
-            Require(invoked==2 && wizard.submit.Text=="完成","unexpected retry");
+            Require(invoked==2 && wizard.submit.Text==DesktopText.Pick("完成","Finish"),"unexpected retry");
         }
         using(var wizard=new VMGateSetup.Wizard(ui,()=>repair,action=>action==Kind.Remove?0:87))
         using(var host=Mount(wizard)) {
@@ -137,10 +139,12 @@ internal sealed class NativeWindowsTests : Form {
             Require(!wizard.Visible && wizard.Result==1602,"user cancellation failed");
         }
     }
-    static void Matrix(string label,DesktopLayout layout) {
+    static void EntryPoints(string label,DesktopLayout layout) {
         sample=label;ui=layout;
         Console.WriteLine("{0}, window constraint {1}, DPI {2}",sample,ui.Area,ui.Px(96));
         SetupMatrix();
+        using(var wizard=new VMGateSetup.Wizard(ui,()=>VMGateSetup.Decide(null,"",false,null),a=>87))
+        using(var host=Mount(wizard)) CaptureWindow(wizard,"setup-new");
         using(var selector=VMGateLauncher.Selector(ui))
         using(var host=Mount(selector)) {
             var routes=selector.Controls.OfType<Button>().ToArray();
@@ -155,6 +159,16 @@ internal sealed class NativeWindowsTests : Form {
             }
             Console.WriteLine("  PASS keyboard traversal and G6/G7/agentless selection");
         }
+    }
+    static void Matrix(string label,DesktopLayout layout) {
+        bool previous=DesktopText.English;
+        try {
+            DesktopText.English=true;
+            foreach(var code in new[]{1602,1605,1618,1620,1638,1392,112,740,5,3010,1603})
+                Require(!VMGateSetup.Explain(code).Any(ch=>ch>=0x4e00 && ch<=0x9fff),"unreadable error");
+            EntryPoints(label+"-en",layout);
+        } finally {DesktopText.English=previous;}
+        EntryPoints(label,layout);
         var path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,sample,"choices.dat");
         using(var main=new Agentless(path,ui))
         using(var host=Mount(main)) main.Exercise();
