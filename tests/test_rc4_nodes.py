@@ -71,7 +71,7 @@ class FakeKernel:
 
 class NodeWorkflows(unittest.TestCase):
     def setUp(self):
-        root = self.enterContext(tempfile.TemporaryDirectory())
+        root = self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.service = node_service.NodeService(root)
         self.library = self.service.library
         self.regions = {}
@@ -107,6 +107,22 @@ class NodeWorkflows(unittest.TestCase):
 
     def preview(self, ids, **kwargs):
         return self.run_op("resolve-preview", ids=ids, via="saved", trusted=True, **kwargs)
+
+    def test_entry_transport_scores_do_not_cross_sessions_or_default_routes(self):
+        ids = self.add(ROWS)
+        baseline = self.service
+        self.run_op("test", id=ids[0], trusted=True)
+        self.assertTrue(self.reload()["nodes"][0]["last"]["ok"])
+        with patch.object(node_service.NodeService, "_countries", return_value=self.countries):
+            self.service = node_service.NodeService(self.root, entry_transport=object())
+            self.assertTrue(self.reload()["nodes"][0]["stale"])
+            with patch.object(self.service, "_measure", return_value=dict(ok=True, ms=7, total=10, exit="US")):
+                self.run_op("test", id=ids[0], trusted=True)
+                self.run_op("test-batch", ids=ids[1:2], trusted=True)
+            self.assertTrue(all(row["last"]["ok"] for row in self.reload()["nodes"][:2]))
+            for route in (node_service.NodeService(self.root, entry_transport=object()), baseline):
+                self.service = route
+                self.assertTrue(all(row["stale"] and row["last"] is None for row in self.reload()["nodes"][:2]))
 
     def test_batch_rejects_invalid_ids_online_old_admission_and_unconfirmed_risk(self):
         ids = self.add(ROWS)

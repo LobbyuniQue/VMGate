@@ -144,6 +144,7 @@ def probe_reason(exc, diagnostics=None):
 class NodeService:
     def __init__(self, root=None, db_path=None, *, entry_transport=None):
         self._entry_transport = entry_transport
+        self._transport_session = secrets.token_hex(16) if entry_transport is not None else None
         self.library = node_library.Library(root)
         self.db_path = db_path or geodb.path_for(Path(__file__).resolve().parent)
         self._cache = self._pending = self._active = self._progress = None
@@ -203,6 +204,9 @@ class NodeService:
                 counts["done"] += len(ids)
                 counts["success" if success else "failed"] += len(ids)
 
+    def _measurement_scope(self, data, relay, *, create=False):
+        return node_library.measurement_scope(data, relay, create=create, transport_session=self._transport_session)
+
     def _view(self, data, cfg, p, stamp, online):
         info = dict(token=stamp, online=online, fixedReady=False, fixedRisk=False,
                     saved=False, savedRisk=False, fixedReason=BAD_FIXED, savedReason=NO_ROUTE)
@@ -224,7 +228,7 @@ class NodeService:
                     kind = node_library.protocol(up["node"]) if mihomo.enabled(saved) else up["scheme"]
                     info["savedPeer"] = dict(id="saved", name="已保存的第一跳", type=kind,
                                              address=up["host"], port=up["port"])
-        return dict(self.library.view(data, node_library.measurement_scope(data, relay)), **info)
+        return dict(self.library.view(data, self._measurement_scope(data, relay)), **info)
 
     def _route(self, cfg, data, ident, fixed, countries):
         try:
@@ -447,7 +451,7 @@ class NodeService:
 
         relay = _fixed(cfg, fixed, countries)
         _check_trust(p, relay)
-        tag = node_library.measurement_scope(data, relay, create=True)
+        tag = self._measurement_scope(data, relay, create=True)
         by_ip = {}
         for row in rows:
             by_ip.setdefault(row.get("pin") or row["node"]["server"], []).append(row["id"])
@@ -562,7 +566,7 @@ class NodeService:
                            else asyncio.run(self._exchange(token, route, countries, op, value)))
                 self._check(token)
                 if op == "test":
-                    tag = node_library.measurement_scope(data, route["secondHop"], create=True)
+                    tag = self._measurement_scope(data, route["secondHop"], create=True)
                     node_library.remember(item, dict(content, at=int(time.time())), tag)
                 elif op == "resolve":
                     self.library.pin(data, ident, content, countries)
