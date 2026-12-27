@@ -25,7 +25,7 @@ python packaging/build.py $runtime --go $go --out $lite --lite
 python packaging/verify.py $lite $runtime --write-checksums
 ```
 
-完整包解压到 `VMGate-Windows-x64`，Lite 解压到 `VMGate-Windows-x64-Lite`。两者都应使用新目录，切勿合并、覆盖或把文件复制进 MSI 的安装目录。发现两个版本标记或 Lite 里残留完整组件时，保持网关锁定，改用另一空目录重新解压。旧脚本不加 `--lite` 且不传内核时会保留原来的外部代理开发目录名，该目录不能替代独立的 Lite 发行包。
+完整包解压到 `VMGate-Windows-x64`，Lite 解压到 `VMGate-Windows-x64-Lite`。两者都应使用新目录，切勿合并、覆盖或把文件复制进安装版目录。发现两个版本标记或 Lite 里残留完整组件时，保持网关锁定，改用另一空目录重新解压。旧脚本不加 `--lite` 且不传内核时会保留原来的外部代理开发目录名，该目录不能替代独立的 Lite 发行包。
 
 本机从 `工作区/00-源码` 构建时，默认写入同级的 `02-构建/<当前版本>/<时间>/`。独立源码副本默认写入仓库内的 `工作区/02-构建/<当前版本>/<时间>/`。可用 `--out` 指定当前版本构建目录下的新子目录或项目外的空目录。构建同时生成 Windows 便携包与 Linux 归档。校验命令将文件与源码和固定的嵌入式运行时比对，并核对启动器、G7 助手、VMnet 组件及其源码摘要和依赖许可文件。它不验证作者签名。运行时配置、密钥、回执、工作区、备份区、个人截图和本机发布工具不进入发行包。
 
@@ -33,12 +33,14 @@ Windows 便携版可用 `python tests/smoke_portable.py <解压后的 VMGate-Win
 
 ## 正式版安装包与回退
 
-只有正式版能制作 MSI 和同版本卸载器。自 v1.6.0 起，MSI 必须取自已验证的完整包。准备 WiX 3.14.1 官方 `wix314-binaries.zip` 作为 `$wix`。制作前核对原清单，制作后只读核对 MSI 产品编号、安装路径组件及嵌入文件，逐字节比对完整包和卸载器。此步骤不启动安装会话。
+从 v1.6.0 起，完整安装版使用离线 EXE 向导。同版本卸载器也单独提供。使用正式版版本号构建，准备 WiX 3.14.1 官方 `wix314-binaries.zip` 作为 `$wix`，以及系统自带的 .NET Framework 4.x x64 编译器。先校验完整便携包，再将同一批文件和卸载器封装进内部 Windows Installer 事务包。生成 EXE 后以只读方式核对内嵌资源、文件清单、产品编号、安装位置、系统文件占用提示和注册表范围，并逐字节比对压缩柜里的文件。任何自定义操作都会使构建失败。内部 MSI 不单独分发。
 
 ```powershell
 python packaging/installer.py $full $runtime $wix --mihomo-zip $core --yaml-source $yaml
 python packaging/verify.py $full $runtime --mihomo-zip $core --yaml-source $yaml
 ```
+
+不启动安装会话即可运行 `VMGate-Setup-x64.exe --verify` 检查两个内嵌资源的 SHA-256。返回 0 表示资源完整，不等同于作者签名。`--check` 只读核对当前版本登记和程序文件，未安装返回 1605，文件缺失或内容不符返回 1392。`--quiet` 只在已有管理员权限时安装、升级或修复，不主动申请提权。返回 0 表示文件已逐一核对，3010 需自行重启后再次执行 `--check`，1618 表示占用，1638 表示版本或目录冲突。各模式均不接收自定义路径、代理或外部安装参数。
 
 在隔离测试机核对实际升级、修复与卸载。先锁网、断开虚拟网线并退出旧网关。安装器写入系统程序目录，需要 Windows 管理员确认。原位升级保留 G6、G7 档案和回执、白名单、节点库及免 Guest 的网卡记录。重新开启前用原账户重新核验。若要回退，先卸载新版宿主程序，再用原版 MSI 安装或将原版便携包完整解压到空目录。切换程序位置后重新核对宿主防火墙路径。不要把预览档案直接覆盖到正式版。
 
@@ -53,7 +55,7 @@ python packaging/distribute.py $full $lite $runtime $stage --mihomo-zip $core --
 python packaging/distribute.py $full $lite $runtime $stage --mihomo-zip $core --yaml-source $yaml --check
 ```
 
-预览版只放两个带版本号的 Windows ZIP 和校验文件。正式版放 `VMGate-Setup-x64.msi`、`VMGate-Windows-x64.zip`、`VMGate-Windows-x64-Lite.zip`、`VMGate-Uninstall-x64.exe`、`VMGate-Linux.tar.gz` 和校验文件。Linux 继续使用外部代理。
+预览版只放两个带版本号的 Windows ZIP 和校验文件。正式版放 `VMGate-Setup-x64.exe`、`VMGate-Windows-x64.zip`、`VMGate-Windows-x64-Lite.zip`、`VMGate-Uninstall-x64.exe`、`VMGate-Linux.tar.gz` 和校验文件。Linux 继续使用外部代理。
 
 ## 断线保护检查
 

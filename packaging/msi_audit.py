@@ -42,6 +42,22 @@ def check_tables(version, sizes, properties, files):
         raise ValueError("MSI files or destination components differ from the verified Windows payload.")
 
 
+def check_policy(properties, actions, records, dialogs):
+    if actions:
+        raise ValueError("Unexpected custom action in the Windows Installer payload.")
+    if (properties.get("MSIRESTARTMANAGERCONTROL") != "DisableShutdown"
+            or properties.get("REBOOT") != "ReallySuppress"
+            or properties.get("ARPSYSTEMCOMPONENT")
+            or properties.get("ARPNOREMOVE")
+            or not {"FilesInUse", "MsiRMFilesInUse"}.issubset(dialogs)):
+        raise ValueError("Missing system file-in-use handling or uninstall entry.")
+    key = r"Software\VMGate\Desktop"
+    if len(records) != 2 or set(records) != {
+            ("2", key, "InstallDir", "[AppFolder]", "InstallRecord"),
+            ("2", key, "Version", properties["ProductVersion"], "InstallRecord")}:
+        raise ValueError("Unexpected installer registry entries.")
+
+
 def check_directories(payload, properties, directories):
     if properties.get("ALLUSERS") != "1":
         raise ValueError("Expected a per-machine Windows installer.")
@@ -171,6 +187,11 @@ def verify_msi(path, version, payload):
     sizes = {name:len(data) for name, data in payload.items()}
     with opened(msi.MsiOpenDatabaseW, str(path.resolve()), None) as db:  # MSIDBOPEN_READONLY
         properties = dict(query("SELECT `Property`, `Value` FROM `Property`", 2))
+        tables = {row[0] for row in query("SELECT `Name` FROM `_Tables`", 1)}
+        actions = query("SELECT `Action` FROM `CustomAction`", 1) if "CustomAction" in tables else []
+        records = query("SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`", 5)
+        dialogs = {row[0] for row in query("SELECT `Dialog` FROM `Dialog`", 1)}
+        check_policy(properties, actions, records, dialogs)
         files = query("SELECT `File`.`File`, `File`.`Component_`, `Component`.`Directory_`, "
                       "`File`.`FileName`, `File`.`FileSize` FROM `File`, `Component` "
                       "WHERE `File`.`Component_` = `Component`.`Component`", 5)

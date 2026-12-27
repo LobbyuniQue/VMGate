@@ -14,7 +14,8 @@ from msi_audit import verify_msi
 WINDOWS = PORTABLE + ".zip"
 LITE = LITE_PORTABLE + ".zip"
 LINUX = "VMGate-Linux.tar.gz"
-INSTALLER = "VMGate-Setup-x64.msi"
+INSTALLER = "VMGate-Setup-x64.exe"
+INNER = "VMGate-Payload-x64.msi"
 UNINSTALLER = "VMGate-Uninstall-x64.exe"
 
 
@@ -37,7 +38,24 @@ def check_installer_inputs(version, mihomo_zip, yaml_source):
     if (mihomo_zip is None) != (yaml_source is None):
         raise ValueError("Provide both --mihomo-zip and --yaml-source.")
     if tuple(map(int, version.split("."))) >= (1, 6, 0) and mihomo_zip is None:
-        raise ValueError("VMGate 1.6+ MSI requires the full ZIP, --mihomo-zip and --yaml-source.")
+        raise ValueError("VMGate 1.6+ setup requires the full ZIP, --mihomo-zip and --yaml-source.")
+
+
+def installed_manifest(files):
+    return "".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n"
+                   for name in sorted(files)).encode("utf-8")
+
+
+def check_bundle(exe, inner, hashes):
+    """Read the CLR resource bytes without executing the installer."""
+    if not exe.startswith(b"MZ") or not inner.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+        raise ValueError("Unexpected setup or inner package type.")
+    for data in (inner, hashes):
+        offset = exe.find(data)
+        if (not data or offset < 4 or exe[offset-4:offset] != len(data).to_bytes(4, "little")
+                or exe.find(data, offset + 1) != -1
+                or hashlib.sha256(data).hexdigest().encode("utf-16le") not in exe):
+            raise ValueError("Embedded setup resource or SHA-256 differs from the verified build.")
 
 
 def verify(out, runtime, mihomo_zip=None, yaml_source=None):
@@ -109,7 +127,7 @@ def verify(out, runtime, mihomo_zip=None, yaml_source=None):
     if (out/INSTALLER).exists() or (out/UNINSTALLER).exists():
         version = stable_number(VERSION)
         check_installer_inputs(version, mihomo_zip, yaml_source)
-        for name, magic in [(INSTALLER, bytes.fromhex("d0cf11e0a1b11ae1")), (UNINSTALLER, b"MZ")]:
+        for name, magic in [(INSTALLER, b"MZ"), (UNINSTALLER, b"MZ")]:
             if not (out/name).is_file() or (out/name).is_symlink():
                 raise ValueError("Missing installer companion.")
             with (out/name).open("rb") as stream:
@@ -117,7 +135,11 @@ def verify(out, runtime, mihomo_zip=None, yaml_source=None):
                     raise ValueError("Unexpected installer type.")
             artifacts.append(name)
         windows[UNINSTALLER] = (out / UNINSTALLER).read_bytes()
-        verify_msi(out / INSTALLER, version, windows)
+        inner = out / "installer" / INNER
+        if not inner.is_file() or inner.resolve() != out.resolve() / "installer" / INNER:
+            raise ValueError("Missing or redirected setup payload.")
+        check_bundle((out / INSTALLER).read_bytes(), inner.read_bytes(), installed_manifest(windows))
+        verify_msi(inner, version, windows)
     return "".join(f"{digest(out/name)}  {name}\n" for name in artifacts)
 
 

@@ -9,6 +9,18 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Kind = VMGateSetup.ActionKind;
+
+// These identities exist only in this probe. The fixture injects the inspection
+// and execution callbacks, never invoking Windows Installer or elevation.
+internal static class ProductIdentity {
+    internal const string Version="1.6.0", Code="fixture", Family="fixture-family";
+}
+internal static class Payload {
+    internal const string Hash="fixture", Files="fixture";
+    internal const int Count=1;
+    internal const long Size=1;
+}
 
 internal sealed class NativeWindowsTests : Form {
     [DllImport("user32.dll",SetLastError=true)]
@@ -79,9 +91,56 @@ internal sealed class NativeWindowsTests : Form {
         foreach(var c in required)
             Require(hit.Contains(c),"Tab did not reach "+c.GetType().Name+" "+c.AccessibleName+" "+c.Text);
     }
+    static void SetupMatrix() {
+        var upgrade=VMGateSetup.Decide("old","1.5.0",true,null);
+        var repair=VMGateSetup.Decide(ProductIdentity.Code,ProductIdentity.Version,true,null);
+        var busy=VMGateSetup.Decide("old","1.5.0",true,"vmgate-vmnet.exe");
+        Require(upgrade.Kind==Kind.Upgrade && repair.Kind==Kind.Repair,"version selection");
+        Require(VMGateSetup.Decide(null,"",false,null).Kind==Kind.Install,"clean install");
+        Require(VMGateSetup.Decide(null,"",true,null).Kind==Kind.Blocked,"existing independent files");
+        Require(VMGateSetup.Decide("bad","1.6.0",true,null).Kind==Kind.Blocked,"unrelated code");
+        Require(VMGateSetup.Decide("new","1.10.0",true,null).Kind==Kind.Blocked,"downgrade");
+        Require(VMGateSetup.Decide("bad","unknown",true,null).Kind==Kind.Blocked,"invalid version");
+        Require(busy.Error==1618,"busy not blocked");
+        int invoked=0;
+        var state=busy;
+        using(var wizard=new VMGateSetup.Wizard(ui,()=>state,action=>{
+            if(action!=Kind.Upgrade) throw new InvalidOperationException();
+            invoked++;
+            return invoked==1 ? 1602 : 0;
+        }))
+        using(var host=Mount(wizard)) {
+            TabStops(wizard,wizard.submit,wizard.cancel);
+            CaptureWindow(wizard,"setup-busy");
+            state=upgrade;
+            wizard.submit.PerformClick();
+            Require(invoked==0 && wizard.submit.Text.Contains("升级"),"scan launched installation");
+            CaptureWindow(wizard,"setup-upgrade");
+            foreach(int expected in new[]{1602,0}) {
+                wizard.submit.PerformClick();
+                Require(!wizard.submit.Enabled && !wizard.cancel.Enabled,"duplicate submission");
+                wizard.submit.PerformClick();
+                var clock=Stopwatch.StartNew();
+                while(!wizard.submit.Enabled && clock.ElapsedMilliseconds<2500) {
+                    Application.DoEvents();System.Threading.Thread.Sleep(5);
+                }
+                Require(wizard.submit.Enabled && wizard.Result==expected,"unexpected completion");
+                CaptureWindow(wizard,expected==1602?"setup-cancel":"setup-success");
+            }
+            Require(invoked==2 && wizard.submit.Text=="完成","unexpected retry");
+        }
+        using(var wizard=new VMGateSetup.Wizard(ui,()=>repair,action=>action==Kind.Remove?0:87))
+        using(var host=Mount(wizard)) {
+            TabStops(wizard,wizard.submit,wizard.cancel,wizard.remove);
+            CaptureWindow(wizard,"setup-repair");
+            wizard.cancel.PerformClick();
+            Require(!wizard.Visible && wizard.Result==1602,"user cancellation failed");
+        }
+    }
     static void Matrix(string label,DesktopLayout layout) {
         sample=label;ui=layout;
         Console.WriteLine("{0}, window constraint {1}, DPI {2}",sample,ui.Area,ui.Px(96));
+        SetupMatrix();
         using(var selector=VMGateLauncher.Selector(ui))
         using(var host=Mount(selector)) {
             var routes=selector.Controls.OfType<Button>().ToArray();

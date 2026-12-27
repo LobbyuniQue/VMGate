@@ -1,4 +1,4 @@
-"""Build the x64 host MSI only from the verified portable tree and a pinned WiX archive."""
+"""Build the offline x64 setup EXE from a verified portable tree and pinned WiX."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -10,7 +10,8 @@ import os
 
 from build import ROOT, VERSION, stable_number
 from msi_audit import FAMILY, identifier, product
-from verify import PORTABLE, INSTALLER, UNINSTALLER, check_installer_inputs, check_manifest, verify
+from verify import (PORTABLE, INNER, INSTALLER, UNINSTALLER, check_installer_inputs,
+                    check_manifest, digest, installed_manifest, verify)
 
 WIX_SHA = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
 WIX_NS = "http://schemas.microsoft.com/wix/2006/wi"
@@ -80,9 +81,11 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
     generated = scratch / "ProductIdentity.cs"
     generated.write_text(f'[assembly:System.Reflection.AssemblyFileVersion("{version}.0")]\n'
                          '[assembly:System.Reflection.AssemblyProduct("VMGate")]\n'
-                         '[assembly:System.Reflection.AssemblyTitle("VMGate Uninstall")]\n'
+                         '#if SETUP\n[assembly:System.Reflection.AssemblyTitle("VMGate Setup")]\n'
+                         '#else\n[assembly:System.Reflection.AssemblyTitle("VMGate Uninstall")]\n#endif\n'
                          'internal static class ProductIdentity {\n'
                          f'    internal const string Code = "{code}";\n'
+                         f'    internal const string Family = "{{{str(FAMILY).upper()}}}";\n'
                          f'    internal const string Version = "{version}";\n'
                          '}\n', encoding="ascii")
     base = out / PORTABLE
@@ -98,9 +101,29 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
                     "-dRoot="+str(base), "-dProductCode="+code, "-dVersion="+version,
                     "-dUpgradeCode="+str(FAMILY).upper(), str(sources/"VMGate.wxs"), "Files.wxs"],
                    check=True, cwd=scratch)
+    inner = scratch / INNER
     subprocess.run([str(wix/"light.exe"), "-nologo", "-ext", str(wix/"WixUIExtension.dll"),
-                    "-cultures:zh-cn", "-out", str(target), "-pdbout", str(scratch/"VMGate.wixpdb"),
+                    "-cultures:zh-cn", "-out", str(inner), "-pdbout", str(scratch/"VMGate.wixpdb"),
                     "VMGate.wixobj", "Files.wixobj"], check=True, cwd=scratch)
+    hashes = scratch / "installed.sha256"
+    files = {p.relative_to(base).as_posix():p.read_bytes() for p in base.rglob("*") if p.is_file()}
+    files[UNINSTALLER] = companion.read_bytes()
+    hashes.write_bytes(installed_manifest(files))
+    identity = scratch / "Payload.cs"
+    identity.write_text('internal static class Payload {\n'
+                        f'    internal const string Hash = "{digest(inner)}";\n'
+                        f'    internal const string Files = "{digest(hashes)}";\n'
+                        f'    internal const int Count = {len(files)};\n'
+                        f'    internal const long Size = {inner.stat().st_size};\n'
+                        '}\n', encoding="ascii")
+    subprocess.run([str(csc), "/nologo", "/platform:x64", "/target:winexe", "/optimize+",
+                    "/codepage:65001", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll",
+                    "/define:SETUP", "/main:VMGateSetup", "/win32icon:"+str(out/"VMGate.ico"),
+                    "/win32manifest:"+str(sources/"selector.manifest"), "/out:"+str(target),
+                    "/resource:"+inner.name+",VMGate.Package", "/resource:"+hashes.name+",VMGate.Files",
+                    str(generated), str(identity), str(sources/"Uninstall.cs"),
+                    str(sources/"DesktopLayout.cs"), str(sources/"Setup.cs")],
+                   check=True, cwd=scratch)
     final = verify(out, runtime, mihomo_zip, yaml_source)
     if not final.startswith(checksums):
         raise ValueError("Portable files changed while creating the installer.")
@@ -108,7 +131,7 @@ def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
     updated = scratch / "SHA256SUMS.txt"
     updated.write_text(final, encoding="ascii", newline="\n")
     updated.replace(manifest)
-    print("Built Windows MSI and companion:", version, code, target.stat().st_size)
+    print("Built offline Windows EXE and companion:", version, code, target.stat().st_size)
 
 
 if __name__ == "__main__":

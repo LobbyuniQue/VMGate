@@ -10,7 +10,6 @@
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
     <Property Id="REBOOT" Value="ReallySuppress" />
     <Property Id="ARPNOMODIFY" Value="1" />
-    <SetProperty Id="ARPINSTALLLOCATION" Value="[AppFolder]" After="CostFinalize" Sequence="execute" />
     <Icon Id="VMGate.exe" SourceFile="$(var.Root)\VMGate.exe" />
     <Property Id="ARPPRODUCTICON" Value="VMGate.exe" />
     <Condition Message="请在 Windows 10 或 11 的 x64 系统上安装。">Installed OR (VersionNT64 AND VersionNT64 &gt;= 603)</Condition>

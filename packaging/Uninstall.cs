@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 // ProductIdentity is generated at build time. No directory, command line or
@@ -26,8 +27,39 @@ internal static class Uninstall {
                              StringComparison.OrdinalIgnoreCase);
     }
 
+    // QueryFullProcessImageName needs fewer rights than Process.MainModule,
+    // so an unelevated preview can also identify an elevated controller.
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern IntPtr OpenProcess(int access, bool inherit, int id);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder path, ref int size);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    internal static string Root {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VMGate"); }
+    }
+
+    internal static string BusyProgram(string root) {
+        foreach (var name in new [] { "python", "pythonw", "VMGate", "mihomo", "vmgate-vmnet", "G7Switch" }) {
+            foreach (var process in Process.GetProcessesByName(name)) {
+                using (process) {
+                    IntPtr handle = OpenProcess(0x1000, false, process.Id);
+                    if (handle == IntPtr.Zero) continue;
+                    try {
+                        int size = 32768;
+                        var path = new StringBuilder(size);
+                        if (QueryFullProcessImageName(handle, 0, path, ref size) &&
+                            IsInstalledProgram(root, path.ToString())) return name + ".exe";
+                    } finally { CloseHandle(handle); }
+                }
+            }
+        }
+        return null;
+    }
+
     [STAThread]
-    static int Main(string[] args) {
+    internal static int Main(string[] args) {
         bool quiet = args.Length == 1 && args[0] == "--quiet";
         bool check = args.Length == 1 && args[0] == "--check";
         if (args.Length != 0 && !quiet && !check) return 87;
@@ -36,23 +68,15 @@ internal static class Uninstall {
             bool installed = MsiQueryProductState(ProductIdentity.Code) == 5;
             if (check) return installed ? 0 : 2;
             if (!installed) {
-                if (!quiet) MessageBox.Show("未发现此版本的 MSI 安装。其他版本和便携包不会被删除。",
+                if (!quiet) MessageBox.Show("未发现此版本的 VMGate 安装记录。其他版本和便携包不会被删除。",
                     caption, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 1605;
             }
-            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "VMGate");
-            foreach (var name in new [] { "python", "pythonw", "VMGate", "mihomo", "vmgate-vmnet", "G7Switch" }) {
-                foreach (var process in Process.GetProcessesByName(name)) {
-                    using (process) {
-                        try {
-                            if (!IsInstalledProgram(root, process.MainModule.FileName)) continue;
-                        } catch (InvalidOperationException) { continue; }
-                          catch (System.ComponentModel.Win32Exception) { continue; }
-                        if (!quiet) MessageBox.Show("网关或组件仍在运行。请先锁网，断开虚拟网线，退出 G6、G7 或免 Guest 主窗口后再卸载。关闭网页不会退出网关。",
-                            caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        return 1618;
-                    }
-                }
+            var root = Root;
+            if (BusyProgram(root) != null) {
+                if (!quiet) MessageBox.Show("网关或组件仍在运行。请先锁网，断开虚拟网线，退出 G6、G7 或免 Guest 主窗口后再卸载。关闭网页不会退出网关。",
+                    caption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return 1618;
             }
             if (!quiet && MessageBox.Show("卸载 VMGate " + ProductIdentity.Version + " 的宿主程序？\n\n" +
                 "移除程序文件、开始菜单快捷方式和安装注册信息。\n" +

@@ -8,8 +8,8 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyProduct("VMGate")]
 [assembly: System.Reflection.AssemblyTitle("VMGate")]
-[assembly: System.Reflection.AssemblyFileVersion("1.5.0.7")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.7")]
+[assembly: System.Reflection.AssemblyFileVersion("1.5.0.8")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.5-rc.8")]
 
 class VMGateLauncher {
     // A single native button per route keeps click, Enter, Space and screen-reader

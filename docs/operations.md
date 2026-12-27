@@ -38,7 +38,9 @@
 
 以下安装方式用于正式版。RC 预览版请用 [首页](../README.md) 的便携包说明。
 
-Windows x64 安装选择 `VMGate-Setup-x64.msi`，便携使用选择 `VMGate-Windows-x64.zip` 并完整解压。两者共用同一套启动界面。也可以使用 `VMGate.exe --classic`、`VMGate.exe --g7`、`VMGate.exe --agentless` 或 G7 兼容入口 `VMGate-G7.cmd`。Linux 使用 `VMGate-Linux.tar.gz`，仅提供经典模式。本版程序未签名。安装前请用 `Get-FileHash -Algorithm SHA256 -LiteralPath .\VMGate-Setup-x64.msi` 对照同一版本的 `SHA256SUMS.txt`，其他文件按实际文件名核对。
+Windows x64 用户从 v1.6.0 起可选 `VMGate-Setup-x64.exe`。安装器未签名，请先运行 `Get-FileHash -Algorithm SHA256 -LiteralPath .\VMGate-Setup-x64.exe`，与同版本 `SHA256SUMS.txt` 比对。v1.5.0 及以前的旧版安装文件仍使用 `.msi`。已有安装版请先锁网、断开虚拟网线并退出网关主窗口，打开新版 EXE，核对显示的版本和位置后确认升级。安装仅写入宿主程序、开始菜单快捷方式和安装登记，不会替你接线或启动代理。运行同版本 EXE 可修复或卸载。
+
+希望免安装时，把 `VMGate-Windows-x64.zip` 解压到新目录。已有外部代理也可选 `VMGate-Windows-x64-Lite.zip`，其中不带 Mihomo。两个便携包不要叠加解压。三种方式共用启动界面，可运行 `VMGate.exe --classic`、`VMGate.exe --g7`、`VMGate.exe --agentless` 或 G7 兼容入口 `VMGate-G7.cmd`。Linux 使用 `VMGate-Linux.tar.gz`，仅提供经典模式。
 
 **档案位置**　经典正式版使用 `%LOCALAPPDATA%\VMGate` 或 Linux 的 `$XDG_STATE_HOME/vmgate`（默认 `~/.local/state/vmgate`）。经典预览版的 `VMGate-Preview` 和 `vmgate-preview` 独立保留，不会自动合并。G7 沿用 `%LOCALAPPDATA%\VMGate-Lab\G7-Web-03` 和原配对。免 Guest 沿用 `%LOCALAPPDATA%\VMGate-Preview` 下的 `choices.dat` 与 `Networks` 回退记录。选择已有 `config.json` 时只读取上游链路，核对地区保护和适用的 G7 配对，原白名单不会带入免 Guest。使用原账户打开，避免多个版本同时占用同一来宾、网卡或端口。
 
@@ -48,7 +50,7 @@ Windows x64 安装选择 `VMGate-Setup-x64.msi`，便携使用选择 `VMGate-Win
 
 安装器在 `%ProgramFiles%\VMGate` 安装程序，在开始菜单创建启动和卸载入口，并登记 Windows 卸载信息及 `HKLM\Software\VMGate\Desktop`。安装完成后不自动启动，不改现有网卡、防火墙和来宾。默认配置仍由每位用户独立保存。请使用原 Windows 账户启动，避免同时运行不同路径下的程序。
 
-需要移除时，先在控制台**锁定并退出**。从开始菜单选择卸载，或双击同版本的 `VMGate-Uninstall-x64.exe` 并确认。也可以从 Windows 的“已安装的应用”卸载。工具仅移除对应 MSI 的程序文件、快捷方式与安装登记，保留档案、白名单、回执和网络保护。便携包和来宾安装保持原状。若要停用宿主隔离，请先断开虚拟网线、锁定网关，在仍可使用控制台时按“部署与检查”中的指引撤销。来宾卸载另见下表。
+需要移除时，先在控制台**锁定并退出**。从开始菜单选择卸载，或双击同版本的 `VMGate-Uninstall-x64.exe` 并确认。也可以从 Windows 的“已安装的应用”卸载。工具仅移除对应版本的程序文件、快捷方式与安装登记，保留档案、白名单、回执和网络保护。便携包和来宾安装保持原状。若要停用宿主隔离，请先断开虚拟网线、锁定网关，在仍可使用控制台时按“部署与检查”中的指引撤销。来宾卸载另见下表。
 
 ## 正式版之间的升级
 

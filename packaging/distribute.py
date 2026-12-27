@@ -68,7 +68,7 @@ def distribute(full, lite, runtime, destination, mihomo_zip, yaml_source, *, che
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("full", type=Path, help="Verified full build including MSI and uninstaller for stable releases")
+    cli.add_argument("full", type=Path, help="Verified full build including setup EXE and uninstaller for stable releases")
     cli.add_argument("lite", type=Path, help="Separate verified --lite build")
     cli.add_argument("runtime", type=Path, help="Python embedded ZIP used for both builds")
     cli.add_argument("destination", type=Path, help="New staging directory, or existing one with --check")

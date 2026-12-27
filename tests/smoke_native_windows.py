@@ -21,7 +21,8 @@ sys.path.insert(0, str(ROOT / "packaging"))
 from agentless_payload import CONTROLS
 from win_icon import icon
 
-SOURCES = ("packaging/Launcher.cs", *CONTROLS, "tests/NativeWindowsTests.cs")
+SOURCES = ("packaging/Launcher.cs", *CONTROLS, "packaging/Setup.cs", "packaging/Uninstall.cs",
+           "tests/NativeWindowsTests.cs")
 MANIFEST = "packaging/selector.manifest"
 
 

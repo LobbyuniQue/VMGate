@@ -56,7 +56,7 @@ class InstallerTest(unittest.TestCase):
         self.assertNotEqual(upgrade.get("AllowDowngrades"),"yes")
         self.assertEqual(product.find("w:Package",ns).get("Platform"),"x64")
         self.assertTrue(product.find(".//w:Directory[@Id='ProgramFiles64Folder']",ns) is not None)
-        for name in ["RemoveFile","RemoveRegistryKey","CustomAction","ServiceControl","ServiceInstall"]:
+        for name in ["RemoveFile","RemoveRegistryKey","CustomAction","SetProperty","ServiceControl","ServiceInstall"]:
             self.assertIsNone(product.find(".//w:"+name,ns))
         entries = product.findall(".//w:RegistryKey", ns)
         self.assertEqual([r.get("Key") for r in entries], [r"Software\VMGate\Desktop"])

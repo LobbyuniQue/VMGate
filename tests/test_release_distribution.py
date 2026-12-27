@@ -1,5 +1,6 @@
 """Offline verification of release staging. No Windows Installer sessions."""
 from pathlib import Path
+import hashlib
 import os
 import subprocess
 import sys
@@ -51,6 +52,8 @@ class DistributionTest(unittest.TestCase):
             self.assertEqual(checked.call_args_list, [call(self.full, self.runtime, self.core, self.yaml),
                                                      call(self.lite, self.runtime, None, None)])
             expected = {verify.WINDOWS, verify.LITE, verify.INSTALLER, verify.UNINSTALLER, verify.LINUX}
+            self.assertIn("VMGate-Setup-x64.exe", expected)
+            self.assertFalse(any(name.endswith(".msi") for name in expected))
             self.assertEqual({p.name for p in self.stage.iterdir()}, expected | {"SHA256SUMS.txt"})
             self.assertEqual(len(result.splitlines()), len(expected))
             self.assertEqual(result, distribute.distribute(*self.inputs, check=True))
@@ -128,15 +131,50 @@ class DistributionTest(unittest.TestCase):
         checksums = self.fixtures(stable=False)
         (self.full / verify.PORTABLE).mkdir()
         inputs = (self.full, self.runtime, self.core, self.yaml)
+        def simulate_tool(args, **kwargs):
+            for idx, option in enumerate(args):
+                if option.startswith("/out:"):
+                    Path(option[5:]).write_bytes(b"MZ")
+                if option == "-out":
+                    Path(args[idx + 1]).write_bytes(b"test-cabinet")
+
         with patch.object(installer, "VERSION", "v1.6.0"), \
                 patch.object(installer, "pinned_toolset", return_value=self.root), \
-                patch.object(installer.subprocess, "run"), \
+                patch.object(installer.subprocess, "run", side_effect=simulate_tool), \
                 patch.dict(os.environ, {"WINDIR":str(self.root)}), \
                 patch.object(installer, "verify", side_effect=[checksums[self.full], "wrong"]) as checked:
             with self.assertRaisesRegex(ValueError, "Portable files changed"):
                 installer.build_msi(self.full, self.runtime, None, self.core, self.yaml)
             self.assertEqual(checked.call_args_list, [call(*inputs), call(*inputs)])
             verify.check_manifest(self.full, checksums[self.full])
+
+    def test_setup_rejects_missing_substituted_and_duplicate_payloads(self):
+        data = bytes.fromhex("d0cf11e0a1b11ae1") + b"offline"
+        manifest = verify.installed_manifest({"app/sample":b"source", "VMGate.exe":b"test"})
+        def resource(item):
+            return (len(item).to_bytes(4, "little") + item +
+                    hashlib.sha256(item).hexdigest().encode("utf-16le"))
+        exe = b"MZ" + resource(data) + resource(manifest)
+        verify.check_bundle(exe, data, manifest)
+        for bad in (exe[1:], exe[:-1], exe.replace(b"offline", b"invalid"), exe + resource(data),
+                    exe + resource(manifest), exe.replace(b"sample", b"copied")):
+            with self.assertRaises(ValueError):
+                verify.check_bundle(bad, data, manifest)
+
+    def test_final_package_has_no_custom_actions_or_registry_scope_creep(self):
+        props = dict(MSIRESTARTMANAGERCONTROL="DisableShutdown", REBOOT="ReallySuppress", ProductVersion="1.6.0")
+        rows = [("2", r"Software\VMGate\Desktop", name, value, "InstallRecord")
+                for name, value in (("Version", "1.6.0"), ("InstallDir", "[AppFolder]"))]
+        dialogs = {"FilesInUse", "MsiRMFilesInUse"}
+        msi_audit.check_policy(props, [], rows, dialogs)
+        for changes in (dict(ARPNOREMOVE="1"), dict(ARPSYSTEMCOMPONENT="1"),
+                        dict(MSIRESTARTMANAGERCONTROL=""), dict(REBOOT="Force")):
+            with self.assertRaises(ValueError):
+                msi_audit.check_policy(dict(props, **changes), [], rows, dialogs)
+        for acts, regs, ui in [(["SetARPINSTALLLOCATION"], rows, dialogs), ([], rows + rows[:1], dialogs),
+                               ([], rows, {"FilesInUse"}), ([], rows[:-1], dialogs)]:
+            with self.assertRaises(ValueError):
+                msi_audit.check_policy(props, acts, regs, ui)
 
     def test_installer_requires_both_inputs_before_creating_any_output(self):
         with patch.object(installer, "VERSION", "v1.6.0"):
