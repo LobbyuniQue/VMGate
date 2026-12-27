@@ -10,7 +10,7 @@ import os
 
 from build import ROOT, VERSION, stable_number
 from msi_audit import FAMILY, identifier, product
-from verify import PORTABLE, INSTALLER, UNINSTALLER, verify
+from verify import PORTABLE, INSTALLER, UNINSTALLER, check_installer_inputs, check_manifest, verify
 
 WIX_SHA = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
 WIX_NS = "http://schemas.microsoft.com/wix/2006/wi"
@@ -61,18 +61,20 @@ def pinned_toolset(archive, target):
     return target
 
 
-def build_msi(out, runtime, archive):
+def build_msi(out, runtime, archive, mihomo_zip=None, yaml_source=None):
     version = stable_number(VERSION)
+    check_installer_inputs(version, mihomo_zip, yaml_source)
     code = product(version)
     target = out / INSTALLER
     companion = out / UNINSTALLER
     scratch = out / "installer"
     manifest = out / "SHA256SUMS.txt"
-    if any(p.exists() for p in (scratch, target, companion)):
+    if any(p.exists() or p.is_symlink() for p in (scratch, target, companion)):
         raise FileExistsError("Use a fresh portable build.")
-    checksums = verify(out, runtime)
-    if manifest.exists() and manifest.read_text("ascii") != checksums:
-        raise ValueError("Portable checksums have changed.")
+    if not (out / PORTABLE).is_dir():
+        raise ValueError("Build the MSI from the verified full portable folder.")
+    checksums = verify(out, runtime, mihomo_zip, yaml_source)
+    check_manifest(out, checksums)
     scratch.mkdir()
     wix = pinned_toolset(archive, scratch / "wix")
     generated = scratch / "ProductIdentity.cs"
@@ -99,7 +101,13 @@ def build_msi(out, runtime, archive):
     subprocess.run([str(wix/"light.exe"), "-nologo", "-ext", str(wix/"WixUIExtension.dll"),
                     "-cultures:zh-cn", "-out", str(target), "-pdbout", str(scratch/"VMGate.wixpdb"),
                     "VMGate.wixobj", "Files.wixobj"], check=True, cwd=scratch)
-    manifest.write_text(verify(out, runtime), encoding="ascii", newline="\n")
+    final = verify(out, runtime, mihomo_zip, yaml_source)
+    if not final.startswith(checksums):
+        raise ValueError("Portable files changed while creating the installer.")
+    check_manifest(out, checksums)
+    updated = scratch / "SHA256SUMS.txt"
+    updated.write_text(final, encoding="ascii", newline="\n")
+    updated.replace(manifest)
     print("Built Windows MSI and companion:", version, code, target.stat().st_size)
 
 
@@ -108,5 +116,8 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path, help="Portable build output directory")
     parser.add_argument("runtime", type=Path, help="Original pinned Python embed ZIP")
     parser.add_argument("wix_zip", type=Path, help="Official WiX 3.14.1 wix314-binaries.zip")
+    parser.add_argument("--mihomo-zip", type=Path, help="Pinned Windows core used for the full ZIP.")
+    parser.add_argument("--yaml-source", type=Path, help="Pinned PyYAML source used for the full ZIP.")
     args = parser.parse_args()
-    build_msi(args.out.resolve(), args.runtime.resolve(), args.wix_zip.resolve())
+    build_msi(args.out.resolve(), args.runtime.resolve(), args.wix_zip.resolve(),
+              args.mihomo_zip, args.yaml_source)

@@ -11,25 +11,51 @@ node --test tests/ui_v11.test.cjs tests/ui_g7.test.cjs tests/ui_nodes_rc4.test.c
 
 在 Windows 上运行 `python tests/smoke_observer.py` 可用回环地址核对 C# 组件、进程归属、并发、撤销与锁网，无需更改已有部署。
 
-下列命令默认构建外部代理版。完整包另需有校验值的内核和解析组件，构建与校验必须使用同一组输入。
+## 分开构建完整包和 Lite
+
+完整包另需[固定版本的 Mihomo、许可及 PyYAML](mihomo.md#本地离线构建)。构建与校验必须使用同一组输入。以下 PowerShell 变量依次指向两个全新输出目录、原始 Python ZIP、Go 编译器、Mihomo ZIP 和 PyYAML 源码包。若只需使用外部代理，可单独执行 Lite 两行。
 
 Windows 构建需要 .NET Framework 的 x64 C# 编译器、Go 1.27.5 和 THIRD-PARTY.txt 所列 Python 3.14.11 x64 嵌入版原始 ZIP。
 
-```text
-python packaging/build.py python-3.14.11-embed-amd64.zip --go <go.exe路径>
-python packaging/verify.py <构建目录> python-3.14.11-embed-amd64.zip --write-checksums
+```powershell
+python packaging/build.py $runtime --go $go --out $full --mihomo-zip $core --yaml-source $yaml
+python packaging/verify.py $full $runtime --mihomo-zip $core --yaml-source $yaml --write-checksums
+
+python packaging/build.py $runtime --go $go --out $lite --lite
+python packaging/verify.py $lite $runtime --write-checksums
 ```
+
+完整包解压到 `VMGate-Windows-x64`，Lite 解压到 `VMGate-Windows-x64-Lite`。两者都应使用新目录，切勿合并、覆盖或把文件复制进 MSI 的安装目录。发现两个版本标记或 Lite 里残留完整组件时，保持网关锁定，改用另一空目录重新解压。旧脚本不加 `--lite` 且不传内核时会保留原来的外部代理开发目录名，该目录不能替代独立的 Lite 发行包。
 
 本机从 `工作区/00-源码` 构建时，默认写入同级的 `02-构建/<当前版本>/<时间>/`。独立源码副本默认写入仓库内的 `工作区/02-构建/<当前版本>/<时间>/`。可用 `--out` 指定当前版本构建目录下的新子目录或项目外的空目录。构建同时生成 Windows 便携包与 Linux 归档。校验命令将文件与源码和固定的嵌入式运行时比对，并核对启动器、G7 助手、VMnet 组件及其源码摘要和依赖许可文件。它不验证作者签名。运行时配置、密钥、回执、工作区、备份区、个人截图和本机发布工具不进入发行包。
 
 Windows 便携版可用 `python tests/smoke_portable.py <解压后的 VMGate-Windows-x64 目录> --rules-only` 核验控制台接口。用 PowerShell 将 `$env:VMGATE_PORTABLE` 设置为该目录的完整路径，再执行 `node --test tests/smoke_rules.cjs`，可通过临时 Edge 会话测试白名单的校验、草稿、核对、保存及重新载入。两项验证使用临时配置，不开启来宾入口。
 
-仅正式版可制作 MSI 和配套卸载器。请在完成便携包校验后，额外准备 WiX 3.14.1 官方 `wix314-binaries.zip`。安装器构建脚本核对工具包摘要并重新生成包含四个二进制文件的校验清单。
+## 正式版安装包与回退
 
-```text
-python packaging/installer.py <构建目录> python-3.14.11-embed-amd64.zip wix314-binaries.zip
-python packaging/verify.py <构建目录> python-3.14.11-embed-amd64.zip
+只有正式版能制作 MSI 和同版本卸载器。自 v1.6.0 起，MSI 必须取自已验证的完整包。准备 WiX 3.14.1 官方 `wix314-binaries.zip` 作为 `$wix`。制作前核对原清单，制作后只读核对 MSI 产品编号、安装路径组件及嵌入文件，逐字节比对完整包和卸载器。此步骤不启动安装会话。
+
+```powershell
+python packaging/installer.py $full $runtime $wix --mihomo-zip $core --yaml-source $yaml
+python packaging/verify.py $full $runtime --mihomo-zip $core --yaml-source $yaml
 ```
+
+在隔离测试机核对实际升级、修复与卸载。先锁网、断开虚拟网线并退出旧网关。安装器写入系统程序目录，需要 Windows 管理员确认。原位升级保留 G6、G7 档案和回执、白名单、节点库及免 Guest 的网卡记录。重新开启前用原账户重新核验。若要回退，先卸载新版宿主程序，再用原版 MSI 安装或将原版便携包完整解压到空目录。切换程序位置后重新核对宿主防火墙路径。不要把预览档案直接覆盖到正式版。
+
+卸载仅处理对应版本的 MSI 和快捷方式、安装记录。卸载前若要彻底撤销保护，请先在相应控制台撤销宿主规则，免 Guest 则关机、退出 VMware 再恢复原网卡，保持虚拟网线断开。卸载不会移除来宾软件。配套卸载器遇到仍在使用的安装目录进程会提示先退出。自动验证请使用发布目录中的独立卸载器，核对安装记录和程序文件，并确认档案与保护按预期保留。安装目录内的卸载器需先释放自身，`--quiet` 返回 997 表示已移交系统处理。`--check` 只核对该版本安装登记，返回 0 表示已安装，2 表示未安装。
+
+## 汇总与复核发布附件
+
+保持两个构建目录不变，指定全新的暂存目录 `$stage`。首条命令校验原始输入与两份清单，按版本汇总附件并生成一份 `SHA256SUMS.txt`。第二条命令只读复查，拒绝多余、缺失或被改写的附件。两步都不上传文件。
+
+```powershell
+python packaging/distribute.py $full $lite $runtime $stage --mihomo-zip $core --yaml-source $yaml
+python packaging/distribute.py $full $lite $runtime $stage --mihomo-zip $core --yaml-source $yaml --check
+```
+
+预览版只放两个带版本号的 Windows ZIP 和校验文件。正式版放 `VMGate-Setup-x64.msi`、`VMGate-Windows-x64.zip`、`VMGate-Windows-x64-Lite.zip`、`VMGate-Uninstall-x64.exe`、`VMGate-Linux.tar.gz` 和校验文件。Linux 继续使用外部代理。
+
+## 断线保护检查
 
 在 Windows 上可运行 `python tests/smoke_link_guard.py --repeat 10` 验证本地代理失效、认证失败和静默中断。测试使用回环连接。地区索引由仓库内的原始数据无损构建，运行时验证区间数据摘要。不要将旧目录的 CSV 或编译文件混入新程序。
 

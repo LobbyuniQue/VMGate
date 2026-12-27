@@ -2,8 +2,9 @@
 from contextlib import contextmanager
 import ctypes
 import hashlib
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+import tempfile
 import uuid
 
 
@@ -41,7 +42,69 @@ def check_tables(version, sizes, properties, files):
         raise ValueError("MSI files or destination components differ from the verified Windows payload.")
 
 
-def verify_msi(path, version, sizes):
+def check_directories(payload, properties, directories):
+    if properties.get("ALLUSERS") != "1":
+        raise ValueError("Expected a per-machine Windows installer.")
+    # Component directory IDs alone do not establish where Windows writes the files.
+    actual = {key:(parent, name.split(":", 1)[0].split("|")[-1]) for key, parent, name in directories}
+    expected = {"AppFolder":("ProgramFiles64Folder", "VMGate")}
+    for name in payload:
+        parent, relative = "AppFolder", PurePosixPath()
+        for part in PurePosixPath(name).parts[:-1]:
+            relative /= part
+            child = identifier("D", relative.as_posix())
+            expected[child] = (parent, part)
+            parent = child
+    if any(actual.get(key) != value for key, value in expected.items()):
+        raise ValueError("MSI installation directories differ from the verified layout.")
+
+
+def check_cabinet(cabinet, expected):
+    """Read verified file IDs into private, generated paths. Never trust CAB paths."""
+    class CabinetFile(ctypes.Structure):
+        _fields_ = [("name", ctypes.c_wchar_p), ("size", ctypes.c_uint), ("error", ctypes.c_uint),
+                    ("dos_date", ctypes.c_ushort), ("dos_time", ctypes.c_ushort),
+                    ("dos_attributes", ctypes.c_ushort), ("target", ctypes.c_wchar * 260)]
+
+    setup = ctypes.WinDLL("setupapi.dll", winmode=0x800, use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint,
+                                  ctypes.c_void_p, ctypes.c_void_p)
+    paths = {}
+    errors = []
+
+    @callback
+    def select_file(context, event, data, extra):
+        try:
+            if event == 0x12:  # SPFILENOTIFY_NEEDNEWCABINET
+                errors.append("External MSI cabinets are not permitted.")
+                return 13  # ERROR_INVALID_DATA
+            if event != 0x11:  # SPFILENOTIFY_FILEINCABINET
+                return 0
+            info = CabinetFile.from_address(data)
+            name = info.name
+            if name not in expected or name in paths or info.size != len(expected[name]):
+                raise ValueError("Unexpected file, size or duplicate in MSI cabinet.")
+            target = cabinet.parent / str(len(paths))
+            if len(str(target)) >= 260:
+                raise ValueError("Use a shorter temporary path for MSI verification.")
+            info.target = str(target)
+            paths[name] = target
+            return 1  # FILEOP_DOIT
+        except Exception as exc:
+            errors.append(str(exc))
+            return 0  # FILEOP_ABORT
+
+    ok = setup.SetupIterateCabinetW(str(cabinet), 0, select_file, None)
+    if errors:
+        raise ValueError(errors[0])
+    if not ok or paths.keys() != expected.keys():
+        raise ValueError("Incomplete or unreadable embedded MSI cabinet.")
+    for name, target in paths.items():
+        if not target.is_file() or target.read_bytes() != expected[name]:
+            raise ValueError("Embedded MSI file differs from the verified Windows payload.")
+
+
+def verify_msi(path, version, payload):
     """Check the MSI database in read-only mode without executing the package."""
     if not hasattr(ctypes, "WinDLL"):
         raise ValueError("Verify Windows MSI packages on Windows.")
@@ -85,9 +148,39 @@ def verify_msi(path, version, sizes):
             finally:
                 msi.MsiViewClose(view)
 
+    def export_cabinet(name, target):
+        # Only the generated internal cabinet is supported. No external media or names.
+        if not re.fullmatch(r"#[a-zA-Z0-9_-]+\.cab", name):
+            raise ValueError("Expected one embedded MSI cabinet.")
+        sql = f"SELECT `Data` FROM `_Streams` WHERE `Name`='{name[1:]}'"
+        with opened(msi.MsiDatabaseOpenViewW, db, sql) as view:
+            require(msi.MsiViewExecute(view, 0))
+            with opened(msi.MsiViewFetch, view) as record, target.open("xb") as stream:
+                remaining = msi.MsiRecordDataSize(record, 1)
+                if not 0 < remaining <= sum(sizes.values()) + 1048576:
+                    raise ValueError("Unexpected embedded MSI cabinet size.")
+                chunk = ctypes.create_string_buffer(65536)
+                while remaining:
+                    count = ctypes.c_uint(min(len(chunk), remaining))
+                    require(msi.MsiRecordReadStream(record, 1, chunk, ctypes.byref(count)))
+                    if not count.value:
+                        raise ValueError("Truncated embedded MSI cabinet.")
+                    stream.write(chunk.raw[:count.value])
+                    remaining -= count.value
+
+    sizes = {name:len(data) for name, data in payload.items()}
     with opened(msi.MsiOpenDatabaseW, str(path.resolve()), None) as db:  # MSIDBOPEN_READONLY
         properties = dict(query("SELECT `Property`, `Value` FROM `Property`", 2))
         files = query("SELECT `File`.`File`, `File`.`Component_`, `Component`.`Directory_`, "
                       "`File`.`FileName`, `File`.`FileSize` FROM `File`, `Component` "
                       "WHERE `File`.`Component_` = `Component`.`Component`", 5)
-    check_tables(version, sizes, properties, files)
+        check_tables(version, sizes, properties, files)
+        directories = query("SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`", 3)
+        check_directories(payload, properties, directories)
+        media = query("SELECT `Cabinet` FROM `Media`", 1)
+        if len(media) != 1:
+            raise ValueError("Expected one embedded MSI cabinet.")
+        with tempfile.TemporaryDirectory(prefix="vmg-") as tmp:
+            cabinet = Path(tmp) / "payload.cab"
+            export_cabinet(media[0][0], cabinet)
+            check_cabinet(cabinet, {identifier("F", name):data for name, data in payload.items()})
