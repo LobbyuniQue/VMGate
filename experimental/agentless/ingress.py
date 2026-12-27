@@ -94,6 +94,8 @@ class PipeIngress(web.Ingress):
         self.refresh_at = 0
         self.dns_metrics = dict(warmups=0, warmFailures=0, reopens=0, servfail=0, answers=0, lastMs=None)
         session.dns_reopen = self._reopen_dns
+        self.dns_slots = asyncio.Semaphore(2)
+        session.dns_slot = self._dns_slot
         self.counter = self.ack = self.lease = 0
         self.dhcp_stage = "waiting"
         self.dhcp_start = self.dhcp_ms = None
@@ -185,6 +187,15 @@ class PipeIngress(web.Ingress):
         # While waiting for DHCP only the fixed control name can be warmed.
         # Normal requests still need valid(), including an unexpired lease.
         return bool(self.counter and self.is_serving() and super().valid(peer))
+
+    @contextlib.asynccontextmanager
+    async def _dns_slot(self, queued):
+        # Bound both cold dials and reuse without caching a DNS answer. Waiting
+        # consumes the original request deadline and confers no right to send.
+        async with self.dns_slots if queued else contextlib.nullcontext():
+            if not self._can_prepare():
+                raise core.Denied("加密 DNS 连接许可已失效")
+            yield
 
     def _reopen_dns(self):
         if not self._can_prepare():
@@ -404,6 +415,7 @@ class PipeIngress(web.Ingress):
             task.cancel()
         self.web_slots.clear()
         self.session.dns_reopen = None
+        self.session.dns_slot = None
         if self.priming and not self.priming.done():
             self.priming.cancel()
         if self.timer:

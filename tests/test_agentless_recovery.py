@@ -151,6 +151,65 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tunnel.await_count, 2)
         self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == "example.org"], [1, 28])
 
+    async def test_transported_burst_reuses_both_streams_for_each_distinct_question(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        hosts = ["one.example.com", "two.example.com", "three.example.com", "four.example.com"]
+        guests = [asyncio.create_task(self.group.answer(question(host), self.peer)) for host in hosts]
+        await asyncio.sleep(.025)
+        release.set()
+        await busy
+        answers = await asyncio.gather(*guests)
+        self.assertEqual([r[7] for r in answers], [1] * len(hosts))
+        self.assertEqual(self.tunnel.await_count, 2)
+        for host in hosts:
+            self.assertCountEqual([q["type"] for _, q in self.used if q["name"] == host], [1, 28])
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.assertFalse(self.s.pending_dns)
+
+    async def test_transported_queue_rechecks_the_lease_before_starting_a_question(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        guest = asyncio.create_task(self.group.answer(question("waiting.example.com"), self.peer))
+        await asyncio.sleep(.025)
+        self.group.lease = time.monotonic() - 1
+        release.set()
+        await busy
+        self.assertIsNone(await guest)
+        self.assertFalse(any(item["name"] == "waiting.example.com" for _, item in self.used))
+        self.assertNotIn("waiting.example.com", self.group.leases)
+
+    async def test_cancelled_waiter_does_not_send_or_block_later_families(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, release = await self.occupy_pair()
+        gone = asyncio.create_task(self.group.answer(question("gone.example.com"), self.peer))
+        kept = asyncio.create_task(self.group.answer(question("kept.example.com"), self.peer))
+        await asyncio.sleep(.025)
+        self.assertIn("gone.example.com", self.s.pending_dns)
+        gone.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await gone
+        self.result = "1.2.3.4"
+        release.set()
+        with self.assertRaises(core.PolicyDenied):
+            await busy
+        self.assertEqual((await asyncio.wait_for(kept, 1))[3] & 15, 5)
+        self.assertFalse(any(item["name"] == "gone.example.com" for _, item in self.used))
+        self.assertFalse(self.group.leases or self.s.pending_dns)
+
+    async def test_transported_stop_clears_queued_queries_without_dialling(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        busy, _ = await self.occupy_pair()
+        batch = [asyncio.create_task(self.group.answer(question(f"queued{i}.example.com"), self.peer))
+                 for i in range(3)]
+        await asyncio.sleep(.025)
+        self.assertEqual(len(self.s.pending_dns), 4)
+        self.s.cancel()
+        results = await asyncio.gather(busy, *batch, return_exceptions=True)
+        self.assertTrue(all(isinstance(r, asyncio.CancelledError) for r in results))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertFalse(self.s.writers or self.s.pending_dns or self.group.leases)
+
     async def test_extra_wait_never_extends_the_dns_deadline(self):
         self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
         busy, release = await self.occupy_pair()

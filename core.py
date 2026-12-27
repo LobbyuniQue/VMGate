@@ -34,7 +34,6 @@ DNS_LIMIT = 64 * 1024
 DNS_IDLE_SECONDS = 10
 DNS_REUSE_TIMEOUT = 1.4
 DNS_PAIR_WAIT = .35
-TRANSPORT_DNS_PAIR_WAIT = .65
 SETUP_TIMEOUT = 18
 SPEED_FIRST_TUNNEL_TIMEOUT = 8
 PROBE_STAGES = ("firstHop", "secondHop", "exit", "dns", "targetTls")
@@ -453,6 +452,7 @@ class Session:
         self.pending_dns: dict[str, _PendingDNS] = {}
         self.dns_idle = None
         self.dns_reopen = None
+        self.dns_slot = None
         self.dns_borrowers: set[asyncio.Task] = set()
         self.dns_reused = 0
         self.pulse_due = None
@@ -923,18 +923,23 @@ async def _dns(session, host, qtype):
 
 
 async def _query_both(session, target):
-    # A short burst may catch both warm streams in use. Wait only for current
-    # borrowers, within the caller's original deadline. Never share their answers.
-    if session.dns_borrowers and len(session.dns_idle or ()) < 2:
-        # A transported first hop adds a round trip. Prefer a busy, already
-        # authenticated DoH stream over another dial, inside the same budget.
-        transported = getattr(session.config.local_core, "has_entry_transport", False) is True
-        wait = TRANSPORT_DNS_PAIR_WAIT if transported else DNS_PAIR_WAIT
-        await asyncio.wait(tuple(session.dns_borrowers), timeout=wait)
+    # A transported switch queues each family separately. A snapshot of the
+    # borrowers would wake every waiting name for the same two HTTP/1 streams.
+    slot = session.dns_slot
+    queued = slot is not None and getattr(session.config.local_core, "has_entry_transport", False) is True
+    if not queued and session.dns_borrowers and len(session.dns_idle or ()) < 2:
+        await asyncio.wait(tuple(session.dns_borrowers), timeout=DNS_PAIR_WAIT)
         if session.closed:
             raise Denied("网关已锁定")
+
+    async def lookup(typ):
+        if slot is None:
+            return await _dns(session, target, typ)
+        async with slot(queued):
+            return await _dns(session, target, typ)
+
     # Both families must succeed. If either fails, close the other tunnel too.
-    tasks = [asyncio.create_task(_dns(session, target, typ)) for typ in ("A", "AAAA")]
+    tasks = [asyncio.create_task(lookup(typ)) for typ in ("A", "AAAA")]
     try:
         v4, v6 = await asyncio.gather(*tasks)
     finally:
