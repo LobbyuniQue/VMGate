@@ -84,10 +84,15 @@ class VMGateLauncher {
         string lite=Path.Combine(app,"VMGate-Lite.txt"), full=Path.Combine(app,"VMGate-Full.txt");
         string kernel=Path.Combine(app,"components","mihomo.exe");
         bool isLite=File.Exists(lite), isFull=File.Exists(full);
-        if(!isLite && !isFull) return File.Exists(kernel);
         const string invalid="安装文件不完整或混用了 Lite 与完整版。请修复安装，或把所需版本重新解压到空目录。";
+        if(Directory.Exists(lite) || Directory.Exists(full)) throw new InvalidDataException(invalid);
+        if(!isLite && !isFull) {
+            if(File.Exists(Path.Combine(root,"runtime","python314._pth"))) throw new InvalidDataException(invalid);
+            return File.Exists(kernel);
+        }
         string marker=isLite?lite:full, expected=isLite?"VMGate Lite\n":"VMGate Full\n";
-        if((isFull && isLite) || new FileInfo(marker).Length!=expected.Length || File.ReadAllText(marker)!=expected)
+        if((isFull && isLite) || (File.GetAttributes(marker)&FileAttributes.ReparsePoint)!=0 ||
+           new FileInfo(marker).Length!=expected.Length || File.ReadAllText(marker)!=expected)
             throw new InvalidDataException(invalid);
         if(isLite) {
             if(Directory.Exists(Path.Combine(app,"components")) || Directory.Exists(Path.Combine(app,"yaml")) ||

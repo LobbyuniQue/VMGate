@@ -134,7 +134,7 @@ internal sealed class NativeWindowsTests : Form {
             }
             VerifyFlavor("lite",false);
             VerifyFlavor("full",true);
-            foreach(var bad in new[]{"mixed","legacy-components","legacy-yaml","legacy-picker","legacy-html","wrong","incomplete"})
+            foreach(var bad in new[]{"mixed","legacy-components","legacy-yaml","legacy-picker","legacy-html","wrong","incomplete","unmarked","folder-marker"})
                 VerifyFlavor(bad,null);
             if(!virtual96) Matrix("desktop",current);
             if(current.Px(96)==96) Matrix("1366x768-100",new DesktopLayout(current.Scale,new Size(1366,720)));

@@ -41,6 +41,10 @@ def fixture(root):
     for folder in ("", "full", "mixed", "incomplete"):
         create(folder, "VMGate-Full.txt", b"VMGate Full\n")
     create("wrong", "VMGate-Lite.txt", b"VMGate Full\n")
+    create("unmarked", "components/mihomo.exe")
+    (root / "unmarked/runtime").mkdir()
+    (root / "unmarked/runtime/python314._pth").touch()
+    (root / "folder-marker/app/VMGate-Lite.txt").mkdir(parents=True)
     for folder, path in (("legacy-components", "components/mihomo.exe"), ("legacy-yaml", "yaml/__init__.py"),
                          ("legacy-picker", "node_panel.py"), ("legacy-html", "ui/nodes.html")):
         create(folder, path)

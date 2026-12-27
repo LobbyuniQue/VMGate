@@ -564,7 +564,7 @@ window.VMGateNodes = (() => {
           counts.append(cell);
         }
         panel.append(counts,tag('p','n-help','保留预览版原库、当前库中的同名和重复条目以及已保存的链路。不会自动选用节点，也不迁移测速成绩。'));
-        if(m.conflicts)panel.append(tag('p','n-warn','同一订阅链接的内容不同，跳过预览版中的冲突来源。请保留当前来源，按需手动更新。'));
+          if(m.conflicts)panel.append(tag('p','n-warn','同名来源或同一订阅链接的内容不同，跳过预览版中的冲突来源。请保留当前来源，按需手动更新。'));
         if(m.clearedPins)panel.append(tag('p','n-help','域名地址需重新解析。请核对候选地址和地区后，重新进行双跳测速。'));
         if((!m.added && !m.sources) || !proposal){
           panel.append(tag('p','n-help',!m.added && !m.sources?'当前没有可新增的条目。节点库未改变。':'本次预览无法提交。请刷新列表后重试。'));

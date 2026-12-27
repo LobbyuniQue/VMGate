@@ -119,6 +119,19 @@ internal static class Probe {
         // empty fixture and the backend separately enforces the pinned hash.
         Directory.CreateDirectory(Path.Combine(root,"app","components"));
         File.WriteAllBytes(Path.Combine(root,"app","components","mihomo.exe"),new byte[0]);
+        try {
+            VMGateLauncher.HasKernel(root);
+            throw new Exception("Overlaying a legacy core must not promote Lite.");
+        } catch(InvalidDataException) {}
+        // Complete a full-edition fixture in the private scratch tree.
+        File.Delete(Path.Combine(root,"app","VMGate-Lite.txt"));
+        File.WriteAllText(Path.Combine(root,"app","VMGate-Full.txt"),"VMGate Full\n");
+        foreach(string name in new[]{"components/LICENSE-mihomo.txt","yaml/__init__.py","yaml/LICENSE",
+                                      "node_panel.py","ui/nodes.html"}) {
+            string file=Path.Combine(root,"app",name);
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllBytes(file,new byte[0]);
+        }
         using (var view = new Agentless(Path.Combine(local, "test.dat"))) {
             if (!view.Text.Contains("免 Guest") || Directory.Exists(local))
                 throw new Exception("Opening the third panel must not create a profile.");
@@ -176,6 +189,7 @@ def smoke(runtime):
         g7.mkdir(parents=True)
         (g7 / "g7_setup.py").touch()
         (g7 / "G7Switch.exe").touch()
+        (app / "VMGate-Lite.txt").write_bytes(b"VMGate Lite\n")
         (app / "app.py").write_text(FIXTURE, "utf-8")
         with zipfile.ZipFile(runtime) as archive:
             archive.extractall(root / "runtime")

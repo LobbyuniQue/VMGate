@@ -245,7 +245,7 @@ def check_release(root, version):
         raise ValueError(f"Console must identify {version} and its stable base {base}.")
     for page in ("g7.html", "g7-setup.html"):
         text = (root / "ui" / page).read_text("utf-8-sig")
-        if re.findall(r"<span>G7 双模式 · ([^<]+)</span>", text) != [version]:
+        if re.findall(r'<span class="build">G7 双模式 · ([^<]+)</span>', text) != [version]:
             raise ValueError(f"{page} must identify G7 and {version}.")
     return base, numeric
 

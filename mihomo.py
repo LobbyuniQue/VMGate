@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,12 +24,34 @@ ZIP_SHA = "802bfedf75c9ae55dbf8140941467dffb38750e802a2332dc3f6ad66fc436a18"
 EXE_SHA = "ae3ac5ffb692123e0ab06a0a2620a73381d945a5222ed9c3a843038e0c203db0"
 EXE = Path(__file__).resolve().parent / "components" / "mihomo.exe"
 HOST = "127.0.0.1"
-MISSING = "未找到匹配的 Mihomo 内核，请使用完整的 Windows x64 预览包，或切回外部代理。"
+MISSING = "未找到可用的 Mihomo 内核。请将 Windows x64 完整包解压到空目录，或手动选择外部代理。"
 FAILED = "Mihomo 启动失败或监听不匹配，未开放出网。请核对节点和内核文件。"
 
 
 def installed():
-    return sys.platform == "win32" and ctypes.sizeof(ctypes.c_void_p) == 8 and EXE.is_file()
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8 or not EXE.is_file():
+        return False
+    # All packaged workers, including direct Python entry points, must honor the
+    # edition. Leftover components from an overlay extraction never promote Lite.
+    app = EXE.parent.parent
+    try:
+        try:
+            (app / "VMGate-Lite.txt").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        full = app / "VMGate-Full.txt"
+        try:
+            meta = full.lstat()
+        except FileNotFoundError:
+            # Unbundled source checkouts and isolated component tests.
+            return not (app.parent / "runtime" / "python314._pth").exists()
+        expected = b"VMGate Full\n"
+        return (stat.S_ISREG(meta.st_mode) and not meta.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                and meta.st_size == len(expected) and full.read_bytes() == expected)
+    except OSError:
+        return False
 
 
 def enabled(cfg):
@@ -41,13 +64,16 @@ def check_route(cfg, countries):
         raise ValueError("独立内核需要地区封锁和固定境外第二跳。")
     node = node_import.upstream(cfg["upstream"])["node"]
     from subscriptions import check_node
-    check_node(node, countries)
+    try:
+        if not check_node(node, countries):
+            raise core.PolicyDenied("请先核对节点地址。")
+    except core.Denied as exc:
+        raise core.PolicyDenied(f"第一跳节点未通过地区检查。{exc}") from None
     relay = core.Hop.read(cfg["secondHop"])
-    for label, address in (("第一跳节点", node["server"]), ("固定第二跳", relay.address)):
-        try:
-            core._public_ip(address, countries)
-        except core.Denied as exc:
-            raise core.PolicyDenied(f"{label}未通过地区检查。{exc}") from None
+    try:
+        core._public_ip(relay.address, countries)
+    except core.Denied as exc:
+        raise core.PolicyDenied(f"固定第二跳未通过地区检查。{exc}") from None
     if (node["server"], node["port"]) == (relay.address, relay.port):
         raise ValueError("节点不能与第二跳相同。")
     return node, relay
@@ -115,7 +141,7 @@ def _verified_image():
         raise
     with os.fdopen(fd, "rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != EXE_SHA:
-            raise ValueError("Mihomo 文件校验失败，已拒绝运行。请重新解压完整预览包。")
+            raise ValueError("Mihomo 文件校验失败，已拒绝运行。请修复安装或把完整包重新解压到空目录。")
         yield
 
 

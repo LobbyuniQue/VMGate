@@ -35,7 +35,47 @@ def draft(node=NODE):
     return dict(configured(), upstream=dict(scheme="mihomo", node=node), secondHop=dict(SECOND))
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows edition markers")
+class Edition(unittest.TestCase):
+    def test_lite_never_uses_an_overlaid_binary_or_corrupt_edition(self):
+        with tempfile.TemporaryDirectory() as folder:
+            top = Path(folder)
+            app = top / "app"
+            exe = app / "components" / "mihomo.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"only simulate existence")
+            lite = app / "VMGate-Lite.txt"
+            full = app / "VMGate-Full.txt"
+            with patch.object(mihomo, "EXE", exe), patch.object(mihomo, "_spawn") as spawn:
+                self.assertTrue(mihomo.installed())
+                (top / "runtime").mkdir()
+                (top / "runtime" / "python314._pth").touch()
+                self.assertFalse(mihomo.installed())
+                full.write_bytes(b"VMGate Full\n")
+                self.assertTrue(mihomo.installed())
+                lite.write_bytes(b"VMGate Lite\n")
+                self.assertFalse(mihomo.installed())
+                with self.assertRaisesRegex(ValueError, "完整包"), mihomo._verified_image():
+                    self.fail("mixed markers admitted")
+                full.unlink()
+                self.assertFalse(mihomo.installed())
+                lite.unlink()
+                full.write_bytes(b"VMGate Lite\n")
+                self.assertFalse(mihomo.installed())
+                full.unlink()
+                full.mkdir()
+                self.assertFalse(mihomo.installed())
+                spawn.assert_not_called()
+
+
 class Parsing(unittest.TestCase):
+    def test_policy_failure_identifies_the_rejected_hop(self):
+        cfg = settings.validate(draft())
+        for addr, label in (("1.1.1.1", "第一跳节点"), ("8.8.8.8", "固定第二跳")):
+            db = SimpleNamespace(lookup=lambda ip: "HK" if str(ip) == addr else "US")
+            with self.subTest(label=label), self.assertRaisesRegex(core.PolicyDenied, label + ".*HK"):
+                mihomo.check_route(cfg, db)
+
     def test_supported_credentials_and_tls(self):
         user = "aes-256-gcm:my:secret"
         for link in ("ss://" + base64.urlsafe_b64encode(user.encode()).decode().rstrip("=") + "@1.1.1.1:1234#local",
@@ -308,7 +348,10 @@ class Agentless(unittest.TestCase):
     def test_switch_revokes_on_exit_even_before_its_watchdog_tick(self):
         source = ui.route(self.request, self.target)
         engine = Mock()
-        engine.start.return_value = {"ok": True}
+        def verified(_):
+            engine.verified_at = time.monotonic()
+            return {"ok": True}
+        engine.start.side_effect = verified
         self.target.confirm = Mock()
         self.target.check_file = Mock()
         with (patch.object(mihomo, "EXE", Path(os.environ["VMGATE_TEST_CORE"])),

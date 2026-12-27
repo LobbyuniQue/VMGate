@@ -268,7 +268,7 @@ class ConsoleTests(unittest.TestCase):
         c.accept_receipt(self.receipt)
         pin = c.pairing, c.expires, c._vm_path.read_bytes(), c.receipt_path.read_bytes()
         source = self.proxy_request()
-        up = dict(scheme="mihomo", node="trojan://example-key@1.1.1.1:443?sni=test.example")
+        up = dict(scheme="mihomo", node="trojan://example-key@1.1.1.1:443?sni=test.example.org")
         source["proxy"]["upstream"] = up
         with (patch.object(mihomo, "EXE", Path(os.environ["VMGATE_TEST_CORE"])),
               patch("experimental.g7_console.core.Countries") as countries):
