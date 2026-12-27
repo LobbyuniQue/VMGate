@@ -275,11 +275,14 @@ class PipeIngress(web.Ingress):
             if second and second.scheme == "socks5" and self.session.guard_token:
                 self.web_until = now + WEB_START_WINDOW
                 self._prepare_web(1)
-                # Only a slow, explicitly transported route can fill the
-                # remaining two positions in the existing four-stream pool.
-                # Do it once. Maintenance still refreshes just the normal pair.
+                # DHCP can arrive while the watchdog is still replacing the
+                # preflight pair. Never start speculative dials alongside that
+                # repair or a real query. A skipped burst is not rescheduled.
                 prepared = self.session.pulse_prepare
                 if (prepared and prepared.last_greeting >= pulse.GREETING_WAIT
+                        and (self.priming is None or self.priming.done())
+                        and len(self.session.dns_idle or ()) == 2
+                        and not self.session.pending_dns and not self.session.dns_borrowers
                         and core._transport_dns(self.session) and self._can_prepare()):
                     for family in ("A", "AAAA"):
                         task = asyncio.create_task(self._prime_resolver(family))

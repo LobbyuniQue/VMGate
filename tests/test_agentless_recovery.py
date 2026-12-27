@@ -201,6 +201,69 @@ class Resolver(unittest.IsolatedAsyncioTestCase):
         await self.first_lease(transported=False)
         self.assertEqual(self.tunnel.await_count, 2)
 
+    async def test_first_lease_during_refresh_never_opens_another_pair(self):
+        # One preflight connection expired. The watchdog starts replacing
+        # it before DHCP confirms the address. Hold that one dial open.
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        await core._dns(self.s, "already.example.org", "A")
+        self.group.lease = 0
+        self.group.counter = 1
+        self.group._prepare_web = Mock()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed(*args):
+            started.set()
+            await release.wait()
+            return await self.open(*args)
+
+        self.tunnel.side_effect = delayed
+        self.group._maintain_dns(time.monotonic())
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            self.group._lease_ack(time.monotonic())
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await asyncio.gather(*list(self.s.tasks))
+        self.group._prepare_web.assert_called_once_with(1)
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 1)
+        self.assertEqual((await self.group.answer(question(), self.peer))[7], 1)
+        self.assertEqual(self.tunnel.await_count, 2)
+
+    async def test_first_lease_without_a_ready_pair_uses_only_regular_warmup(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        self.group._prepare_web = Mock()
+        self.group.lease = 0
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 1)
+
+    async def test_queued_lookup_takes_priority_over_optional_lease_warmup(self):
+        self.s.config = replace(self.s.config, local_core=Mock(has_entry_transport=True))
+        self.s.pulse_prepare = Mock(last_greeting=2.3)
+        self.s.guard_token = Mock()
+        self.group._prepare_web = Mock()
+        await core._resolve(self.s, "first.example.org")
+        self.group.lease = 0
+        pending = asyncio.create_task(core._resolve(self.s, "next.example.org"))
+        await asyncio.sleep(0)
+        self.assertTrue(self.s.pending_dns)
+        self.assertEqual(len(self.s.dns_idle), 2)
+        self.group._lease_ack(time.monotonic())
+        self.assertEqual(await pending, [self.result])
+        self.group._lease_ack(time.monotonic())
+        await asyncio.gather(*list(self.s.tasks))
+        self.assertEqual(self.tunnel.await_count, 2)
+        self.assertEqual(self.group.dns_metrics["warmups"], 0)
+
     async def test_extra_stream_can_never_dial_or_release_a_stale_answer(self):
         await self.first_lease()
         # Confine a failing borrower to idle-only service, as in an overflow slot.
