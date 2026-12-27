@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import ssl
 import sys
+import threading
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -923,6 +924,70 @@ class RecoveryStatus(unittest.TestCase):
         self.engine.link_failure("secondHop", "network")
         self.assertEqual(gate.reason, "kernel")
         self.assertFalse(gate.allowed())
+
+    def test_bare_hop_loss_retains_specific_reason_or_recognizes_dead_kernel(self):
+        for stage in ("firstHop", "secondHop"):
+            for alive in (True, False):
+                with self.subTest(stage=stage, alive=alive):
+                    gate = self.make_gate()
+                    gate.kernel = Mock()
+                    gate.kernel.alive.return_value = alive
+                    self.engine.link_failure(stage)
+                    self.assertTrue(gate.stopped.is_set())
+                    self.assertFalse(gate.allowed())
+                    self.assertEqual(gate.reason, stage if alive else "kernel")
+                    gate.kernel.close.assert_called_once_with()
+
+    def test_explicit_auth_and_tls_failures_take_precedence_over_dead_kernel(self):
+        for detail in ("auth", "tls", "timeout", "changed"):
+            with self.subTest(detail=detail):
+                gate = self.make_gate()
+                gate.kernel = Mock()
+                gate.kernel.alive.return_value = False
+                self.engine.link_failure("secondHop", detail)
+                self.assertEqual(gate.reason, "secondHop." + detail)
+                self.assertTrue(gate.stopped.is_set())
+                self.assertFalse(gate.allowed())
+
+    def test_exit_diagnosis_only_after_cutoff_and_before_own_close(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+
+        def probe(*, exit_wait):
+            self.assertTrue(gate.stopped.is_set())
+            self.assertFalse(gate.allowed())
+            self.engine.stop.assert_called_once_with()
+            gate.kernel.close.assert_not_called()
+            self.assertGreater(exit_wait, 0)
+            self.assertLessEqual(exit_wait, .05)
+            return False
+
+        gate.kernel.alive.side_effect = probe
+        gate.stop("secondHop")
+        self.assertEqual(gate.reason, "kernel")
+        gate.kernel.close.assert_called_once_with()
+
+    def test_concurrent_locked_notification_sees_confirmed_reason(self):
+        gate = self.make_gate()
+        gate.kernel = Mock()
+        reader_arrived = threading.Event()
+        original_wait = gate._reason_ready.wait
+
+        def read_when_ready(timeout):
+            reader_arrived.set()
+            return original_wait(timeout)
+
+        gate.kernel.alive.side_effect = lambda **kwargs: not reader_arrived.wait(1)
+        with patch.object(gate._reason_ready, "wait", read_when_ready):
+            worker = threading.Thread(target=gate.stop, args=("firstHop", "network"))
+            worker.start()
+            try:
+                self.assertTrue(gate.stopped.wait(1))
+                self.assertFalse(gate.allowed())
+                self.assertEqual(gate.reason, "kernel")
+            finally:
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
 
     def test_process_query_error_does_not_delay_revocation(self):
         gate = self.make_gate()

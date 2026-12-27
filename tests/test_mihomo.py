@@ -443,6 +443,30 @@ class Agentless(unittest.TestCase):
                       username="loopback", password="fixture")
             self.check_process_exit(mihomo.EntryTransport(up, os.getpid(), NODE))
 
+    @unittest.skipUnless(REAL, "opt-in Windows component")
+    def test_hop_eof_before_process_watcher(self):
+        # Keep the watcher out of this ordering only. The socket is a real
+        # local Mihomo client with no CONNECT or remote destination.
+        source = ui.route(self.request, self.target)
+        with (patch.object(mihomo, "EXE", Path(os.environ["VMGATE_TEST_CORE"])),
+              patch.object(gateway, "SwitchEngine")):
+            gate = gateway.Gateway(self.target, source, Path("dummy"), "x")
+            try:
+                gate.kernel.start(gate.config, US)
+                self.assertTrue(gate.kernel.owns_port())
+                with socket.create_connection((mihomo.HOST, gate.kernel.port), timeout=1) as peer:
+                    gate.kernel.proc.kill()
+                    try:
+                        self.assertEqual(peer.recv(1), b"")
+                    except ConnectionResetError:
+                        pass
+                    gate.engine.link_failure("secondHop")
+                self.assertTrue(gate.stopped.is_set())
+                self.assertEqual(gate.reason, "kernel")
+                self.assertFalse(gate.allowed())
+            finally:
+                gate.close()
+
     def check_process_exit(self, transport):
         source = ui.route(self.request, self.target)
         engine = Mock()

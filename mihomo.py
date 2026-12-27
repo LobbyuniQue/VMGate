@@ -359,8 +359,17 @@ class FirstHop:
             self._received.wait(.05)
         return self._issue
 
-    def alive(self):
-        return not self.closed.is_set() and self.proc is not None and self.proc.poll() is None
+    def alive(self, *, exit_wait=0):
+        if self.closed.is_set() or self.proc is None:
+            return False
+        if exit_wait:
+            # Windows can close the socket before signalling the process.
+            # Only post-revocation diagnostics opt in to waiting.
+            try:
+                self.proc.wait(timeout=exit_wait)
+            except subprocess.TimeoutExpired:
+                pass
+        return self.proc.poll() is None and not self.closed.is_set()
 
     @property
     def has_entry_transport(self):
